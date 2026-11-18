@@ -11,7 +11,7 @@ the git hooks, everyday commands, running `cargo deny` and `npm audit`
 locally, and what to do when `scripts/check.sh` fails.
 
 The frontend needs the browser envelope module, built by
-`scripts/build-wasm.sh` (see "Development" in `README.md` for the
+`scripts/build-wasm.sh` ("Prerequisites" in `docs/DEVELOPMENT.md` lists the
 `wasm-bindgen` CLI it needs).
 
 ## Before every push
