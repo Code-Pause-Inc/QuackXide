@@ -5,9 +5,11 @@
 # upload sealed as the browser seals it, and its refusals without a token,
 # outside the upload namespace and at a stale version (ADR 0012); the
 # research lifecycle on the upload, each query verified and sealed to the
-# enclave by enclave-check as the researcher's browser would (ADR 0010):
-# publish, request, approve, query under disclosure control and a budget, a
-# replayed envelope answered from the store, revoke, and an approval retry
+# enclave by enclave-check as the researcher's browser would, and each result
+# sealed to the researcher's enrolled key and signed, which enclave-check
+# checks and opens (ADR 0010): publish, request, approve, query under
+# disclosure control and a budget, a replayed envelope answered with the same
+# sealed bytes, revoke, and an approval retry
 # that does not undo the revoke; refusal of tampered tokens; a vault that
 # holds only the upload, its object and manifest sealed and its record in
 # plaintext, both after the upload and after the queries; and, after a
@@ -45,6 +47,14 @@ UPLOAD_BODY="${WORK_DIR}/upload.body"
 
 b64url() {
   openssl base64 -e -A | tr '+/' '-_' | tr -d '='
+}
+
+# b64std: base64url without padding (stdin) as standard, padded base64.
+b64std() {
+  local s
+  s=$(tr -- '-_' '+/')
+  while (( ${#s} % 4 )); do s+="="; done
+  printf '%s' "${s}"
 }
 
 mint_jwt() {
@@ -111,15 +121,27 @@ enclave_check() {
   docker compose -f "${COMPOSE_FILE}" run --rm -T enclave-check "$@"
 }
 
-# research_query GRANT SQL: a research query on the steward's dataset, sealed
-# to the enclave once enclave-check has verified it, under a fresh request
-# nonce. The grant id travels in the clear beside the sealed frame.
+# research_query GRANT SQL [NONCE]: a research query on the steward's
+# dataset, sealed to the enclave once enclave-check has verified it, under
+# NONCE or a fresh request nonce. The grant id travels in the clear beside the
+# sealed frame. A caller that opens the result passes the nonce, since this
+# runs in a subshell and cannot hand one back.
 research_query() {
   enclave_check seal-query --api http://enclave-api:8080 \
     --researcher "${RESEARCHER_ID}" --grant "$1" \
     --steward "${TENANT_ID}" --connector "${DATASET}" \
     --recipient-key "${RESEARCHER_PUBKEY}" \
-    --nonce "$(openssl rand 32 | b64url)" --sql "$2"
+    --nonce "${3:-$(openssl rand 32 | b64url)}" --sql "$2"
+}
+
+# open_result GRANT SQL NONCE: enclave-check checks the last api response's
+# sealed result for that request and opens it with the researcher's key
+# (ENCLAVE_CHECK_PRIVATE_KEY, passed through the environment), as the
+# browser would; the result is in OPENED. Nonzero when any check fails.
+open_result() {
+  OPENED=$(printf '%s' "${RESP_BODY}" | docker compose -f "${COMPOSE_FILE}" run --rm -T \
+    -e ENCLAVE_CHECK_PRIVATE_KEY enclave-check open-result --api http://enclave-api:8080 \
+    --researcher "${RESEARCHER_ID}" --grant "$1" --nonce "$3" --sql "$2")
 }
 
 # expect_response STEP STATUS [JQ_FILTER]: checks the last api call.
@@ -134,6 +156,25 @@ expect_response() {
     exit 1
   fi
   echo "    ${step}: HTTP ${status}."
+}
+
+# expect_result STEP GRANT SQL NONCE JQ_FILTER: the last api call returned 200
+# with a result sealed for that request, which opens and matches the filter.
+expect_result() {
+  local step="$1"
+  if [[ "${RESP_STATUS}" != "200" ]]; then
+    echo "ERROR: ${step}: expected HTTP 200, got ${RESP_STATUS}: ${RESP_BODY}" >&2
+    exit 1
+  fi
+  if ! open_result "$2" "$3" "$4"; then
+    echo "ERROR: ${step}: the sealed result did not open: ${RESP_BODY}" >&2
+    exit 1
+  fi
+  if ! printf '%s' "${OPENED}" | jq -e "$5" >/dev/null; then
+    echo "ERROR: ${step}: result does not match $5: ${OPENED}" >&2
+    exit 1
+  fi
+  echo "    ${step}: HTTP 200, sealed to the researcher's key and opened."
 }
 
 # Restart sim-attestation with one claim changed and expect queries to fail closed.
@@ -282,8 +323,11 @@ echo "    Happy path verified (token-gated key release and query)."
 
 echo "==> [7/10] Verifying the research lifecycle: verify, publish, request, approve, query, revoke, retry..."
 RESEARCHER_TOKEN=$(mint_jwt "${RESEARCHER_ID}")
-# The researcher's own key: results are sealed to it once P55 lands.
-RESEARCHER_PUBKEY=$(enclave_check keygen | jq -r .public_key)
+# The researcher's own key, enrolled below: results are sealed to it.
+RESEARCHER_KEYS=$(enclave_check keygen)
+RESEARCHER_PUBKEY=$(printf '%s' "${RESEARCHER_KEYS}" | jq -r .public_key)
+ENCLAVE_CHECK_PRIVATE_KEY=$(printf '%s' "${RESEARCHER_KEYS}" | jq -r .private_key)
+export ENCLAVE_CHECK_PRIVATE_KEY
 AGG_SQL="SELECT condition, COUNT(*) AS n FROM ${DATASET} WHERE condition IN ('lupus', 'celiac', 'gout') GROUP BY condition ORDER BY condition"
 
 if ! VERIFY_OUT=$(enclave_check verify --api http://enclave-api:8080); then
@@ -291,6 +335,12 @@ if ! VERIFY_OUT=$(enclave_check verify --api http://enclave-api:8080); then
   exit 1
 fi
 echo "    $(printf '%s' "${VERIFY_OUT}" | head -1): the enclave passed ADR 0010's checks."
+
+# Enrollment takes standard base64. Enrolled first, so the refusal below is
+# the grant's, not the recipient's.
+api PUT /api/v1/drive/enrollment "${RESEARCHER_TOKEN}" \
+  "{\"hpke_public_key_b64\":\"$(printf '%s' "${RESEARCHER_PUBKEY}" | b64std)\"}"
+expect_response "researcher enrolls the key results are sealed to" 204
 
 # No grant yet, so the grant id the query names is one nobody holds.
 api POST /api/v1/research/query "${RESEARCHER_TOKEN}" \
@@ -311,12 +361,21 @@ api POST "/api/v1/research/requests/${REQUEST_ID}/approve" "${TOKEN}" '{"query_b
 expect_response "steward approves with a 3-unit budget" 200 '.grant.revoked == false'
 GRANT_ID=$(printf '%s' "${RESP_BODY}" | jq -r .grant.grant_id)
 
-SEALED=$(research_query "${GRANT_ID}" "${AGG_SQL}")
+NONCE=$(openssl rand 32 | b64url)
+SEALED=$(research_query "${GRANT_ID}" "${AGG_SQL}" "${NONCE}")
 api POST /api/v1/research/query "${RESEARCHER_TOKEN}" "${SEALED}"
-expect_response "aggregate query keeps the celiac and gout cohorts and suppresses lupus" 200 \
+expect_result "aggregate query keeps the celiac and gout cohorts and suppresses lupus" \
+  "${GRANT_ID}" "${AGG_SQL}" "${NONCE}" \
   '.rows == [{"condition":"celiac","n":2},{"condition":"gout","n":3}]
    and .suppressed_rows == 1 and .budget_remaining == 2 and .tee_platform == "simulated"'
 FIRST_RESULT="${RESP_BODY}"
+
+# The signature covers the request, so the result does not open for another.
+if open_result "${GRANT_ID}" "${AGG_SQL}" "$(openssl rand 32 | b64url)" 2>/dev/null; then
+  echo "ERROR: enclave-check opened a result for another request nonce" >&2
+  exit 1
+fi
+echo "    the same result presented for another request nonce is refused."
 
 # A client that lost the response sends the same envelope again: it gets the
 # stored response, and the budget below shows it was not charged twice.
@@ -331,8 +390,10 @@ api POST /api/v1/research/query "${RESEARCHER_TOKEN}" \
   "$(research_query "${GRANT_ID}" "SELECT person_id, condition FROM ${DATASET}")"
 expect_response "row-level query is refused" 422
 
-api POST /api/v1/research/query "${RESEARCHER_TOKEN}" "$(research_query "${GRANT_ID}" "${AGG_SQL}")"
-expect_response "the refused probe still cost a unit, and the replay none" 200 '.budget_remaining == 0'
+NONCE=$(openssl rand 32 | b64url)
+api POST /api/v1/research/query "${RESEARCHER_TOKEN}" "$(research_query "${GRANT_ID}" "${AGG_SQL}" "${NONCE}")"
+expect_result "the refused probe still cost a unit, and the replay none" \
+  "${GRANT_ID}" "${AGG_SQL}" "${NONCE}" '.budget_remaining == 0'
 
 api POST /api/v1/research/query "${RESEARCHER_TOKEN}" "$(research_query "${GRANT_ID}" "${AGG_SQL}")"
 expect_response "query on a spent budget is refused" 429
