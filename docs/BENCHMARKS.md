@@ -425,7 +425,11 @@ Agreed with the maintainer (2026-11-23). On the machine above, in Chromium:
 * the module's peak stays at most 3.1 times the payload at 100 MiB and above;
 * the seal module (`envelope_bg.wasm`) stays under 80 KiB
   brotli-compressed, with the hybrid suite (#187) linked and room for the
-  browser's `HPK2` seal (#186);
+  browser's `HPK2` seal (#186). Proposed on #239 (2026-11-28), awaiting
+  the maintainer.
+
+Agreed with the maintainer on #239 (2026-11-27):
+
 * the enclave-check module (`enclave_check_bg.wasm`), which only
   researchers load, stays under 256 KiB brotli-compressed; if it grows past
   that, a jsonwebtoken provider that only verifies RS256 is the first thing

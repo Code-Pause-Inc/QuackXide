@@ -119,9 +119,9 @@ jsdom with `src/test/setup.ts`. Run both with `npm test` from `frontend/`.
 The `browser` project runs `*.browser.test.ts` in real headless browsers
 through Playwright with little mocked: the module crypto worker, Web
 Crypto keys and IndexedDB are real, and the attestation test stubs only
-`fetch`. The worker loads the wasm envelope module (build
-it first with `scripts/build-wasm.sh`), but no browser test seals with it
-yet. It needs no backend. Failure screenshots and Playwright traces go to
+`fetch`. The worker loads the wasm modules (build them
+first with `scripts/build-wasm.sh`), but no browser test seals with the
+seal module yet. It needs no backend. Failure screenshots and Playwright traces go to
 `frontend/.vitest/`, which the `browser` workflow keeps when a job fails. `npm test` does not run it;
 from `frontend/`:
 

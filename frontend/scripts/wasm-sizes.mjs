@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 
-// Brotli targets, agreed with the maintainer (docs/BENCHMARKS.md, "Targets").
+// Brotli targets (docs/BENCHMARKS.md, "Targets").
 const MODULES = [
   { label: "seal", file: "envelope_bg.wasm", target: 80 * 1024 },
   { label: "enclave-check", file: "enclave_check_bg.wasm", target: 256 * 1024 },
