@@ -300,6 +300,20 @@ async fn a_result_does_not_open_for_another_request() {
     );
 }
 
+/// A refusal after the charge is stored and replayed like a result, and,
+/// like every error body, it carries no result data.
+#[tokio::test]
+async fn a_refusal_after_the_charge_carries_no_result_data() {
+    let (app, steward, researcher, grant_id) = granted(100).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
+    let body = sealer.body(&grant_id, 1, "SELECT condition FROM health");
+    let (status, refusal) = query(&app, researcher, &body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refusal}");
+    assert_no_result_data(&refusal);
+    assert_eq!(query(&app, researcher, &body).await, (status, refusal));
+    assert_eq!(remaining(&app, steward, &grant_id).await, 99);
+}
+
 /// An enrollment record an operator rewrote in storage names a key the
 /// researcher's request does not: refused before any charge.
 #[tokio::test]
@@ -394,8 +408,9 @@ async fn timed_out_sealed_query_is_retrievable() {
     let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let body = sealer.body(&grant_id, 1, AGG_SQL);
 
-    let (status, _) = query(&app, researcher, &body).await;
+    let (status, cut) = query(&app, researcher, &body).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "cut by the edge");
+    assert_no_result_data(&cut);
 
     // Until the query finishes, the same envelope is told it still runs.
     let (status, stored) = tokio::time::timeout(Duration::from_secs(10), async {
