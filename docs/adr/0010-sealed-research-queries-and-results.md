@@ -285,9 +285,8 @@ operator holding a researcher's token and able to overwrite that
 researcher's enrollment could send its own request with its own recipient
 key and read the result. Two things narrow this:
 
-* **Create-once enrollment (P33).** Until it lands, a release build
-  refuses sealed research queries with 503; only `dev` builds, which run
-  on the simulated TEE, accept them.
+* **Create-once enrollment (P33, #300).** The API never replaces an
+  enrolled key except through the audited rotation route.
 * **TLS inside the VM (ADR 0005, P67).** Until then, bearer tokens are
   visible wherever TLS ends, and the threat model records that sealed
   results do not hold against that operator.
