@@ -316,8 +316,8 @@ export class ResearchClient {
    *  query, which only `dev` builds accept; a release build takes the sealed
    *  query instead (ADR 0010, #239). A refusal throws an {@link ApiRefusal}
    *  with the API's code, reason and fixed message. */
-  // Sealing in the browser (#186, #239) replaces this body, not the result
-  // handling.
+  // Sealing in the browser (#186, #239) replaces this body, and the result
+  // then arrives sealed to the researcher's key, for P56 (#222) to open.
   async researchQuery(steward: string, connector: string, sql: string): Promise<ResearchResultView> {
     const response = await fetch(this.url("/api/v1/research/query"), {
       method: "POST",
