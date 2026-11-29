@@ -99,9 +99,7 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
-    use platform_enclave::simulated_token::{
-        SIMULATED_IMAGE_DIGEST, SimulatedClaims, TokenSigner,
-    };
+    use platform_enclave::simulated_token::{SIMULATED_IMAGE_DIGEST, SimulatedClaims, TokenSigner};
     use platform_enclave::token::BROWSER_ATTESTATION_AUDIENCE;
     use serde_json::Value;
     use std::time::Duration;
@@ -154,11 +152,12 @@ mod tests {
 
     #[test]
     fn verifies_a_bound_bundle() {
-        let key_id = serde_json::from_str::<Value>(VECTORS).expect("vectors")["bundles"]
-            ["bound"]["bundle"]["key_id"]
-            .as_str()
-            .expect("key id")
-            .to_owned();
+        let key_id =
+            serde_json::from_str::<Value>(VECTORS).expect("vectors")["bundles"]["bound"]["bundle"]
+                ["key_id"]
+                .as_str()
+                .expect("key id")
+                .to_owned();
         let v = verify("bound", &CHALLENGE, true).expect("verifies");
         assert_eq!(v.key_id, key_id);
     }
