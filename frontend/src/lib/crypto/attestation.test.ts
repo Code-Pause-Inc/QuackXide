@@ -8,8 +8,8 @@ import fixture from "../../../../fixtures/attestation/bundles.json";
 import type { AttestationTrust } from "../../config/attestation";
 import { claimsFor, testIssuer } from "../../test/attestationTokens";
 import { attestEnclave, type AttestationDeps, EnclaveCache } from "./attestation";
-import { loadEnvelopeModule } from "./envelope";
-import envelopeWasmInline from "./wasm/envelope_bg.wasm?url&inline";
+import { loadEnclaveCheckModule } from "./enclaveCheck";
+import enclaveCheckWasmInline from "./wasm/enclave_check_bg.wasm?url&inline";
 
 type Vector = (typeof fixture.bundles)["bound"];
 const { bound, other, loosened } = fixture.bundles;
@@ -94,7 +94,7 @@ afterEach(() => {
 });
 
 beforeAll(async () => {
-  await loadEnvelopeModule(envelopeWasmInline);
+  await loadEnclaveCheckModule(enclaveCheckWasmInline);
 });
 
 describe("attestEnclave", () => {

@@ -5,7 +5,7 @@
 
 import type { AttestationTrust } from "../../config/attestation";
 import { toB64 } from "../encoding";
-import { keySetHoldsTokenKey, verifyAttestationBundle, type VerifiedEnclave } from "./envelope";
+import { keySetHoldsTokenKey, verifyAttestationBundle, type VerifiedEnclave } from "./enclaveCheck";
 
 export type { VerifiedEnclave };
 
