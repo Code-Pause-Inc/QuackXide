@@ -23,7 +23,7 @@ production requirements, including its failure paths.
 | Dataset plaintext | Steward's browser before upload; enclave memory during a query | Never persisted in the clear; zeroized after use |
 | Dataset ciphertext | Object store (`tenants/{t}/…`) | HPKE envelopes / AES-256-GCM, context-bound AAD |
 | Steward HPKE private keys | Steward's browser: encrypted in IndexedDB under a non-extractable Web Crypto seed key, AAD-bound to tenant and public key (ADR 0007); plaintext only in the crypto worker and wasm memory for one open, then zeroed | Never sent to the server; a copy of the IndexedDB records is useless off the device (see residual risks) |
-| Researcher result private keys | Researcher's browser, held as steward keys are (ADR 0007); results open there (P56, to build) | Never sent to the server; the enclave seals results to the enrolled public key (ADR 0010; built in `platform_api::sealed`, not yet wired into the sealed research route) |
+| Researcher result private keys | Researcher's browser, held as steward keys are (ADR 0007); results open there (P56, to build) | Never sent to the server; the enclave seals each sealed research query's result to the enrolled public key (ADR 0010); the browser does not open them yet (P56) |
 | Dataset data keys | Beside each dataset, wrapped to a Cloud KMS key; unwrapped only in enclave memory for one query | KMS decapsulates only for the attested workload (ADR 0004); its private key cannot be exported |
 | Research grants and budgets | `platform-tenancy` registries: versioned records in the vault bucket (ADR 0016) | Steward-scoped; no existence oracle; every backend passes the conformance checks; records in the bucket are plaintext and unsigned (see residual risks) |
 | Aggregate results | Researcher portal | Plan gate, genuine-count check, cohort suppression, budget |
@@ -265,9 +265,11 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   schema: column names and type families (ADR 0012). A connector
   snapshot's record holds only its suite. For a sealed research query it
   sees the grant id, sent in the clear so the enclave can open the frame,
-  and the sealed request's length, which bounds the SQL's. A published
-  listing's data dictionary, the columns its steward describes (names,
-  type families and free-text descriptions), is readable by every
+  and the sealed request's length, which bounds the SQL's; the sealed
+  result's length; each error class; and, in the `engine.query` audit
+  record that billing reads, the exact row and suppressed-row counts. A
+  published listing's data dictionary, the columns its steward describes
+  (names, type families and free-text descriptions), is readable by every
   signed-in tenant as well as the operator. It is what the steward chose
   to publish, and nothing checks that a description holds no data values.
   The operator also reads the durable registries' records in the bucket
@@ -287,6 +289,19 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   operator who deletes it lets the dataset's name be written again, and
   one who writes it refuses research queries on a dataset, as deleting its
   objects already could.
+* **Sealed results against the operator.** Create-once enrollment (P33)
+  holds only through the API: the identity registry and the enrollment
+  record sit in storage the operator controls. An operator who edits both,
+  or who holds a researcher's bearer token and writes their enrollment, can
+  send its own sealed request under its own recipient key and read the
+  result (ADR 0010). TLS inside the VM (P67) hides bearer tokens; it does
+  not stop the direct edit.
+* **Unsealed own-data results.** `POST /api/v1/query`, a steward's query on
+  their own data, returns JSON over TLS (ADR 0010), readable wherever TLS
+  ends until P67.
+* **Forged refusals.** Error responses are not signed, so an operator on
+  the path can replace a sealed result with a refusal, or one refusal with
+  another. It cannot forge a result: the browser checks the signature.
 * **The served client and its checker.** The checks run in code the
   server delivers, so an operator who changes the served bundle can skip
   them. `enclave-check` lets anyone check a deployment from outside; it

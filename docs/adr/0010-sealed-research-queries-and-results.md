@@ -286,7 +286,8 @@ researcher's enrollment could send its own request with its own recipient
 key and read the result. Two things narrow this:
 
 * **Create-once enrollment (P33, #300).** The API never replaces an
-  enrolled key except through the audited rotation route.
+  enrolled key, except for the development-only `HPK1` to `HPK2`
+  migration (P36); rotation refuses until P30.
 * **TLS inside the VM (ADR 0005, P67).** Until then, bearer tokens are
   visible wherever TLS ends, and the threat model records that sealed
   results do not hold against that operator.

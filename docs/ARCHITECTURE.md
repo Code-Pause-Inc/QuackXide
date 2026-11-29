@@ -1190,8 +1190,9 @@ Rules, enforced by the capture tests:
    make (failed), and refused revokes, top-ups and
    budget reads of unknown, foreign and malformed grant ids, and sealed
    research queries refused (an unsupported version, an unknown key set, a
-   frame that does not open, a reused nonce), each an `auth.decision`
-   naming its reason, key release refusing a deployment's configuration
+   frame that does not open, a reused nonce, no enrolled key, a recipient
+   key other than the enrolled one, an enrollment record that does not
+   verify), each an `auth.decision` naming its reason, key release refusing a deployment's configuration
    (a digest the token does not carry, or a loosened control), each a
    `crypto.key_release` denial naming its reason, and a replayed stored
    response (`research.replay` "replayed", with no second `engine.query`).
@@ -1212,7 +1213,9 @@ cell values: `QueryError::Parquet` and `QueryError::Execution` hold a fixed
 stage, and planning and serialization failures hold nothing.
 `platform-api/tests/log_leak.rs` runs a research query at `RUST_LOG=trace`
 whose SQL literal and failing cell value are unique, and checks that
-neither reaches a log line, an audit record or the HTTP response.
+neither reaches a log line, an audit record or the HTTP response, including
+a sealed research query whose released cohort is that cell value: it opens
+only with the researcher's key.
 
 Readiness probes (`GET /readyz`) emit no events. They run every few
 seconds, touch no tenant data, and only list an empty control prefix and
