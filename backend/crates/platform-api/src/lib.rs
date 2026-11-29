@@ -1005,8 +1005,13 @@ async fn run_research_query(
     let response = match body {
         ResearchQueryBody::Sealed(request) => {
             let opened = sealed::open_sealed(service.identity(), researcher, &request)?;
+            // Before the grant lookup, the budget charge and the replay store,
+            // on every call, retries included (ADR 0010 "Recipient key").
+            let recipient = service
+                .verify_recipient(researcher, &opened.recipient_key)
+                .await?;
             service
-                .run_detached(researcher, ResearchRequest::from(opened))
+                .run_detached(researcher, ResearchRequest::sealed(opened, recipient))
                 .await?
         }
         #[cfg(feature = "dev")]
