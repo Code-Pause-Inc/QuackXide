@@ -124,6 +124,7 @@ describe("attestEnclave", () => {
     ["image digest not allowed", {}, "check 3"],
     ["debug image", { claimOverrides: { dbgstat: "enabled" } }, "check 2"],
     ["wrong hardware", { claimOverrides: { hwmodel: "GCP_AMD_SEV" } }, "check 2"],
+    ["Secure Boot off", { claimOverrides: { secboot: false } }, "check 2"],
     [
       "signature by another key, same kid",
       async () => ({ signer: await testIssuer() }),

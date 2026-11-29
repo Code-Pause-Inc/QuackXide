@@ -518,6 +518,10 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+* The attestation token verifier requires `secboot: true` (#167), so
+  key release and the browser refuse a token from a VM booted without
+  Secure Boot (ADR 0010 check 2); production Confidential Space images
+  always boot with it. The simulator mints `secboot: true`.
 * Every binary replaces Rust's default panic hook, which printed a
   panic's message to stderr, outside the JSON logs: a panic now logs one
   error event with its location and never its message, which can carry

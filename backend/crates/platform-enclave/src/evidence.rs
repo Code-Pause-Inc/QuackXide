@@ -51,7 +51,7 @@ pub struct VerifiedEnclave {
 pub enum EvidenceError {
     #[error("check 1 (signature, issuer, audience, validity): {0}")]
     Signature(TokenError),
-    #[error("check 2 (hardware, software, debug, support): {0}")]
+    #[error("check 2 (hardware, Secure Boot, software, debug, support): {0}")]
     Platform(TokenError),
     #[error("check 3 (image digest): the image is not an allowed release")]
     ImageDigest,
@@ -81,7 +81,9 @@ impl From<TokenError> for EvidenceError {
             | T::LifetimeTooLong
             | T::BadKeySet
             | T::KeySetUnavailable => Self::Signature(err),
-            T::Hardware | T::Software | T::Debug | T::SupportAttributes => Self::Platform(err),
+            T::Hardware | T::Software | T::SecureBoot | T::Debug | T::SupportAttributes => {
+                Self::Platform(err)
+            }
             T::ImageDigest => Self::ImageDigest,
             // `verify_claims` never checks nonces; this one is ours.
             T::Nonce => Self::Challenge,
@@ -291,6 +293,18 @@ mod tests {
         assert_eq!(
             refusal(&token_for(claims, &keys(), &CHALLENGE)),
             EvidenceError::Platform(TokenError::Hardware)
+        );
+    }
+
+    #[test]
+    fn secure_boot_off_fails_check_2() {
+        let claims = SimulatedClaims {
+            secboot: false,
+            ..SimulatedClaims::default()
+        };
+        assert_eq!(
+            refusal(&token_for(claims, &keys(), &CHALLENGE)),
+            EvidenceError::Platform(TokenError::SecureBoot)
         );
     }
 

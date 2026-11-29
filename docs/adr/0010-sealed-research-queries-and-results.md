@@ -184,8 +184,8 @@ wasm32 in the P34 browser module. In order, it checks:
 
 1. the signature against Google's key set, the issuer, the audience
    `urn:platform:browser-attestation` and the validity window;
-2. the hardware (TDX), software (Confidential Space), debug and support
-   claims;
+2. the hardware (TDX), Secure Boot, software (Confidential Space), debug
+   and support claims;
 3. the image digest against the compiled-in allowlist;
 4. that `eat_nonce` is exactly two values, the first equal to its
    challenge;
