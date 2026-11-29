@@ -72,7 +72,7 @@ jobs:
       - name: Page CSP smoke in ${{ matrix.browser }}
         if: ${{ matrix.browser == 'chromium' }}
         run: scripts/check-page-headers.sh --smoke
-      # Report only (#185): browser timings and the wasm module's size. Runs
+      # Report only (#185): browser timings and each wasm module's size. Runs
       # after the tests, also when they failed, but not when a setup step
       # failed. Never a required check.
       - name: Browser timings in ${{ matrix.browser }}
@@ -87,7 +87,6 @@ jobs:
         run: |
           status=0
           npm run bench:browser || status=$?
-          wasm=src/lib/crypto/wasm/envelope_bg.wasm
           {
             echo "## Browser timings ($BROWSER_NAME)"
             echo
@@ -112,7 +111,9 @@ jobs:
                 end' .vitest/bench.json) || rows=
             if [ -n "$rows" ]; then echo "$rows"; else echo "| (no results) | | | |"; status=1; fi
             echo
-            echo "wasm envelope module: $(wc -c < "$wasm") bytes, $(gzip -c "$wasm" | wc -c) gzipped"
+            echo "Wasm modules:"
+            echo
+            node scripts/wasm-sizes.mjs src/lib/crypto/wasm | sed 's/^/* /'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
       - name: Keep timing failure traces
