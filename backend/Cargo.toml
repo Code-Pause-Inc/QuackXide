@@ -94,7 +94,7 @@ subtle = "2"
 zeroize = { version = "1", features = ["derive"] }
 base64 = "0.22"
 rand = "0.8"
-# The browser build of the envelope code (`envelope-wasm`). `scripts/build-wasm.sh`
+# The browser builds (`envelope-wasm`, `enclave-check-wasm`). `scripts/build-wasm.sh`
 # refuses a `wasm-bindgen` CLI whose version differs from this one.
 wasm-bindgen = "=0.2.126"
 # `hpke` 0.14 draws randomness through getrandom 0.4, and `platform-crypto`
@@ -139,8 +139,8 @@ rand_chacha = "0.10"
 lto = "thin"
 codegen-units = 1
 
-# The browser build of `envelope-wasm` (`scripts/build-wasm.sh`): small, no
-# debug info, no symbol names.
+# The browser builds of `envelope-wasm` and `enclave-check-wasm`
+# (`scripts/build-wasm.sh`): small, no debug info, no symbol names.
 [profile.wasm]
 inherits = "release"
 opt-level = "s"
