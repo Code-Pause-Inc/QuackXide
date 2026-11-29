@@ -361,17 +361,15 @@ impl ConnectorQueryService {
     /// Check a sealed research query's `recipient_key`, as
     /// [`crate::sealed::open_sealed`] parsed it, against the key enrolled for
     /// `researcher` (ADR 0010 "Recipient key"), before any grant check or
-    /// budget charge: [`crate::sealed::verify_recipient`] in this build. A
-    /// release build refuses with 503 until create-once enrollment (P33);
-    /// otherwise no enrolled key or another key is a 403, and an enrollment
-    /// record that fails verification a 500. Every refusal is audited.
+    /// budget charge: [`crate::sealed::verify_recipient`]. No enrolled key or
+    /// another key is a 403, and an enrollment record that fails verification
+    /// a 500. Every refusal is audited.
     pub async fn verify_recipient(
         &self,
         researcher: TenantId,
         recipient: &TenantPublicKey,
     ) -> Result<VerifiedRecipient, ApiError> {
-        crate::sealed::verify_recipient(cfg!(feature = "dev"), &*self.vault, researcher, recipient)
-            .await
+        crate::sealed::verify_recipient(&*self.vault, researcher, recipient).await
     }
 
     /// Seal a research result to `recipient` and sign it with this key set
