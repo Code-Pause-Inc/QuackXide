@@ -15,8 +15,8 @@ use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use bytes::Bytes;
-use platform_api::build_apps_with;
 use platform_api::edge::EdgeTimeouts;
+use platform_api::{build_apps, build_apps_with};
 use platform_core::TenantId;
 use platform_storage::{
     ObjectStoreVault, StorageError, StorageUsage, VaultEntry, VaultPath, VaultStore,
@@ -270,7 +270,10 @@ async fn timed_out_sealed_query_is_retrievable() {
         query: Duration::from_millis(100),
         body_gap: Duration::from_secs(10),
     };
-    let (app, _) = build_apps_with(state, timeouts);
+    let (app, _) = build_apps_with(state.clone(), timeouts);
+    // Retries go through the real edge timeouts: one cut by the short timeout
+    // would end the loop on the edge's empty 503, not the stored response.
+    let (retry_app, _) = build_apps(state);
     let grant_id = grant(&app, steward, researcher, 100).await;
     let sealer = Sealer::new(&app, researcher, steward).await;
     let body = sealer.body(&grant_id, 1, AGG_SQL);
@@ -281,7 +284,7 @@ async fn timed_out_sealed_query_is_retrievable() {
     // Until the query finishes, the same envelope is told it still runs.
     let (status, stored) = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let (status, response) = query(&app, researcher, &body).await;
+            let (status, response) = query(&retry_app, researcher, &body).await;
             if status == StatusCode::CONFLICT && response == json!({ "error": "query_running" }) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
