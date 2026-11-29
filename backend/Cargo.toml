@@ -15,6 +15,7 @@ members = [
     "crates/platform-api",
     "crates/synth-data",
     "crates/envelope-wasm",
+    "crates/enclave-check-wasm",
 ]
 exclude = ["fuzz"]
 

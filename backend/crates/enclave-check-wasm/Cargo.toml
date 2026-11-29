@@ -1,0 +1,29 @@
+[package]
+name = "enclave-check-wasm"
+description = "Browser (wasm32) build of the enclave evidence checks, loaded only by the researcher's crypto worker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+platform-enclave = { path = "../platform-enclave" }
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom.workspace = true
+# rand 0.8 in platform-enclave needs getrandom 0.2's browser backend.
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+base64.workspace = true
+platform-enclave = { path = "../platform-enclave", features = ["simulated"] }

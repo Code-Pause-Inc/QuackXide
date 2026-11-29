@@ -1935,6 +1935,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "enclave-check-wasm"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "getrandom 0.4.3",
+ "platform-enclave",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "envelope-wasm"
 version = "0.1.0"
 dependencies = [
