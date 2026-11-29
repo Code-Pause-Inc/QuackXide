@@ -108,6 +108,9 @@ pub(crate) struct OpenedQuery {
     pub grant_id: String,
     /// SHA-256 of the sealed frame, which the replay store records.
     pub envelope_digest: [u8; 32],
+    /// The key the result is sealed to, once [`verify_recipient`] has
+    /// matched it to the enrolled key.
+    pub recipient_key: TenantPublicKey,
 }
 
 /// Open `request` as `researcher` sent it, in ADR 0010's order: the version,
@@ -164,10 +167,9 @@ fn open_checked(
         .map_err(|_| does_not_open(()))?;
     let plaintext = SealedQueryPlaintext::parse(opened.expose()).map_err(malformed)?;
     let request_nonce = plaintext.request_nonce_bytes().map_err(malformed)?;
-    // Only checked here: P55 keeps it, matches it to the enrolled key and
-    // seals the result to it. Either suite until the browser seals with HPK2
-    // (P36; ADR 0010 "Recipient key", "No downgrade").
-    plaintext
+    // Either suite until the browser seals with HPK2 (P36; ADR 0010
+    // "Recipient key", "No downgrade").
+    let recipient_key = plaintext
         .recipient_key
         .to_public_key(SuitePolicy::DEVELOPMENT)
         .map_err(|_| malformed(ApiError::BadRequest("malformed recipient key")))?;
@@ -184,6 +186,7 @@ fn open_checked(
         request_nonce,
         grant_id: request.grant_id.clone(),
         envelope_digest: Sha256::digest(&frame).into(),
+        recipient_key,
     })
 }
 

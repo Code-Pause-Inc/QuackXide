@@ -4,7 +4,9 @@
 //! record or HTTP response, with operational logging at `trace`. The research
 //! endpoint refuses the cast at planning (ADR 0011); the steward's own-data
 //! query, with zero-knowledge mode off, runs it and fails on the cell, and
-//! each response is exactly its fixed message and code.
+//! each response is exactly its fixed message and code. A sealed research
+//! query whose result holds the cell value (ADR 0010) puts neither value on
+//! the wire or in a log line; only the researcher's key opens the result.
 //!
 //! This file is its own test binary because it installs the production
 //! subscriber process-wide, the way `platform_telemetry::init_from_env`
@@ -30,13 +32,14 @@ use platform_crypto::TenantKeypair;
 use quackxide_engine::{EngineSettings, QueryLimits};
 use tracing_subscriber::util::SubscriberInitExt;
 
-use common::{app_state, bearer, json_header, post, send, token_for};
+use common::{Sealer, app_state, bearer, json_header, post, send, token_for};
 
 const SECRET: &str = "log-leak-itest-secret";
-const CONNECTOR: &str = "ledger";
+const CONNECTOR: &str = "health";
 /// Appears only in the researcher's SQL, as a string literal.
 const SQL_SENTINEL: &str = "sqlsentinel7f3a9c";
-/// Appears only in the steward's data, in the cell the query fails to cast.
+/// Appears only in the steward's data: the cells the query fails to cast,
+/// and the one cohort a sealed query releases.
 const CELL_SENTINEL: &str = "cellsentinel4be21d";
 
 #[tokio::test]
@@ -91,6 +94,33 @@ async fn query_literals_and_cell_values_never_reach_logs_or_responses() {
         })
     );
 
+    // A sealed query releasing the sentinel cohort (k = 5 rows).
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
+    let grant_id = grant["grant_id"].as_str().expect("grant id");
+    let sealed_sql = format!(
+        "SELECT label, COUNT(*) AS n FROM {CONNECTOR} \
+         WHERE label = '{SQL_SENTINEL}' OR label <> '' GROUP BY label"
+    );
+    let (status, sealed_body) = send(
+        &app,
+        "POST",
+        "/api/v1/research/query",
+        &[bearer(&token), json_header()],
+        sealer.body(grant_id, 1, &sealed_sql).into_bytes(),
+    )
+    .await;
+    let sealed_value: serde_json::Value =
+        serde_json::from_slice(&sealed_body).expect("sealed response");
+    let sealed_body = String::from_utf8_lossy(&sealed_body).into_owned();
+    assert_eq!(status, StatusCode::OK, "{sealed_body}");
+    let opened = sealer
+        .open(&sealed_value, grant_id, 1, &sealed_sql)
+        .expect("opens");
+    assert_eq!(
+        opened["rows"],
+        serde_json::json!([{ "label": CELL_SENTINEL, "n": 5 }])
+    );
+
     let request = serde_json::json!({ "connector": CONNECTOR, "sql": sql });
     let (status, own_body) = send(
         &app,
@@ -130,7 +160,7 @@ async fn query_literals_and_cell_values_never_reach_logs_or_responses() {
             !logs.contains(sentinel),
             "{sentinel} reached the logs:\n{logs}"
         );
-        for body in [&research_body, &own_body] {
+        for body in [&research_body, &sealed_body, &own_body] {
             assert!(
                 !body.contains(sentinel),
                 "{sentinel} reached the response: {body}"
@@ -142,6 +172,10 @@ async fn query_literals_and_cell_values_never_reach_logs_or_responses() {
 /// The research app with `steward`'s sentinel dataset committed under
 /// `CONNECTOR`, wired like `common::research_app` (k = 5, budget 100).
 async fn research_app(steward: TenantId) -> Router {
+    let signer = Arc::new(platform_enclave::simulated_token::TokenSigner::generate(
+        "urn:devstack:sim",
+        platform_enclave::simulated_token::SimulatedClaims::default(),
+    ));
     let connector = ConnectorSlug::new(CONNECTOR).expect("slug");
     let mut stack = DevResearchStack::new();
     stack
@@ -166,7 +200,7 @@ async fn research_app(steward: TenantId) -> Router {
         5,
         100,
     ));
-    let service = stack.query_service(settings, research.clone());
+    let service = stack.query_service_with_signer(settings, research.clone(), signer);
     build_app(AppState {
         research: Some(research),
         query: Some(Arc::new(service)),
@@ -174,12 +208,17 @@ async fn research_app(steward: TenantId) -> Router {
     })
 }
 
-/// One `label` column whose last cell is `CELL_SENTINEL`, so casting the
-/// column to an integer fails on that cell.
+/// One `label` column whose last five cells are `CELL_SENTINEL`, so casting
+/// the column to an integer fails on them, and grouping by it releases only
+/// their cohort (k = 5).
 fn sentinel_parquet() -> Vec<u8> {
     let field = Field::new("label", DataType::Utf8, false);
     let schema = Arc::new(Schema::new(vec![field]));
-    let labels = StringArray::from_iter_values(["1", "2", "3", "4", "5", CELL_SENTINEL]);
+    let labels = StringArray::from_iter_values(
+        ["1", "2", "3", "4", "5"]
+            .into_iter()
+            .chain([CELL_SENTINEL; 5]),
+    );
     let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(labels)]).expect("batch");
     let mut buf = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut buf, schema, None).expect("writer");

@@ -257,29 +257,31 @@ pub struct ResearchRequest {
     sealed: Option<SealedMeta>,
 }
 
-/// What a sealed request adds: the grant it names and what the replay store
-/// records.
+/// What a sealed request adds: the grant it names, what the replay store
+/// records, and the checked key its result is sealed to.
 struct SealedMeta {
     grant_id: String,
     request_nonce: [u8; 32],
     envelope_digest: [u8; 32],
+    recipient: VerifiedRecipient,
 }
 
-impl ResearchRequest {
-    /// A plaintext query: the `dev` route and in-process callers.
-    #[cfg(feature = "dev")]
-    pub fn plain(steward: TenantId, connector: ConnectorSlug, sql: &str) -> Self {
-        Self {
-            steward,
-            connector,
-            sql: Zeroizing::new(sql.to_owned()),
-            sealed: None,
+impl SealedMeta {
+    /// The request fields the sealed result is bound to (ADR 0010).
+    fn binding<'a>(&'a self, sql: &'a str) -> ResultBinding<'a> {
+        ResultBinding {
+            grant_id: &self.grant_id,
+            request_nonce: &self.request_nonce,
+            sql,
+            schema_version: None,
         }
     }
 }
 
-impl From<OpenedQuery> for ResearchRequest {
-    fn from(opened: OpenedQuery) -> Self {
+impl ResearchRequest {
+    /// A sealed query, opened inside the enclave, whose recipient key
+    /// [`ConnectorQueryService::verify_recipient`] checked.
+    pub(crate) fn sealed(opened: OpenedQuery, recipient: VerifiedRecipient) -> Self {
         Self {
             steward: opened.steward,
             connector: opened.connector,
@@ -288,7 +290,19 @@ impl From<OpenedQuery> for ResearchRequest {
                 grant_id: opened.grant_id,
                 request_nonce: opened.request_nonce,
                 envelope_digest: opened.envelope_digest,
+                recipient,
             }),
+        }
+    }
+
+    /// A plaintext query: the `dev` route and in-process callers.
+    #[cfg(feature = "dev")]
+    pub fn plain(steward: TenantId, connector: ConnectorSlug, sql: &str) -> Self {
+        Self {
+            steward,
+            connector,
+            sql: Zeroizing::new(sql.to_owned()),
+            sealed: None,
         }
     }
 }
@@ -370,18 +384,6 @@ impl ConnectorQueryService {
         recipient: &TenantPublicKey,
     ) -> Result<VerifiedRecipient, ApiError> {
         crate::sealed::verify_recipient(&*self.vault, researcher, recipient).await
-    }
-
-    /// Seal a research result to `recipient` and sign it with this key set
-    /// (ADR 0010 "Sealed and signed result"). `payload` is the whole response
-    /// body [`research_query`](Self::research_query) returns.
-    pub fn seal_research_result(
-        &self,
-        recipient: &VerifiedRecipient,
-        binding: &ResultBinding<'_>,
-        payload: &SecretBytes,
-    ) -> Result<SealedQueryResponse, ApiError> {
-        crate::sealed::seal_and_sign(&self.identity, recipient, binding, payload.expose())
     }
 
     /// Enable research queries, which check grants and charge budgets
@@ -867,6 +869,17 @@ impl ConnectorQueryService {
         // the query reads the snapshot that is current once it holds a slot.
         self.current_snapshot(steward, connector).await?;
 
+        // The result's `info` is computed again when sealing; checked here so
+        // that after the charge only a sealing fault can fail.
+        if let Some(meta) = &sealed {
+            crate::sealed::result_info(
+                meta.recipient.key().suite(),
+                meta.recipient.researcher(),
+                &meta.binding(&sql),
+            )
+            .map_err(|_| ApiError::Backend)?;
+        }
+
         let guard = match &sealed {
             None => None,
             Some(meta) => {
@@ -1053,6 +1066,12 @@ impl ConnectorQueryService {
             crate::sealed::to_json_zeroizing(&body)
                 .map(|mut json| SecretBytes::new(std::mem::take(&mut *json)))
                 .map_err(|_| ApiError::Backend)
+        })
+        // A sealed request's result leaves sealed to its recipient and
+        // signed, and the replay store keeps those bytes, never the rows.
+        .and_then(|body| match &sealed {
+            None => Ok(body),
+            Some(meta) => self.seal_result(meta, &sql, &body),
         });
         if let Some(guard) = guard {
             // A refused charge spent nothing: the nonce is dropped, so an
@@ -1070,6 +1089,25 @@ impl ConnectorQueryService {
             guard.finish(stored, Instant::now());
         }
         outcome
+    }
+
+    /// `body` sealed to `meta`'s recipient and signed (ADR 0010 "Sealed and
+    /// signed result"): the serialized [`SealedQueryResponse`].
+    fn seal_result(
+        &self,
+        meta: &SealedMeta,
+        sql: &str,
+        body: &SecretBytes,
+    ) -> Result<SecretBytes, ApiError> {
+        let response = crate::sealed::seal_and_sign(
+            &self.identity,
+            &meta.recipient,
+            &meta.binding(sql),
+            body.expose(),
+        )?;
+        serde_json::to_vec::<SealedQueryResponse>(&response)
+            .map(SecretBytes::new)
+            .map_err(|_| ApiError::Backend)
     }
 
     /// [`research_query`](Self::research_query) in a task of its own, so a
@@ -1359,6 +1397,7 @@ mod tests {
 
     use arrow::array::{Int64Array, RecordBatch, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
+    use base64::Engine as _;
     use futures::FutureExt;
     use parquet::arrow::ArrowWriter;
     use platform_connectors::snapshot::SnapshotWriter;
@@ -1563,6 +1602,24 @@ mod tests {
             .ok()
             .expect("grant");
         let grant_id = grant["grant_id"].as_str().expect("grant id").to_owned();
+        // The researcher's enrolled key, which the sealed request names.
+        let keypair =
+            platform_crypto::TenantKeypair::generate(platform_crypto::EnvelopeSuite::Hpk2);
+        let key = keypair.public_key();
+        let record = crate::EnrollmentRecord {
+            hpke_public_key_b64: crate::B64.encode(key.to_raw()),
+            key_id: key.fingerprint(),
+            suite: key.suite().name().to_owned(),
+            created_at_unix: 1,
+        };
+        stack
+            .vault()
+            .put(
+                &platform_storage::TenantPaths::tenant_enrollment(researcher),
+                bytes::Bytes::from(serde_json::to_vec(&record).expect("json")),
+            )
+            .await
+            .expect("put");
         let mut service = stack.query_service(
             EngineSettings {
                 zk: ZkMode::Disabled,
@@ -1579,6 +1636,11 @@ mod tests {
             k: 2,
         }));
         let service = Arc::new(service);
+        let recipient = service
+            .verify_recipient(researcher, &key)
+            .await
+            .ok()
+            .expect("enrolled");
         let spent = || async {
             research
                 .budget_state(steward, &grant_id)
@@ -1596,6 +1658,7 @@ mod tests {
                 grant_id: grant_id.clone(),
                 request_nonce: [4; 32],
                 envelope_digest: [5; 32],
+                recipient: recipient.clone(),
             }),
         };
 
@@ -1669,7 +1732,20 @@ mod tests {
         .expect("the sealed query finished")
         .ok()
         .expect("the stored result");
-        let body: serde_json::Value = serde_json::from_slice(body.expose()).expect("json");
+        // The stored result is sealed to the enrolled key.
+        let response: SealedQueryResponse = serde_json::from_slice(body.expose()).expect("json");
+        let binding = ResultBinding {
+            grant_id: &grant_id,
+            request_nonce: &[4; 32],
+            sql: COHORT_SQL,
+            schema_version: None,
+        };
+        let info = crate::sealed::result_info(key.suite(), researcher, &binding).expect("info");
+        let frame = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&response.sealed_result)
+            .expect("frame");
+        let opened = keypair.open_envelope(&info, &frame).expect("opens");
+        let body: serde_json::Value = serde_json::from_slice(opened.expose()).expect("json");
         assert_eq!(
             body["rows"],
             serde_json::json!([{ "condition": "flu", "n": 3 }])

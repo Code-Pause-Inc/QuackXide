@@ -136,11 +136,14 @@ async fn seal_query_output_runs() {
     .await;
     assert_eq!(status, StatusCode::OK, "grant: {grant}");
     let grant_id = grant["grant_id"].as_str().expect("grant id");
-    let recipient = B64URL.encode(
-        TenantKeypair::generate(EnvelopeSuite::Hpk2)
-            .public_key()
-            .to_raw(),
+    // The researcher's enrolled key: the enclave seals only to it.
+    let key = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
+    let token = common::token_for(SECRET, researcher);
+    assert_eq!(
+        common::enroll_key(&d.app, &token, &key).await,
+        StatusCode::NO_CONTENT
     );
+    let recipient = B64URL.encode(key.to_raw());
     let nonce = B64URL.encode([5u8; 32]);
     let body = run(&[
         "seal-query",
@@ -167,15 +170,9 @@ async fn seal_query_output_runs() {
     ])
     .await
     .expect("sealed");
-    let (status, result) = post(
-        &d.app,
-        "/api/v1/research/query",
-        &common::token_for(SECRET, researcher),
-        &body,
-    )
-    .await;
+    let (status, result) = post(&d.app, "/api/v1/research/query", &token, &body).await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["rows"][0]["condition"], "flu");
+    assert!(result["sealed_result"].is_string(), "{result}");
 }
 
 #[tokio::test]

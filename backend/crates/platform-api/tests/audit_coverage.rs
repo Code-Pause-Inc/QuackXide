@@ -1474,7 +1474,7 @@ async fn sealed_research_query_refusals_are_audited() {
     .await;
     assert_eq!(status, StatusCode::OK, "grant: {grant}");
     let grant_id = grant["grant_id"].as_str().expect("grant id");
-    let sealer = common::Sealer::new(&app, researcher, steward).await;
+    let sealer = common::Sealer::new(&app, SECRET, researcher, steward).await;
     let sql = "SELECT condition, COUNT(*) AS n FROM health GROUP BY condition";
     let rtoken = token_for(researcher);
     let with = |field: &str, value: serde_json::Value| {
