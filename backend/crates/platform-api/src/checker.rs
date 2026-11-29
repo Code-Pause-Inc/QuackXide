@@ -1,7 +1,9 @@
 //! `enclave-check`: checks a deployment's enclave as the researcher's browser
 //! does (ADR 0010 "Browser verification") and seals research queries to it.
 //! It fetches the attestation key set itself, never from the API, and seals
-//! nothing unless every check passes.
+//! nothing unless every check passes. It also checks and opens a sealed
+//! result as the browser does, printing nothing of it unless every check
+//! passes.
 //!
 //! A release build compiles in no trust anchors: no production issuer,
 //! key-set URL or image digest exists until P49 and P50, so whoever checks a
@@ -13,20 +15,26 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use platform_core::TenantId;
-use platform_crypto::{EnvelopeSuite, SuitePolicy};
+use platform_crypto::{EnvelopeSuite, SuitePolicy, TenantKeypair};
 use platform_enclave::bundle::{VerifiedBundle, verify_bundle};
 use platform_enclave::fresh_nonce;
 use platform_enclave::token::{BROWSER_ATTESTATION_AUDIENCE, JwkSet, ReleasePolicy, TokenVerifier};
 use zeroize::Zeroizing;
 
 use crate::key_release::{AttestationBundle, KeyWire, compiled_config_policy, decode_b64url_32};
-use crate::sealed::{SealedQueryPlaintext, seal_query};
+use crate::sealed::{
+    ResultBinding, SEALED_RESPONSE_VERSION, SealedQueryPlaintext, SealedQueryResponse, result_info,
+    seal_query,
+};
 
 const USAGE: &str = "usage:
   enclave-check verify --api <url> [trust]
   enclave-check seal-query --api <url> --researcher <uuid> --grant <id> --steward <uuid>
       --connector <slug> --recipient-key <base64url raw HPK2> --nonce <base64url 32 bytes>
       --sql <text> [trust]
+  enclave-check open-result --api <url> --researcher <uuid> --grant <id>
+      --nonce <base64url 32 bytes> --sql <text> [trust]
+      (the response on stdin; the private key, base64url, in ENCLAVE_CHECK_PRIVATE_KEY)
   enclave-check keygen                      (dev builds only)
 trust: --issuer <iss> --jwks-url <url> --image-digest <sha256:...> (repeatable);
        required, over https, in a release build";
@@ -44,6 +52,17 @@ const SEAL_QUERY_FLAGS: &[&str] = &[
     "--steward",
     "--connector",
     "--recipient-key",
+    "--nonce",
+    "--sql",
+];
+
+const OPEN_RESULT_FLAGS: &[&str] = &[
+    "--api",
+    "--issuer",
+    "--jwks-url",
+    "--image-digest",
+    "--researcher",
+    "--grant",
     "--nonce",
     "--sql",
 ];
@@ -239,6 +258,85 @@ pub async fn run(args: &[String], http: &reqwest::Client) -> Result<String, Stri
     #[cfg(not(feature = "dev"))]
     let defaults = None;
     run_with(args, http, defaults).await
+}
+
+/// `open-result`: check `response_json`, a sealed research response, as the
+/// browser does (ADR 0010 "Sealed and signed result") for the request the
+/// flags name, and print the result. In order: the response's shape and
+/// version, the private key (`HPK2`), a fresh attestation, the key id
+/// against the verified enclave's, both signatures with the verified
+/// bundle's signing keys over the `info` recomputed from the request, then
+/// the open. A wrong grant, nonce or SQL fails at the signature, which
+/// covers `info`. Nothing of the result is printed unless every step passes.
+pub async fn open_result(
+    args: &[String],
+    response_json: &str,
+    private_key_b64: &str,
+    http: &reqwest::Client,
+) -> Result<String, String> {
+    #[cfg(feature = "dev")]
+    let defaults = Some(dev_trust());
+    #[cfg(not(feature = "dev"))]
+    let defaults = None;
+    let flags = Flags::parse(args, OPEN_RESULT_FLAGS)?;
+    let api = flags.require("--api")?;
+    let trust = trust_from(&flags, api, defaults)?;
+    let researcher: TenantId = flags
+        .require("--researcher")?
+        .parse()
+        .map_err(|_| "--researcher is not a tenant id".to_owned())?;
+    let grant = flags.require("--grant")?;
+    let nonce = decode_b64url_32(flags.require("--nonce")?)
+        .ok_or("--nonce must be 32 bytes of base64url".to_owned())?;
+    let sql = flags.require("--sql")?;
+
+    let response: SealedQueryResponse =
+        serde_json::from_str(response_json).map_err(|_| "response: malformed".to_owned())?;
+    if response.version != SEALED_RESPONSE_VERSION {
+        return Err(format!(
+            "response: version {} is not supported",
+            response.version
+        ));
+    }
+    let frame = URL_SAFE_NO_PAD
+        .decode(&response.sealed_result)
+        .map_err(|_| "response: malformed".to_owned())?;
+    let private = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(private_key_b64.trim())
+            .map_err(|_| "ENCLAVE_CHECK_PRIVATE_KEY: not base64url".to_owned())?,
+    );
+    let keypair =
+        TenantKeypair::from_private_key_bytes(&private, SuitePolicy::only(EnvelopeSuite::Hpk2))
+            .map_err(|_| "ENCLAVE_CHECK_PRIVATE_KEY: not an HPK2 private key".to_owned())?;
+
+    let (_, verified) = attest(http, api, &trust).await?;
+    if response.key_id != verified.key_id {
+        return Err("response: key id is not the verified enclave's".to_owned());
+    }
+    let binding = ResultBinding {
+        grant_id: grant,
+        request_nonce: &nonce,
+        sql,
+        schema_version: None,
+    };
+    let info = result_info(keypair.suite(), researcher, &binding)
+        .map_err(|_| "--grant or --sql is not a valid request field".to_owned())?;
+    let keys = verified
+        .signing_keys
+        .to_verifying_keys()
+        .map_err(|_| "signature: the enclave's signing keys do not decode".to_owned())?;
+    let signature = response
+        .signature
+        .to_signature()
+        .map_err(|_| "signature: does not verify".to_owned())?;
+    keys.verify(&info, &frame, &signature)
+        .map_err(|_| "signature: does not verify".to_owned())?;
+    let opened = keypair
+        .open_envelope(&info, &frame)
+        .map_err(|_| "open: does not open with this key".to_owned())?;
+    String::from_utf8(opened.expose().to_vec())
+        .map_err(|_| "open: the result is not UTF-8".to_owned())
 }
 
 async fn run_with(

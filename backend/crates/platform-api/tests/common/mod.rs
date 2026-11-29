@@ -1250,6 +1250,11 @@ impl Sealer {
         serde_json::to_string(&request).expect("json")
     }
 
+    /// The enrolled key pair.
+    pub fn keypair(&self) -> &TenantKeypair {
+        &self.keypair
+    }
+
     /// The result in `response`, opened with the enrolled key, for the
     /// request [`body`](Self::body) built from the same arguments.
     pub fn open(
