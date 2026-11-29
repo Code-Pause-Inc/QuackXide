@@ -9,14 +9,14 @@
 # sealed to the researcher's enrolled key and signed, which enclave-check
 # checks and opens (ADR 0010): publish, request, approve, query under
 # disclosure control and a budget, a replayed envelope answered with the same
-# sealed bytes, revoke, and an approval retry
-# that does not undo the revoke; refusal of tampered tokens; a vault that
-# holds only the upload, its object and manifest sealed and its record in
-# plaintext, both after the upload and after the queries; and, after a
-# restart that lowers the p% rule's p, a stale key set told to re-attest and
-# a deployment refused by both enclave-check and key release. (k cannot be
-# lowered that way: the API refuses to start below its compiled floor.)
-# Needs Docker, curl, openssl and jq.
+# sealed bytes, revoke, and an approval retry that does not undo the revoke;
+# refusal of tampered tokens; a vault that holds only the upload, its object
+# and manifest sealed and its record in plaintext, both after the upload and
+# after the queries (by then with the researcher's enrollment record too);
+# and, after a restart that lowers the p% rule's p, a stale key set told to
+# re-attest and a deployment refused by both enclave-check and key release.
+# (k cannot be lowered that way: the API refuses to start below its compiled
+# floor.) Needs Docker, curl, openssl and jq.
 set -euo pipefail
 
 COMPOSE_FILE="docker-compose.simulated-tee.yml"
@@ -192,14 +192,15 @@ expect_tamper_refused() {
   echo "    ${name} refused with HTTP 503."
 }
 
-# check_vault NAME: copies enclave-api's vault (a directory in the
+# check_vault NAME [PATH...]: copies enclave-api's vault (a directory in the
 # enclave_vault volume, #153) to WORK_DIR/NAME and requires exactly what the
 # upload stores (ADR 0012), at the version and object id the steward
 # declared (DECLARED, the upload header): the object and the manifest as
-# HPK2 envelopes, and the plaintext record. Any other file in the vault
-# fails the check.
+# HPK2 envelopes, and the plaintext record, plus each PATH given. Any other
+# file in the vault fails the check.
 check_vault() {
   local vault="${WORK_DIR}/$1"
+  shift
   local version object dataset stored expected envelope
   version=$(printf '%s' "${DECLARED}" | jq -r .version)
   object=$(printf '%s' "${DECLARED}" | jq -r .object)
@@ -210,7 +211,7 @@ check_vault() {
   mkdir "${vault}"
   docker compose -f "${COMPOSE_FILE}" cp enclave-api:/var/lib/quackxide/vault/. "${vault}"
   stored=$(cd "${vault}" && find . ! -type d | sed 's|^\./||' | sort)
-  expected=$(printf '%s\n' "${snapshot}" "${manifest}" "${record}" | sort)
+  expected=$(printf '%s\n' "${snapshot}" "${manifest}" "${record}" "$@" | sort)
   if [[ "${stored}" != "${expected}" ]]; then
     printf 'ERROR: the vault should hold exactly\n%s\nbut it holds\n%s\n' "${expected}" "${stored}" >&2
     exit 1
@@ -427,8 +428,9 @@ fi
 echo "    Default claims accepted again after the simulator restarted with a new key."
 
 echo "==> [9/10] Checking the vault again after the queries..."
-check_vault after-queries
-echo "    The vault still holds only the upload's two HPK2 envelopes and its record."
+# The researcher's enrollment record holds a public key.
+check_vault after-queries "control/enrollments/${RESEARCHER_ID}.json"
+echo "    The vault still holds only the upload's two HPK2 envelopes and its record, and the researcher's enrollment."
 
 echo "==> [10/10] Restarting enclave-api with a dominance percent below the policy's..."
 # A restart is a new key set; this one also reports p = 9, below the floor of
