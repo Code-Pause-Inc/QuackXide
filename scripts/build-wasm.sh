@@ -38,9 +38,13 @@ fi
 
 # No debug info, and source paths remapped, so no local path (and so no
 # repository name) reaches the shipped bundle.
-RUSTFLAGS="--remap-path-prefix=$ROOT=. --remap-path-prefix=$CARGO_DIR=/cargo" \
-    cargo build --manifest-path "$ROOT/backend/Cargo.toml" --locked \
-    -p envelope-wasm -p enclave-check-wasm --target wasm32-unknown-unknown --profile wasm
+# One build per crate: built together, Cargo would unify the enclave-check
+# crate's dependency features into the seal module.
+for crate in envelope-wasm enclave-check-wasm; do
+    RUSTFLAGS="--remap-path-prefix=$ROOT=. --remap-path-prefix=$CARGO_DIR=/cargo" \
+        cargo build --manifest-path "$ROOT/backend/Cargo.toml" --locked \
+        -p "$crate" --target wasm32-unknown-unknown --profile wasm
+done
 
 rm -rf "$OUT"
 wasm-bindgen --target web --out-dir "$OUT" --out-name envelope \
