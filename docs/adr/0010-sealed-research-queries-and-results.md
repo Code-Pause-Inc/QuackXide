@@ -180,7 +180,9 @@ Byte fields are base64url without padding.
 ### Browser verification
 
 The worker verifies the bundle with P47's `TokenVerifier`, built for
-wasm32 in the P34 browser module. In order, it checks:
+wasm32 into a module of its own (`enclave-check-wasm`) that only the
+researcher's attestation path loads. The P34 seal module stays without it,
+so stewards never download it. In order, it checks:
 
 1. the signature against Google's key set, the issuer, the audience
    `urn:platform:browser-attestation` and the validity window;

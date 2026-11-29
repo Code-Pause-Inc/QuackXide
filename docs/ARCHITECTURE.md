@@ -107,11 +107,14 @@ Client key architecture:
   wasm32 build of the backend's own envelope code (`envelope-wasm`, built by
   `scripts/build-wasm.sh`), so the browser and the enclave share one
   implementation. It seals to a tenant's raw public key, opens with the
-  device's HPKE private key (`openWithDeviceKey`), derives the public
-  key it enrolls, and runs ADR 0010's enclave checks on an evidence bundle
-  (`verifyAttestation`). The module never sees the KEK or file keys. The frame
-  magic names the suite, so a new suite changes no caller. Only the worker
-  loads the module (an ESLint rule refuses its glue elsewhere). One worker
+  device's HPKE private key (`openWithDeviceKey`) and derives the public
+  key it enrolls. `enclaveCheck.ts` loads a second module, the backend's
+  own evidence checks (`enclave-check-wasm`), and runs ADR 0010's enclave
+  checks on an evidence bundle (`verifyAttestation`); only the researcher's
+  attestation path loads it, so steward pages never download it. Neither
+  module sees the KEK or file keys. The frame magic names the suite, so a
+  new suite changes no caller. Only the worker loads the modules (an ESLint
+  rule refuses their glue elsewhere). One worker
   operation seals: `uploadDataset`, a steward's upload (section 2); none
   exposes opening to the UI. The worker's `verifyEnclave` fetches the
   attestation bundle and the issuer's key set, runs the checks and keeps the
@@ -822,10 +825,11 @@ browser ──redirect──▶ Auth0 Universal Login (OIDC code + PKCE)
 | platform-config | Env → `PlatformConfig` (brand/server/storage/research/dataset size) | Hardcoded brand strings |
 | platform-telemetry | JSON tracing init, `SECURITY_AUDIT_EVENT` emitter | Secrets/customer content in events |
 | platform-crypto | AEAD seal/open, HPKE suite pin, envelope frame check and suite names, envelope `info` strings, blind indexes, TOTP, `SecretBytes` | Tenant drive private keys (they don't exist server-side) |
-| envelope-wasm | wasm32 build of `platform-crypto`'s envelope seal and open, public-key derivation and `info` strings, and the evidence-bundle checks (`verifyAttestation`, ADR 0010), for the browser's crypto worker (without the `server` feature: no AEAD helpers, blind indexes or TOTP) | Private keys beyond one open or derivation (zeroized before returning), the drive KEK or file keys; I/O or log output (`tracing` is linked through `platform-enclave`, with no subscriber) |
+| envelope-wasm | wasm32 build of `platform-crypto`'s envelope seal and open, public-key derivation and `info` strings, for the browser's crypto worker (without the `server` feature: no AEAD helpers, blind indexes or TOTP) | Private keys beyond one open or derivation (zeroized before returning), the drive KEK or file keys; I/O or log output (`tracing` is linked through `platform-enclave`, with no subscriber) |
+| enclave-check-wasm | wasm32 build of `platform-enclave`'s evidence-bundle checks (`verifyAttestation`, ADR 0010), loaded only by the researcher's attestation path in the crypto worker | A second verifier implementation; key material |
 | platform-auth | JWT verification (HS256 dev / RS256+JWKS), `TokenSigner`, keygen | Signing keys on verify-only replicas |
 | platform-storage | `TenantPaths` (sole `VaultPath` factory), `VaultStore` trait, the plaintext `SnapshotRecord` | Raw-string storage paths |
-| platform-enclave | `AttestationProvider` seam, Confidential Space token verifier, the evidence-bundle wire types and `verify_bundle` (builds for wasm32, because `envelope-wasm` links it), fail-closed dev stub; token simulator behind the dev-only `simulated` feature | "Trust me" attestation bypasses |
+| platform-enclave | `AttestationProvider` seam, Confidential Space token verifier, the evidence-bundle wire types and `verify_bundle` (builds for wasm32, because `enclave-check-wasm` links it), fail-closed dev stub; token simulator behind the dev-only `simulated` feature | "Trust me" attestation bypasses |
 | platform-connectors | Connector catalog with each mapper's columns, OAuth2 grants, NDJSON bounds, Parquet-out, dataset snapshots (commit, prune, "holds"), the upload body parser and writer | Plaintext persistence |
 | platform-tenancy | Tenant/grant/budget/catalog registries (traits + in-memory), listings' data dictionaries | Disclosure decisions |
 | platform-billing | MoR (Paddle) webhook signature verification, replay guard, status-change ordering by `occurred_at` | Webhook secrets in Debug output |
