@@ -429,7 +429,8 @@ POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none wit
                           result within its row and byte limits? (no ⇒ 422)
                           Drop releases the scope's copy and the Arrow frames
                                               │
-                                        JSON result rows
+                                        JSON result rows (unsealed: the own-data
+                                        route stays unsealed, ADR 0010)
 ```
 
 `quackxide-engine` + `platform-api::query`:
@@ -605,6 +606,7 @@ upload; the **researcher** may run aggregate queries but never read rows.
 Researcher ──▶ POST /api/v1/research/query {version, key_id, grant_id, envelope}
                  key_id names the enclave's key set?  ──no──▶ 409 reattest
                  open envelope with the request key (research-query info)  ──no──▶ 400
+                 recipient key = the researcher's enrolled key?  ──no──▶ 403 + audit
                  grant check (GrantRegistry): active steward→researcher grant,
                      the one grant_id names, on a dataset not deleted?  ──no──▶ 403 + audit
                  attestation gate
@@ -622,7 +624,11 @@ Researcher ──▶ POST /api/v1/research/query {version, key_id, grant_id, env
                      DataFusion decodes the columns the plan reads, and executes
                      DisclosurePolicy (result gate): drop rows where n < k
                  zeroize plaintext; Drop releases frames
-               ─▶ aggregate rows + suppressed_rows + budget_remaining + metering audit event
+                 result (rows, suppressed_rows, budget_remaining, …) sealed to the
+                     recipient key and signed with the result-signing key; the replay
+                     store keeps these bytes
+               ─▶ {version, key_id, sealed_result, signature} + metering audit event
+                  (cleartext: the status code and error bodies, which carry no result data)
 ```
 
 Before a research query, the browser's crypto worker verifies the enclave

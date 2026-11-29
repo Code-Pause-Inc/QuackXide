@@ -670,6 +670,18 @@ uses [Semantic Versioning](https://semver.org/).
   key release and the browser refuse a token from a VM booted without
   Secure Boot (ADR 0010 check 2); production Confidential Space images
   always boot with it. The simulator mints `secboot: true`.
+* Sealed research results (P55, #177; ADR 0010). A sealed research query's
+  result leaves the enclave sealed to the recipient key in the researcher's
+  sealed request, which must equal the researcher's enrolled key on every
+  call, retries included, and signed with the attested result-signing key;
+  the response is `{version, key_id, sealed_result, signature}`, and the
+  replay store keeps those sealed bytes, never the rows. A key that is not
+  the enrolled one is refused (403, audited) before any charge. Error
+  responses stay unsealed and carry no result data.
+  `enclave-check open-result` checks a result as the browser will (key id,
+  both signatures over the request's `info`, then the open) and prints it,
+  taking the response on stdin and the private key from
+  `ENCLAVE_CHECK_PRIVATE_KEY`. The own-data endpoint stays unsealed.
 * Every binary replaces Rust's default panic hook, which printed a
   panic's message to stderr, outside the JSON logs: a panic now logs one
   error event with its location and never its message, which can carry
@@ -973,6 +985,10 @@ uses [Semantic Versioning](https://semver.org/).
   (`frontend/src/lib/crypto/enclaveCheck.ts`). Stewards no longer download
   the enclave checks, which had made the one module about 234 KB with
   brotli. The size targets are in `docs/BENCHMARKS.md`.
+* Release builds no longer refuse sealed research queries at the recipient
+  check: create-once enrollment (P33) has landed, as ADR 0010 requires.
+  Release builds have no query service until production key release
+  (P50), so they still answer 503.
 * `PUT /api/v1/drive/enrollment` no longer replaces an enrolled key: the
   same key again succeeds, a different key is 409 (audited
   `crypto.key_enrollment` "denied"), and a stored record that fails
