@@ -838,7 +838,10 @@ browser ──redirect──▶ Auth0 Universal Login (OIDC code + PKCE)
 | synth-data (dev-only) | Seeded synthetic Parquet (`cohort`, `wide`) for tests, benchmarks and demos | Real or personal data; dependencies on other workspace crates |
 
 Registries in `platform-tenancy` are in-memory implementations behind
-traits; durable backends replace them without touching call sites.
+traits; durable backends replace them without touching call sites. Every
+budget ledger backend must pass `conformance::budget_ledger_conformance`:
+concurrent charges never spend past the limit or lose a charge
+(`docs/TESTING.md`).
 
 ## Cryptography posture
 

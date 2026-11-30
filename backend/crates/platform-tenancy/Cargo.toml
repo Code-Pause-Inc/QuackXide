@@ -17,6 +17,15 @@ async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+
+[features]
+default = []
+# TEST ONLY. The `conformance` module: the checks every registry backend's
+# tests run. Never a default feature; test builds enable it through the
+# dev-dependency below.
+test-support = ["dep:tokio"]
 
 [dev-dependencies]
+platform-tenancy = { path = ".", features = ["test-support"] }
 tokio.workspace = true

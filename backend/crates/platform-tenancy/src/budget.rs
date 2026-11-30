@@ -81,7 +81,7 @@ pub trait BudgetLedger: Send + Sync {
 }
 
 /// In-memory ledger. A durable backend must make `charge` an atomic
-/// conditional update.
+/// conditional update, and its tests run `conformance::budget_ledger_conformance`.
 #[derive(Default)]
 pub struct InMemoryBudgetLedger {
     by_grant: Mutex<HashMap<String, Entry>>,
@@ -168,7 +168,15 @@ impl BudgetLedger for InMemoryBudgetLedger {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn in_memory_ledger_passes_the_conformance_checks() {
+        crate::conformance::budget_ledger_conformance(Arc::new(InMemoryBudgetLedger::default()))
+            .await;
+    }
 
     #[tokio::test]
     async fn top_up_once_applies_each_key_once() {
