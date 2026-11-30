@@ -233,11 +233,18 @@ the data. Each costs a unit.
 SELECT id, salary FROM people
 ```
 
-`no_table`: no `FROM`, or a `VALUES` list.
+`no_table`: no `FROM`, a `VALUES` list, or a table function such as
+`generate_series` or `range`, whose rows the query makes itself rather than
+reads from the dataset.
 
 ```sql
 -- Refused: no_table
 SELECT 9999 AS n
+```
+
+```sql
+-- Refused: no_table
+SELECT COUNT(*) AS n FROM generate_series(1, 10)
 ```
 
 `join`: any join, a comma between two tables included.

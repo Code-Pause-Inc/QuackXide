@@ -477,6 +477,12 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+* The disclosure gate refuses a query whose table is a table function
+  (`generate_series`, `range`), alone or in a subquery or CTE, with reason
+  `no_table`, as `docs/ARCHITECTURE.md` already said it did: below the
+  aggregate only a scan of a table the query scope registered passes. Such
+  a query read no dataset rows. A table function joined to the dataset was
+  already refused.
 * `POST /admin/webhooks/mor` answers a body over its 256 KiB limit with
   413, not 400.
 * `README.md` and `docs/ARCHITECTURE.md` no longer describe live

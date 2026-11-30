@@ -641,7 +641,9 @@ Four enforcement layers at one choke point, all in code:
 
 * **Plan level** (`policy::is_aggregate_only` + `disclosure::verify_count_column`,
   shared with ZK mode): an allowlist, not a denylist. A plan is a single
-  table scan, optionally filtered or column-renamed (nothing else may sit
+  scan of a dataset table, one the query scope registered, so never a
+  table function such as `generate_series`, whose rows the query makes
+  itself; optionally filtered or column-renamed (nothing else may sit
   below the aggregate, so it reads every matching row), feeding exactly
   one `Aggregate` with plain `GROUP BY`, with only projection, filter,
   sort, and limit above it. Aggregates are limited to `COUNT`, `SUM` and

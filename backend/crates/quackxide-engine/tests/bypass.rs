@@ -253,6 +253,13 @@ const CASES: &[(&str, &str, Expect)] = &[
     // No table at all.
     ("no_from", "SELECT 9999 AS n", Refused("no_table")),
     ("count_no_from", "SELECT COUNT(*) AS n", Refused("no_table")),
+    // A table function is a table scan of rows the query makes itself, not
+    // of the dataset, alone as well as joined (`series_join`).
+    ("series_alone", "SELECT COUNT(*) AS n FROM generate_series(1, 10)", Refused("no_table")),
+    ("range_alone", "SELECT COUNT(*) AS n, SUM(value) AS s FROM range(10)", Refused("no_table")),
+    ("series_in_subquery", "SELECT COUNT(*) AS n FROM (SELECT value FROM generate_series(1, 10)) t", Refused("no_table")),
+    ("series_in_cte", "WITH s AS (SELECT value AS v FROM generate_series(1, 10)) SELECT v, COUNT(*) AS n FROM s GROUP BY v", Refused("no_table")),
+    ("series_rows", "SELECT value FROM generate_series(1, 3)", Refused("no_aggregate")),
 ];
 
 #[rustfmt::skip]
@@ -307,6 +314,7 @@ const ZK_CASES: &[(&str, &str, Expect)] = &[
     ("aggregate_over_aggregate", "SELECT COUNT(*) AS n, MAX(d) AS d FROM (SELECT dept AS d, COUNT(*) AS c FROM people GROUP BY dept) t", Refused("aggregate_not_permitted")),
     ("no_from", "SELECT 'p15' AS id", Refused("no_table")),
     ("count_no_from", "SELECT COUNT(*) AS n", Refused("no_table")),
+    ("series_alone", "SELECT COUNT(*) AS n FROM generate_series(1, 10)", Refused("no_table")),
 ];
 
 #[tokio::test]

@@ -2,12 +2,13 @@
 //!
 //! With `ZkMode::Enabled` the engine permits only aggregate-shaped results.
 //! The check inspects the DataFusion logical plan, not the SQL text, and is
-//! an allowlist: one `Aggregate` over one table scan, wrapped in
-//! projections, filters, sorts, limits, and aliases. Below the aggregate
+//! an allowlist: one `Aggregate` over one scan of a dataset table, wrapped
+//! in projections, filters, sorts, limits, and aliases. Below the aggregate
 //! only filters and column renames may appear, so it reads every matching
 //! row. Joins, set operations, windows, grouping sets (`ROLLUP`, `CUBE`,
 //! `GROUPING SETS`), sorts or limits below the aggregate, `DISTINCT`,
-//! `VALUES`, subquery expressions, and aggregates that return member values
+//! `VALUES`, table functions (`generate_series`, `range`), subquery
+//! expressions, and aggregates that return member values
 //! (`min`, `max`, `array_agg`, `string_agg`, `first_value`, …) are refused
 //! rather than analysed. Grouping sets put subtotal rows beside group rows,
 //! so one result could be differenced to recover a suppressed cohort; `min`
@@ -37,10 +38,13 @@ use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Schema};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::datasource::source_as_provider;
 use datafusion::logical_expr::execution_props::ExecutionProps;
 use datafusion::logical_expr::expr::{AggregateFunction, Cast};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, JoinType, LogicalPlan, Operator};
+use datafusion::logical_expr::{
+    BinaryExpr, Expr, ExprSchemable, JoinType, LogicalPlan, Operator, TableScan,
+};
 use datafusion::physical_expr::create_physical_expr;
 
 /// Aggregates that return one summary value per group. Not `min` or `max`:
@@ -54,7 +58,9 @@ pub const PERMITTED_AGGREGATES: &[&str] = &["count", "sum", "avg"];
 pub enum PlanRefusal {
     /// The result is not an aggregate: its rows would be the table's.
     NoAggregate,
-    /// The query reads no table: no `FROM`, or a `VALUES` list.
+    /// The query reads no dataset table: no `FROM`, a `VALUES` list, or a
+    /// table function such as `generate_series`, whose rows the query makes
+    /// itself.
     NoTable,
     Join,
     /// `UNION`, `INTERSECT` or `EXCEPT`. `INTERSECT` and `EXCEPT` are
@@ -398,7 +404,8 @@ fn rows_reach_unchanged(plan: &LogicalPlan) -> Result<(), PlanRefusal> {
         return Err(PlanRefusal::Subquery);
     }
     match plan {
-        LogicalPlan::TableScan(_) => Ok(()),
+        LogicalPlan::TableScan(scan) if is_dataset_scan(scan) => Ok(()),
+        LogicalPlan::TableScan(_) => Err(PlanRefusal::NoTable),
         LogicalPlan::Projection(projection) => {
             if !projection.expr.iter().all(is_column) {
                 return Err(PlanRefusal::ComputedBelowAggregate);
@@ -412,6 +419,14 @@ fn rows_reach_unchanged(plan: &LogicalPlan) -> Result<(), PlanRefusal> {
         LogicalPlan::Sort(_) | LogicalPlan::Limit(_) => Err(PlanRefusal::LimitBelowAggregate),
         other => Err(refused_operator(other)),
     }
+}
+
+/// Whether `scan` reads a table that a `QueryScope` registered, a steward's
+/// decrypted dataset (`ParquetTable`). A table function such as
+/// `generate_series` or `range` is planned as a table scan too, of rows the
+/// query makes itself, and so would any other provider a session held.
+fn is_dataset_scan(scan: &TableScan) -> bool {
+    source_as_provider(&scan.source).is_ok_and(|provider| provider.is::<crate::ParquetTable>())
 }
 
 /// The reason for an operator the gate admits nowhere.
