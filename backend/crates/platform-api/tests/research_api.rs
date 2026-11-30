@@ -615,6 +615,15 @@ const SYNTHETIC: &str = "upload_cohort";
 /// queries run in zero-knowledge mode, and the p% rule's `p` is
 /// `dominance_percent`.
 async fn synthetic_cohort_app(steward: TenantId, dominance_percent: u64) -> Router {
+    synthetic_cohort_app_with(steward, 5, dominance_percent).await
+}
+
+/// As [`synthetic_cohort_app`], with the cohort threshold `min_cohort`.
+async fn synthetic_cohort_app_with(
+    steward: TenantId,
+    min_cohort: u64,
+    dominance_percent: u64,
+) -> Router {
     let keypair = TenantKeypair::generate(EnvelopeSuite::CURRENT);
     let key = keypair.public_key();
     let vault: Arc<dyn platform_storage::VaultStore> =
@@ -622,7 +631,7 @@ async fn synthetic_cohort_app(steward: TenantId, dominance_percent: u64) -> Rout
     let mut stack = DevResearchStack::with_vault(vault.clone());
     stack.register_key(steward, keypair);
     let research = Arc::new(
-        ResearchService::new(ResearchStores::in_memory(), vault.clone(), 5, 100)
+        ResearchService::new(ResearchStores::in_memory(), vault.clone(), min_cohort, 100)
             .with_dominance_percent(dominance_percent),
     );
     let service = stack.query_service_with_attestation(
@@ -722,12 +731,31 @@ async fn dominated_sums_are_masked_in_research_and_own_data_responses() {
 }
 
 /// `RESEARCH_DOMINANCE_PERCENT=0` refuses every gated query, even one with
-/// no sum, as a zero cohort size does.
+/// no sum, as a cohort size below the floor does.
 #[tokio::test]
 async fn a_zero_dominance_percent_refuses_every_gated_query() {
     let steward = TenantId::generate();
     let researcher = TenantId::generate();
     let app = synthetic_cohort_app(steward, 0).await;
+    let sql = format!("SELECT condition, COUNT(*) AS n FROM {SYNTHETIC} GROUP BY condition");
+    for (endpoint, status, body) in research_and_own_data(&app, steward, researcher, &sql).await {
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{endpoint}: {body}"
+        );
+    }
+}
+
+/// A cohort size below the compiled floor refuses every gated query, even
+/// one whose every cohort is large, wherever the query service got it:
+/// configuration cannot lower `k` (startup refuses it too).
+#[tokio::test]
+async fn a_cohort_size_below_the_floor_refuses_every_gated_query() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let below = platform_config::MIN_COHORT_FLOOR - 1;
+    let app = synthetic_cohort_app_with(steward, below, 10).await;
     let sql = format!("SELECT condition, COUNT(*) AS n FROM {SYNTHETIC} GROUP BY condition");
     for (endpoint, status, body) in research_and_own_data(&app, steward, researcher, &sql).await {
         assert_eq!(

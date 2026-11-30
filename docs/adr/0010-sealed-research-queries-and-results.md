@@ -247,7 +247,7 @@ budget:
 
 Replay protection and retries: each key set keeps its recorded nonces in
 memory. A nonce is inserted, atomically and only if absent, immediately
-before the budget charge (wherever P54 places it), with the SHA-256 of its
+before the budget charge, with the SHA-256 of its
 envelope. It stays recorded whatever follows, unless the charge is refused:
 a refused charge spends nothing, so its nonce is dropped and the same
 request can be sent again. Every recorded nonce was charged a unit, which
@@ -261,8 +261,8 @@ with it.
 * The same nonce with a different envelope is refused with 409, and so is
   a retry while the first query is still running.
 * A query that ended in an error after its charge stores that error
-  response, replayed unchanged. The client retries under a new nonce, and
-  whether that is charged again follows P54's budget order.
+  response, replayed unchanged. The client retries under a new nonce, a
+  new query that is charged again (P54).
 
 A stored response is dropped one token lifetime (an hour) after it is
 stored, since a client retries within its session, which lasts at most

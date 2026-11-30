@@ -174,7 +174,7 @@ allowed types.
   column is handled. `SUBSTR(id, 2, 2)` (`group_by_substr_id`) is
   refused with the other functions; it already released no rows.
 * **Refusals cost budget and give no reason** until P60. A refused query
-  is a plan refusal, charged under the order P54 decides, and returns
+  is a plan refusal, which is charged (P54), and returns
   the same `ZkPolicy` error as every other plan refusal. Researchers
   will spend units learning the rules, which raises the value of P60's
   typed reasons and researcher guide; P60 adds one reason for this

@@ -519,6 +519,13 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+* Configuration can no longer turn cohort suppression off (P54, #173).
+  `RESEARCH_MIN_COHORT_SIZE` has a compiled floor,
+  `platform_config::MIN_COHORT_FLOOR`: 11 in release builds and 2 in `dev`
+  builds, the attestation policies' floors. Startup refuses a lower value
+  in every mode, where before development mode accepted `k = 1`, which
+  released every cohort. The query service refuses every zero-knowledge and
+  research query if its `k` is below the floor, however it was built.
 * The attestation token verifier requires `secboot: true` (#167), so
   key release and the browser refuse a token from a VM booted without
   Secure Boot (ADR 0010 check 2); production Confidential Space images
@@ -773,6 +780,24 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+* The research budget's charge order is settled (P54, #173): one unit is
+  charged after the grant, attestation and snapshot-record checks and
+  before the plaintext slot, key release, decryption and planning, with no
+  refunds. `docs/ARCHITECTURE.md`, `docs/THREAT_MODEL.md` and ADRs 0010-0013
+  now say so: refusals before the charge are free, and everything after it
+  costs the unit, a plan-gate refusal and an outage alike (a failing key
+  release or no plaintext slot, each with a new test).
+* `engine.query` records every way a query stops once it passes the
+  attestation gate (a research query also its charge), own-data and
+  research alike, and never the SQL (P54, #173). A refusal is "denied"
+  with a reason class (`reason=plan`, `count_column`,
+  `threshold_configuration`, `execution` or `resource`; a resource limit
+  still names itself), so SQL that cannot run is now "denied" with
+  `reason=execution` rather than "failed". "failed" is kept for failures
+  (5xx), now also those before the engine runs, such as a key release that
+  fails, so every charged research query reaches the meter. The engine's
+  `QueryError::Disclosure` carries a `DisclosureRefusal` (`CountColumn` or
+  `Configuration`) instead of a string.
 * The browser's wasm code is two modules (#239): the seal module
   (`envelope-wasm`) and the enclave-check module (`enclave-check-wasm`),
   which only the researcher's attestation path loads

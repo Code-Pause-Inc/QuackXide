@@ -485,7 +485,7 @@ async fn an_enrollment_record_that_fails_verification_is_a_backend_fault() {
 }
 
 #[tokio::test]
-async fn query_path_audits_attestation_and_execution_including_failure() {
+async fn query_path_audits_attestation_and_execution_including_refusal() {
     let capture = AuditCapture::install();
     let tenant = TenantId::generate();
     let app = full_app(tenant, ZkMode::Disabled).await;
@@ -502,7 +502,7 @@ async fn query_path_audits_attestation_and_execution_including_failure() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Broken SQL → failed execution, still audited.
+    // Broken SQL → refused, still audited, with its reason class and no SQL.
     let (status, _) = send(
         &app,
         "POST",
@@ -523,10 +523,12 @@ async fn query_path_audits_attestation_and_execution_including_failure() {
         "{:?}",
         capture.events()
     );
-    assert!(
-        capture.contains("engine.query", "failed"),
-        "{:?}",
-        capture.events()
+    assert_tenant_event(
+        &capture,
+        "engine.query",
+        "denied",
+        tenant,
+        "connector=quickbooks reason=execution zk=false",
     );
 }
 
@@ -2148,13 +2150,13 @@ async fn resource_limit_refusals_are_audited() {
     assert_eq!(
         details,
         [
-            "connector=quickbooks limit=result_rows zk=false".to_owned(),
-            "connector=quickbooks limit=input_bytes zk=false".to_owned(),
-            "connector=quickbooks limit=time zk=false".to_owned(),
-            "connector=quickbooks limit=slot_wait zk=false".to_owned(),
+            "connector=quickbooks reason=resource limit=result_rows zk=false".to_owned(),
+            "connector=quickbooks reason=resource limit=input_bytes zk=false".to_owned(),
+            "connector=quickbooks reason=resource limit=time zk=false".to_owned(),
+            "connector=quickbooks reason=resource limit=slot_wait zk=false".to_owned(),
             format!(
-                "research steward={steward} connector=quickbooks limit=result_rows \
-                 budget_remaining=9"
+                "research steward={steward} connector=quickbooks reason=resource \
+                 limit=result_rows budget_remaining=9"
             ),
         ],
         "{events:?}"
@@ -2168,6 +2170,141 @@ async fn resource_limit_refusals_are_audited() {
             !event.detail.contains("SELECT") && !event.detail.contains("revenue"),
             "{event:?}"
         );
+    }
+}
+
+/// Releases no key, as when key release is down: every open fails.
+struct NoKeyRelease(DevKeyProvider);
+
+#[async_trait]
+impl EnclaveKeyProvider for NoKeyRelease {
+    fn key_suite(&self, tenant: TenantId) -> Option<EnvelopeSuite> {
+        self.0.key_suite(tenant)
+    }
+
+    async fn open_envelope(
+        &self,
+        _tenant: TenantId,
+        _info: &[u8],
+        _envelope: &[u8],
+    ) -> Result<SecretBytes, ApiError> {
+        Err(ApiError::Backend)
+    }
+}
+
+/// A zero-knowledge query service over one QuickBooks sync for `tenant`,
+/// with cohort threshold `min_cohort`; with `release` false it releases no
+/// key.
+async fn gated_query_service(
+    tenant: TenantId,
+    min_cohort: u64,
+    release: bool,
+) -> ConnectorQueryService {
+    let keypair = TenantKeypair::generate(EnvelopeSuite::CURRENT);
+    let vault = synced_vault(tenant, &keypair, 1).await;
+    let dev = DevKeyProvider::new(tenant, keypair);
+    let keys: Arc<dyn EnclaveKeyProvider> = if release {
+        Arc::new(dev)
+    } else {
+        Arc::new(NoKeyRelease(dev))
+    };
+    ConnectorQueryService::new(
+        vault,
+        keys,
+        dev_attestation(),
+        EngineSettings {
+            zk: ZkMode::Enabled,
+            max_concurrent_queries: 4,
+            limits: QueryLimits::default(),
+        },
+        false,
+    )
+    .with_min_cohort(min_cohort)
+}
+
+/// Once past the attestation gate (a research query also past its charge),
+/// every other way a query stops is one `engine.query` record too, never
+/// naming the SQL: a refusal is "denied" with its reason class, own-data
+/// and research alike, and a failure (5xx) is "failed", so a research query
+/// charged and then failed still reaches the meter.
+#[tokio::test]
+async fn query_refusals_are_audited_with_their_reason_class() {
+    let capture = AuditCapture::install();
+    let tenant = TenantId::generate();
+    let connector = ConnectorSlug::new("quickbooks").expect("slug");
+    let aggregate = "SELECT currency, COUNT(*) AS n FROM quickbooks GROUP BY currency";
+    let row_level = "SELECT currency, total FROM quickbooks";
+
+    let gated = gated_query_service(tenant, 2, true).await;
+    for sql in [
+        row_level,
+        "DROP TABLE quickbooks",
+        "SELECT currency, SUM(total) AS revenue FROM quickbooks GROUP BY currency",
+        "SELECT nope FROM quickbooks",
+    ] {
+        assert!(gated.query(tenant, &connector, sql).await.is_err(), "{sql}");
+    }
+    let below_floor =
+        gated_query_service(tenant, platform_config::MIN_COHORT_FLOOR - 1, true).await;
+    assert!(
+        below_floor
+            .query(tenant, &connector, aggregate)
+            .await
+            .is_err()
+    );
+
+    // Research: a plan refusal, then a key that is never released; both are
+    // charged.
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let research = Arc::new(ResearchService::new(
+        ResearchStores::in_memory(),
+        Arc::new(ObjectStoreVault::new_in_memory()),
+        2,
+        100,
+    ));
+    assert!(
+        research
+            .grant(steward, researcher, &connector, Some(10))
+            .await
+            .is_ok()
+    );
+    let plain = |sql| ResearchRequest::plain(steward, connector.clone(), sql);
+    let service = gated_query_service(steward, 2, true)
+        .await
+        .with_research(research.clone());
+    let refused = service.research_query(researcher, plain(row_level)).await;
+    assert!(matches!(refused, Err(ApiError::QueryRejected(_))));
+    let no_key = gated_query_service(steward, 2, false)
+        .await
+        .with_research(research);
+    let failed = no_key.research_query(researcher, plain(aggregate)).await;
+    assert!(matches!(failed, Err(ApiError::Backend)));
+
+    let events = capture.events();
+    let records: Vec<String> = events
+        .iter()
+        .filter(|e| e.audit_kind == "engine.query")
+        .map(|e| format!("{} {}: {}", e.tenant_id, e.outcome, e.detail))
+        .collect();
+    let research = format!("research steward={steward} connector=quickbooks");
+    assert_eq!(
+        records,
+        [
+            format!("{tenant} denied: connector=quickbooks reason=plan zk=true"),
+            format!("{tenant} denied: connector=quickbooks reason=plan zk=true"),
+            format!("{tenant} denied: connector=quickbooks reason=count_column zk=true"),
+            format!("{tenant} denied: connector=quickbooks reason=execution zk=true"),
+            format!("{tenant} denied: connector=quickbooks reason=threshold_configuration zk=true"),
+            format!("{researcher} denied: {research} reason=plan budget_remaining=9"),
+            format!("{researcher} failed: {research} budget_remaining=8"),
+        ],
+        "{events:?}"
+    );
+    for event in &events {
+        for sql in ["SELECT", "DROP TABLE", "nope", "revenue"] {
+            assert!(!event.detail.contains(sql), "{event:?}");
+        }
     }
 }
 
