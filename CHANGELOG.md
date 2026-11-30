@@ -8,6 +8,24 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* A durable tenant registry (P62, #179; ADR 0016). `VaultStore` gains a
+  versioned read (`get_versioned`) and an update-if-unchanged write
+  (`put_if_unchanged`, `PutMode::Update` naming the read's e-tag and
+  generation, `PreconditionFailed` when another write landed), and
+  `platform_tenancy::store` keeps registries as versioned JSON records in
+  the vault bucket under `control/registry/`: create-only writes for keys
+  and new records, update-if-unchanged writes for every change, no
+  deletes, and a record that does not parse, names another schema version
+  or contradicts itself answered as `Unavailable` (502), never as absent.
+  `VaultTenantRegistry` passes the conformance suite on one instance and
+  on two instances over one bucket, reads everything back after a
+  restart, and finishes a provision that stopped after its subscription
+  key when the webhook retries. `platform-api` opens the store at startup
+  and builds the tenant registry over it; a store that is unreachable,
+  unreadable or newer than the binary refuses startup with a
+  `service.start` "denied" event. Beside the dev-only local-directory
+  vault, which has no conditional writes, the registries stay in memory.
+
 * ADR 0016 (P61, #178) chooses the durable registry store: versioned
   JSON records in the vault's GCS bucket under `control/registry/`,
   changed only by create-only and update-if-unchanged writes, tested on
@@ -833,6 +851,12 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+* Production mode refuses to start while a registry is in memory (P62,
+  #179): today the grant, budget and catalog registries always are, so
+  `platform-api` refuses, with a `service.start` "denied" event, until P62
+  makes them durable. Provisioning no longer writes the
+  `control/tenants/{tenant}.json` marker, which nothing read; the tenant
+  record in the registry store replaces it.
 * The research budget's charge order is settled (P54, #173): one unit is
   charged after the grant, attestation and snapshot-record checks and
   before the plaintext slot, key release, decryption and planning, with no

@@ -103,7 +103,7 @@ could then decrypt; policy changes and break-glass access are audited
 | Replay a researcher's sealed query to spend their budget | Each request nonce is recorded per key set just before the charge; the same envelope again gets the stored response uncharged, another envelope under the nonce is refused | Built, tested (`sealed_research_query.rs`) |
 | Read results at the API edge | Results sealed inside the enclave to the recipient key in the researcher's sealed request, which must equal the researcher's enrolled key, and signed with the attested result-signing key (ADR 0010). This holds only with create-once enrollment (P33), so an operator cannot overwrite the enrolled key, and TLS inside the VM (P67), so no operator sees bearer tokens where TLS ends: an operator with both a researcher's token and write access to their enrollment can send its own request under its own recipient key and read the result | Seal, signature and recipient-key check built and tested (`platform_api::sealed`, `sealed_result_api.rs`); the recipient check refuses with 503 in a release build until P33, so only `dev` builds on the simulated TEE accept sealed results; until P67, sealed results do not hold against an operator who sees bearer tokens; **not yet wired into the sealed research route** (P55) — results currently leave as JSON over TLS |
 | Swap or replay ciphertext between objects | HPKE `info` / AES-GCM AAD bind tenant, object, role, and chunk | Built, tested |
-| Rewrite the registry: reset, raise or roll back a grant's budget, un-revoke or forge a grant, rewrite requests, listings or tenant status | Durable registries are plaintext, unsigned records in the vault bucket (ADR 0016), so none; bucket IAM limits who can write, the API audits only its own changes, and Cloud Storage's Data Access audit logs, where enabled, record each object write (P64, P77). No row leaves: queries still pass the grant check, plan gate and suppression inside the enclave | **Residual risk** once P62 makes the registries durable (today they are in enclave memory) — see below |
+| Rewrite the registry: reset, raise or roll back a grant's budget, un-revoke or forge a grant, rewrite requests, listings or tenant status | Durable registries are plaintext, unsigned records in the vault bucket (ADR 0016), so none; bucket IAM limits who can write, the API audits only its own changes, and Cloud Storage's Data Access audit logs, where enabled, record each object write (P64, P77). No row leaves: queries still pass the grant check, plan gate and suppression inside the enclave | **Residual risk** for tenant status, whose records are durable; grants, budgets, listings and requests are in enclave memory until P62 makes them durable, and production refuses to start meanwhile — see below |
 
 ### A3. External attacker
 
@@ -265,11 +265,13 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   type families and free-text descriptions), is readable by every
   signed-in tenant as well as the operator. It is what the steward chose
   to publish, and nothing checks that a description holds no data values.
-  Once the registries are durable (P62, ADR 0016), the operator also reads
-  their records in the bucket: each tenant's subscription, customer and
-  plan, who holds grants on whose datasets, each grant's limit and spend
-  and, through the bucket's noncurrent versions, when each charge was
-  made, and access requests with the researcher's note.
+  The operator also reads the durable registries' records in the bucket
+  (ADR 0016): each tenant's subscription, customer, plan, status and
+  connector toggles, with each tenant's earlier versions through the
+  bucket's noncurrent versions. Once P62 makes the grant, budget and
+  catalog registries durable too, that includes who holds grants on whose
+  datasets, each grant's limit and spend and when each charge was made,
+  and access requests with the researcher's note.
 * **The served client and its checker.** The checks run in code the
   server delivers, so an operator who changes the served bundle can skip
   them. `enclave-check` lets anyone check a deployment from outside; it
@@ -296,12 +298,14 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   it finds it, so it shows a forged snapshot, a rollback or a rewritten
   record's suite as the current state. Closing this needs an enclave
   signing key bound to attestation.
-* **Unauthenticated registry records.** Once the registries are durable
-  (P62), they are plaintext JSON records in the vault bucket, changed only
-  through conditional writes but neither signed nor encrypted (ADR 0016).
-  Whoever can write the bucket can reset or raise a grant's budget, put
-  back an older version of its entry, un-revoke a grant or forge one, and
-  rewrite access requests, listings and tenant status, with no audit event
+* **Unauthenticated registry records.** Durable registries are plaintext
+  JSON records in the vault bucket, changed only through conditional
+  writes but neither signed nor encrypted (ADR 0016); the tenant registry
+  is one now, and the grant, budget and catalog registries become ones in
+  P62. Whoever can write the bucket can rewrite a tenant's status or
+  connector toggles today and, once those land, reset or raise a grant's
+  budget, put back an older version of its entry, un-revoke a grant or
+  forge one, and rewrite access requests and listings, with no audit event
   from the API. The budget then no longer bounds differencing for that
   grant, and a forged grant lets a researcher run aggregate queries the
   steward never allowed; rows never leave, since every query still passes

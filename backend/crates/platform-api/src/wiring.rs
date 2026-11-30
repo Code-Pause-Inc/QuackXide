@@ -10,6 +10,13 @@
 //! `KEY_RELEASE_URL` names the simulated TEE's key-release stand-in, on the
 //! same research service the research routes use.
 //!
+//! The registries live in the vault (ADR 0016): [`open_registry_store`]
+//! checks the registry store's schema version before anything is served,
+//! and the tenant registry is built over it. The dev-only local-directory
+//! vault has no conditional writes, so with it the registries stay in
+//! memory. The grant, budget and catalog registries are in memory until
+//! P62 makes them durable too, so production mode refuses to start.
+//!
 //! Before any of that, [`PlatformConfig::enforce_production`] runs the
 //! production-mode gate
 //! (ADR 0009).
@@ -20,24 +27,32 @@ use platform_auth::JwtVerifier;
 use platform_config::{PlatformConfig, Service};
 use platform_storage::{ObjectStoreVault, VaultStore};
 use platform_telemetry::{AuditKind, security_audit_event};
+use platform_tenancy::{InMemoryTenantRegistry, RegistryStore, TenantRegistry};
 
 use crate::AppState;
 use crate::admin::{self, ProvisioningService};
 use crate::research::{ResearchService, ResearchStores};
 
-/// Builds the API state from `config`: vault, token verifier, attestation,
-/// research access, the confidential query service and provisioning.
+/// Builds the API state from `config`: vault, registry store, token
+/// verifier, attestation, research access, the confidential query service
+/// and provisioning.
 /// Refuses, with an audit event, a configuration this build or production
 /// mode must not run; nothing is built before the production-mode gate.
 pub async fn build_state(config: PlatformConfig) -> anyhow::Result<AppState> {
     config
         .enforce_production(Service::PlatformApi)
         .map_err(|refusal| anyhow::anyhow!("refusing to start: {refusal}"))?;
+    refuse_in_memory_registries(&config)?;
 
     let local_dir = std::env::var("STORAGE_LOCAL_DIR")
         .ok()
         .filter(|dir| !dir.trim().is_empty());
-    let vault: Arc<dyn VaultStore> = match (config.storage.bucket.as_deref(), local_dir) {
+    // The vault, and whether the registries can live in it: only the
+    // local-directory vault lacks the conditional writes they need.
+    let (vault, registries_in_vault): (Arc<dyn VaultStore>, bool) = match (
+        config.storage.bucket.as_deref(),
+        local_dir,
+    ) {
         (Some(_), Some(_)) => {
             let reason = "set STORAGE_BUCKET or STORAGE_LOCAL_DIR, not both";
             security_audit_event(AuditKind::ServiceStart, None, "denied", reason);
@@ -46,9 +61,8 @@ pub async fn build_state(config: PlatformConfig) -> anyhow::Result<AppState> {
         #[cfg(feature = "dev")]
         (None, Some(dir)) => {
             tracing::warn!(vault = "local", %dir, "STORAGE_LOCAL_DIR set — local-directory vault (dev only)");
-            Arc::new(ObjectStoreVault::new_local_dir(std::path::Path::new(
-                dir.trim(),
-            ))?)
+            let vault = ObjectStoreVault::new_local_dir(std::path::Path::new(dir.trim()))?;
+            (Arc::new(vault), false)
         }
         // A release build never stores tenant data outside the bucket.
         #[cfg(not(feature = "dev"))]
@@ -59,15 +73,26 @@ pub async fn build_state(config: PlatformConfig) -> anyhow::Result<AppState> {
         }
         (Some(bucket), None) => {
             tracing::info!(vault = "gcs", "storage vault: Google Cloud Storage");
-            Arc::new(ObjectStoreVault::new_gcs(bucket, &config.storage.client)?)
+            let vault = ObjectStoreVault::new_gcs(bucket, &config.storage.client)?;
+            (Arc::new(vault), true)
         }
         (None, None) => {
             tracing::warn!(
                 vault = "memory",
                 "STORAGE_BUCKET unset — in-memory vault (dev only; data is lost on restart)"
             );
-            Arc::new(ObjectStoreVault::new_in_memory())
+            (Arc::new(ObjectStoreVault::new_in_memory()), true)
         }
+    };
+    let registry_store = if registries_in_vault {
+        Some(open_registry_store(vault.clone()).await?)
+    } else {
+        tracing::warn!(
+            registries = "memory",
+            "the local-directory vault has no conditional writes — in-memory registries \
+             (dev only; tenants are lost on restart)"
+        );
+        None
     };
 
     let jwt = config.auth.hs256_secret.as_ref().map(|secret| {
@@ -131,11 +156,10 @@ pub async fn build_state(config: PlatformConfig) -> anyhow::Result<AppState> {
         }
     };
 
-    // The in-memory registry is not durable; provisioning also writes a
-    // control-plane marker to the vault.
-    let registry: Arc<dyn platform_tenancy::TenantRegistry> = Arc::new(
-        platform_tenancy::InMemoryTenantRegistry::new(admin::default_connector_slugs()),
-    );
+    let registry: Arc<dyn TenantRegistry> = match &registry_store {
+        Some(store) => Arc::new(store.tenants(admin::default_connector_slugs())),
+        None => Arc::new(InMemoryTenantRegistry::new(admin::default_connector_slugs())),
+    };
     let provisioning = Some(Arc::new(ProvisioningService::new(registry, vault.clone())));
     if config.billing.paddle_webhook_secret.is_none() {
         tracing::warn!("MOR_WEBHOOK_SECRET unset — MoR webhook refuses with 503 (fail closed)");
@@ -149,6 +173,37 @@ pub async fn build_state(config: PlatformConfig) -> anyhow::Result<AppState> {
         query,
         provisioning,
     })
+}
+
+/// Opens the registry store in `vault` (ADR 0016) before anything is
+/// served. A store that is unreachable, has an unreadable schema record or
+/// was written by a newer binary refuses startup with a `service.start`
+/// "denied" event; a newer one's names both versions.
+pub async fn open_registry_store(vault: Arc<dyn VaultStore>) -> anyhow::Result<RegistryStore> {
+    RegistryStore::open(vault).await.map_err(|err| {
+        let reason = err.to_string();
+        // The cause can name the bucket or the backend's answer: the
+        // operator's log only, never the audit stream.
+        let cause = std::error::Error::source(&err).map(ToString::to_string);
+        tracing::error!(error = %reason, ?cause, "registry store refused");
+        security_audit_event(AuditKind::ServiceStart, None, "denied", &reason);
+        anyhow::anyhow!("refusing to start: {reason}")
+    })
+}
+
+/// Production refuses a registry in memory, since a restart would lose
+/// grants, revocations and spend (ADR 0016). The tenant registry is in
+/// memory only beside the dev-only local-directory vault, whose unset
+/// `STORAGE_BUCKET` the production-mode gate already refuses; the grant,
+/// budget and catalog registries are in memory until P62 makes them
+/// durable, so for now production always refuses here.
+fn refuse_in_memory_registries(config: &PlatformConfig) -> anyhow::Result<()> {
+    if !config.env.is_production() {
+        return Ok(());
+    }
+    let reason = "production mode refuses in-memory registries: the grant, budget and catalog registries are in memory";
+    security_audit_event(AuditKind::ServiceStart, None, "denied", reason);
+    anyhow::bail!("refusing to start: {reason}")
 }
 
 /// The query service's engine settings from `config`: the ZK default

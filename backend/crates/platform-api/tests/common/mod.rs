@@ -36,7 +36,8 @@ use platform_core::{
 use platform_crypto::{EnvelopeSuite, SuitePolicy, TenantKeypair, TenantPublicKey};
 use platform_enclave::{AttestationProvider, DevAttestation};
 use platform_storage::{
-    ObjectStoreVault, StorageError, StorageUsage, TenantPaths, VaultEntry, VaultPath, VaultStore,
+    ObjectStoreVault, ObjectVersion, StorageError, StorageUsage, TenantPaths, VaultEntry,
+    VaultPath, VaultStore, VersionedObject,
 };
 use platform_tenancy::{
     AccessRequest, BudgetError, BudgetLedger, BudgetState, CatalogError, CatalogRegistry,
@@ -638,8 +639,9 @@ pub fn upload_research_app_with_config(
 
 // ── Fault injection ──
 
-/// Which vault operations a [`FlakyVault`] fails. `put` covers both `put`
-/// and `put_if_absent`.
+/// Which vault operations a [`FlakyVault`] fails. `put` covers `put`,
+/// `put_if_absent` and `put_if_unchanged`, and `get` covers `get` and
+/// `get_versioned`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Faults {
     pub put: bool,
@@ -706,9 +708,22 @@ impl VaultStore for FlakyVault {
         self.check(self.faults.put)?;
         self.inner.put_if_absent(path, ciphertext).await
     }
+    async fn put_if_unchanged(
+        &self,
+        path: &VaultPath,
+        bytes: Bytes,
+        version: &ObjectVersion,
+    ) -> Result<(), StorageError> {
+        self.check(self.faults.put)?;
+        self.inner.put_if_unchanged(path, bytes, version).await
+    }
     async fn get(&self, path: &VaultPath) -> Result<Bytes, StorageError> {
         self.check(self.faults.get)?;
         self.inner.get(path).await
+    }
+    async fn get_versioned(&self, path: &VaultPath) -> Result<VersionedObject, StorageError> {
+        self.check(self.faults.get)?;
+        self.inner.get_versioned(path).await
     }
     async fn delete(&self, path: &VaultPath) -> Result<(), StorageError> {
         self.check(self.faults.delete)?;

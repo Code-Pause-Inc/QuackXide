@@ -1,12 +1,21 @@
 //! Production mode at `platform-api` startup (ADR 0009): every
 //! development-only path is refused before anything is built, and
-//! development mode still boots.
+//! development mode still boots. The registry store (ADR 0016) is opened
+//! before anything is served, and a store this binary cannot read refuses
+//! startup.
+
+mod common;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use bytes::Bytes;
 use platform_api::wiring;
 use platform_config::PlatformConfig;
+use platform_storage::{ObjectStoreVault, TenantPaths, VaultStore};
 use platform_telemetry::capture::AuditCapture;
+
+use common::{Faults, FlakyVault};
 
 fn config(pairs: &[(&str, &str)]) -> PlatformConfig {
     let map: HashMap<String, String> = pairs
@@ -79,5 +88,84 @@ async fn development_mode_boots_with_dev_paths() {
         !capture.contains("service.start", "denied"),
         "{:?}",
         capture.events()
+    );
+}
+
+/// The grant, budget and catalog registries are still in memory, so
+/// production refuses before it builds a vault or reaches the bucket.
+#[tokio::test]
+async fn production_refuses_in_memory_registries() {
+    let err = refused(&[("STORAGE_BUCKET", "b")]).await;
+    assert!(err.contains("in-memory registries"), "{err}");
+}
+
+#[tokio::test]
+async fn development_keeps_tenants_in_the_vaults_registry_store() {
+    let state = wiring::build_state(config(&[("APP_ENV", "development")]))
+        .await
+        .expect("development boots");
+    assert!(
+        state
+            .vault
+            .get(&TenantPaths::registry_schema())
+            .await
+            .is_ok(),
+        "startup opened the registry store"
+    );
+    let provisioning = state.provisioning.as_ref().expect("provisioning");
+    let record = provisioning
+        .registry()
+        .provision("sub_startup", "cus_1", "pro")
+        .await
+        .expect("provision");
+    assert!(
+        state
+            .vault
+            .get(&TenantPaths::registry_tenant(record.tenant_id))
+            .await
+            .is_ok(),
+        "the tenant is a record in the vault"
+    );
+}
+
+/// A vault whose schema record holds `bytes`.
+async fn with_schema(bytes: &'static [u8]) -> Arc<dyn VaultStore> {
+    let vault: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+    vault
+        .put(&TenantPaths::registry_schema(), Bytes::from_static(bytes))
+        .await
+        .expect("seed");
+    vault
+}
+
+async fn open_refused(vault: Arc<dyn VaultStore>) -> String {
+    match wiring::open_registry_store(vault).await {
+        Ok(_) => panic!("the registry store must be refused"),
+        Err(err) => err.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn a_registry_store_this_binary_cannot_read_refuses_startup() {
+    let newer = open_refused(with_schema(br#"{"schema":7}"#).await).await;
+    assert!(
+        newer.contains("version 7") && newer.contains("version 1"),
+        "{newer}"
+    );
+    let unreadable = open_refused(with_schema(b"{").await).await;
+    assert!(unreadable.contains("unreadable"), "{unreadable}");
+    let down = Arc::new(FlakyVault::new(
+        Faults {
+            get: true,
+            put: true,
+            ..Faults::default()
+        },
+        common::misconfigured,
+    ));
+    let unreachable = open_refused(down).await;
+    assert!(unreachable.contains("unreachable"), "{unreachable}");
+    assert!(
+        !unreachable.contains("simulated permission denied"),
+        "the backend's answer stays in the operator's log: {unreachable}"
     );
 }

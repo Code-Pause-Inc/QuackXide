@@ -890,16 +890,30 @@ browser ──redirect──▶ Auth0 Universal Login (OIDC code + PKCE)
 | platform-storage | `TenantPaths` (sole `VaultPath` factory), `VaultStore` trait, the plaintext `SnapshotRecord` | Raw-string storage paths |
 | platform-enclave | `AttestationProvider` seam, Confidential Space token verifier, the evidence-bundle wire types and `verify_bundle` (builds for wasm32, because `enclave-check-wasm` links it), fail-closed dev stub; token simulator behind the dev-only `simulated` feature | "Trust me" attestation bypasses |
 | platform-connectors | Connector catalog with each mapper's columns, OAuth2 grants, NDJSON bounds, Parquet-out, dataset snapshots (commit, prune, "holds"), the upload body parser and writer | Plaintext persistence |
-| platform-tenancy | Tenant/grant/budget/catalog registries (traits + in-memory), listings' data dictionaries, the backend conformance checks (test-only) | Disclosure decisions |
+| platform-tenancy | Tenant/grant/budget/catalog registries (traits + in-memory), the registry store in the vault and its durable tenant backend (ADR 0016), listings' data dictionaries, the backend conformance checks (test-only) | Disclosure decisions |
 | platform-billing | MoR (Paddle) webhook signature verification, replay guard, status-change ordering by `occurred_at` | Webhook secrets in Debug output |
 | quackxide-engine | `QueryScope` RAII, declared-shape check, plan gate, p% rule, disclosure policies, SQL table names | Customer-facing naming |
 | platform-api | HTTP edge, routing, JWT tenant middleware | Business logic |
 | synth-data (dev-only) | Seeded synthetic Parquet (`cohort`, `wide`) for tests, benchmarks and demos | Real or personal data; dependencies on other workspace crates |
 
 Registries in `platform-tenancy` are traits with in-memory
-implementations; [ADR 0016](adr/0016-registry-store.md) stores them as
-versioned records in the vault bucket, changed only by conditional writes
-(P62). Every call answers from its store or fails with its error type's
+implementations. [ADR 0016](adr/0016-registry-store.md) stores them durably
+as versioned JSON records in the vault bucket under `control/registry/`,
+changed only by create-only and update-if-unchanged writes
+(`VaultStore::put_if_absent`, `put_if_unchanged`), with no deletes. The
+tenant registry is built there (`platform_tenancy::store`,
+`VaultTenantRegistry`); the grant, budget and catalog registries are in
+memory until P62 moves them. A durable backend keeps nothing in memory, so
+every instance over one bucket reads the same records and a restart loses
+none. Each record kind has a stored form of its own, separate from the API
+types, with its schema version (`"schema": 1`) and unknown fields refused.
+At startup, before serving, `platform_api::wiring::open_registry_store`
+opens the store: a new store gets schema version 1 by a create-only write,
+and a store that is newer than the binary reads, has an unreadable schema
+record or cannot be reached refuses startup with a `service.start`
+"denied" event (a newer store's names both versions). The dev-only
+local-directory vault has no conditional writes, so beside it the
+registries stay in memory. Every call answers from its store or fails with its error type's
 `Unavailable` (the store failed, could not be reached, or holds a record
 the backend cannot read), which the API answers with 502: an outage is
 never reported as absence (404), a missing grant (403) or a spent budget
@@ -1142,17 +1156,22 @@ listed and a `service.start` "denied" audit event naming keys only, when:
   `RESEARCH_DOMINANCE_PERCENT` below 10, so production runs only a
   configuration a release verifier accepts;
 * `JWT_HS256_SECRET` is set (shared-secret tokens are development-only);
-* `STORAGE_BUCKET` is unset (the in-memory vault);
+* `STORAGE_BUCKET` is unset (the in-memory vault, and the registries in
+  it, which a restart loses);
 * `SIM_ATTESTATION_URL` is set (the simulated attestation provider);
 * `KEY_RELEASE_URL` is set (the key-release stand-in, which trusts only the
   simulated root);
 * for `connector-worker`, the demo tenant is configured or the jobs are the
   embedded fixtures (today, always).
 
-Later plan items add their refusals to the same function. Until the
-production key provider, verification keys, durable registries and
-identity stores land, production mode cannot boot, and local runs, CI and
-the simulated TEE set `APP_ENV=development`.
+Later plan items add their refusals to the same function. After it,
+`platform-api` also refuses production while a registry would be in memory,
+with a `service.start` "denied" event of its own (ADR 0016): the grant,
+budget and catalog registries are in memory until P62 makes them durable,
+so for now it always refuses. Until the production key provider,
+verification keys, durable registries and identity stores land,
+production mode cannot boot, and local runs, CI and the simulated TEE set
+`APP_ENV=development`.
 
 The `dev` Cargo feature is separate: it decides which development code is
 compiled at all (`devstack`, `devtoken`, `key-release`, `query-demo`,
