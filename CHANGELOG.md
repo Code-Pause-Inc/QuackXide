@@ -553,6 +553,11 @@ uses [Semantic Versioning](https://semver.org/).
   in every mode, where before development mode accepted `k = 1`, which
   released every cohort. The query service refuses every zero-knowledge and
   research query if its `k` is below the floor, however it was built.
+* `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620: its AVX-512 backend could
+  miscompute a scalar multiplication on an attacker-chosen Edwards or
+  Ristretto point), in `backend/Cargo.lock` and `backend/fuzz/Cargo.lock`.
+  No build selects that backend: none sets its `--cfg` or the
+  `avx512ifma` target features, and X25519 is unaffected.
 * The attestation token verifier requires `secboot: true` (#167), so
   key release and the browser refuse a token from a VM booted without
   Secure Boot (ADR 0010 check 2); production Confidential Space images
