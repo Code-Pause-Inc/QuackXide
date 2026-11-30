@@ -8,6 +8,13 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* A concurrency check every budget ledger must pass (P54, #173):
+  `platform_tenancy::conformance::budget_ledger_conformance`, behind the
+  test-only `test-support` feature, releases 256 one-unit charges at once
+  on a grant of 64 units, on a multi-thread runtime, and asserts that
+  exactly 64 succeed, each applied once, and the rest are refused as
+  exhausted, so spend ends at the limit. `InMemoryBudgetLedger`'s tests
+  run it, and a durable ledger's tests must too (`docs/TESTING.md`).
 * Create-once key enrollment (P33, #175; ADR 0004). An enrollment record
   carries `key_id` (the lowercase hex SHA-256 of the raw public key), the
   key's suite and `created_at_unix`, and `verify_enrollment_record`

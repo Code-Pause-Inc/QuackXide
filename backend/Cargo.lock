@@ -3557,6 +3557,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "platform-core",
+ "platform-tenancy",
  "serde",
  "thiserror",
  "tokio",
