@@ -98,12 +98,14 @@ async fn query_literals_and_cell_values_never_reach_logs_or_responses() {
     let logs = output.contents();
     // Both prove the writer saw the run; without them, a dead capture
     // would pass the leak checks below.
-    let audited_failure = logs.lines().any(|line| {
-        line.contains(r#""audit_kind":"engine.query""#) && line.contains(r#""outcome":"failed""#)
+    let audited_refusal = logs.lines().any(|line| {
+        line.contains(r#""audit_kind":"engine.query""#)
+            && line.contains(r#""outcome":"denied""#)
+            && line.contains("reason=execution")
     });
     assert!(
-        audited_failure,
-        "no failed engine.query audit record:\n{logs}"
+        audited_refusal,
+        "no engine.query refusal audit record:\n{logs}"
     );
     assert!(
         logs.contains(r#""level":"DEBUG""#),

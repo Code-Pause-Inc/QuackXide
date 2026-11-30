@@ -77,7 +77,7 @@ pub mod dominance;
 pub mod policy;
 
 pub use blind::blind_index_hex;
-pub use disclosure::{DisclosurePolicy, MinCountThreshold};
+pub use disclosure::{DisclosurePolicy, DisclosureRefusal, MinCountThreshold};
 pub use dominance::PercentRule;
 pub use platform_core::{QueryLimit, QueryLimits};
 
@@ -92,7 +92,7 @@ pub enum QueryError {
     #[error("query rejected: row-level egress is not permitted in zero-knowledge mode")]
     ZkPolicy,
     #[error("query rejected by disclosure control: {0}")]
-    Disclosure(String),
+    Disclosure(DisclosureRefusal),
     #[error("query rejected: only read-only queries are permitted")]
     StatementNotAllowed,
     /// The decrypted data does not match what the steward declared for it.
@@ -401,9 +401,9 @@ impl QueryScope {
             (Some((policy, rule)), _) => (self.mask_dominated(df, *rule)?, Some(policy)),
             (None, false) => (df, None),
             (None, true) => {
-                return Err(QueryError::Disclosure(
-                    "zero-knowledge mode requires a disclosure policy".into(),
-                ));
+                return Err(QueryError::Disclosure(DisclosureRefusal::Configuration(
+                    "zero-knowledge mode requires a disclosure policy",
+                )));
             }
         };
 

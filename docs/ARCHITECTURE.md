@@ -500,7 +500,8 @@ POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none wit
   the first row over the limit; with one, suppression sees the whole
   aggregate, whose groups the pool held. Each size limit is refused with 422 and a message of its own,
   never the 400 of SQL that cannot run, and each limit refusal is an
-  `engine.query` "denied" event naming the limit. A research query is
+  `engine.query` "denied" event of reason class `resource` naming the
+  limit. A research query is
   charged before all of them (see "Rate level" below). In a gated query
   (ZK own-data or research), running out of memory or time can depend on
   rows that suppression withholds. Both refusals get exactly the response
@@ -665,14 +666,26 @@ Four enforcement layers at one choke point, all in code:
   A sum over an interval, which has no magnitude, is refused.
 * **Result level** (`disclosure::DisclosurePolicy`): `MinCountThreshold`
   suppresses sub-`k` cohorts; a perturbation/DP policy composes after it via
-  `CompositePolicy` without touching the engine.
+  `CompositePolicy` without touching the engine. `k` is
+  `RESEARCH_MIN_COHORT_SIZE`, at least the floor the build compiles in
+  (`platform_config::MIN_COHORT_FLOOR`: 11, the release attestation
+  policy's, or 2, the simulator's, in `dev` builds). Startup refuses a lower
+  value in every mode, and the query service, wherever its `k` came from,
+  refuses every zero-knowledge and research query when `k` is below it.
 * **Rate level** (`platform_tenancy::BudgetLedger`): each research query
-  spends one unit of the grant's budget, charged after the attestation gate
-  (infrastructure failures never cost the researcher) and before execution,
-  with no refunds — probing the plan gate costs budget. A refusal by a
-  resource limit, including no plaintext slot within the wait, also comes
-  after the charge and costs the unit; P54 decides whether that order
-  stays. Exhaustion returns 429 with a `research.budget` event. Spend is
+  spends one unit of the grant's budget, with no refunds. The unit is
+  charged after the grant check, the attestation gate and the check of the
+  current snapshot's record, and before the plaintext slot, key release,
+  decryption and planning. Every refusal before the charge is free: a
+  malformed request, no active grant (403), failed attestation (503), a
+  snapshot record the steward's key can never open or a storage failure
+  reading it, a sealed request's replay check, and exhaustion itself,
+  which returns 429 with a `research.budget` event. Everything after the
+  charge costs the unit, failures included: no plaintext slot (503), a key
+  release, storage or decode failure, a dataset that does not match its
+  declaration, a resource limit, and a plan-gate (422) or execution (400)
+  refusal. Probing the plan gate therefore costs budget, and so does an
+  outage after the charge, which the steward can top up. Spend is
   monotonic per grant id; re-granting cannot reset it. The `cost`
   parameter is the seam for a sensitivity-scaled or privacy-loss (ε)
   accountant.
@@ -919,7 +932,7 @@ record per security-relevant action, `target: SECURITY_AUDIT_EVENT`, fields
 | `tenant.provisioned` | Provisioning, suspension, connector toggles; research grants created, re-activated, refused and revoked, and refused revokes |
 | `data.access` | Every vault read, write, delete, and list — including misses; each steward upload's stored object, commit, pruned or unprunable superseded snapshot, pruned leftover objects at the committed version, and refusal |
 | `connector.sync` | Each sealed dataset flush, snapshot commit, and pruned or unprunable superseded snapshot |
-| `engine.query` | Every confidential query, with metering fields, and each refusal by a resource limit ("denied", with `limit=<name>`) |
+| `engine.query` | Every confidential query that passes the attestation gate (a research query also its charge), with metering fields: "ok"; "denied" for a refusal, with its reason class `reason=plan`, `count_column`, `threshold_configuration`, `execution` or `resource` (a resource limit also names it, `limit=<name>`); and "failed" for a failure (5xx), before or in the engine. Never the SQL. Every charged research query is one record |
 | `auth.decision` | Every rejected token, admin denial, signature rejection, and research query without an active grant |
 | `research.budget` | Budget top-ups, exhaustion refusals, and refused top-ups and budget reads |
 | `research.catalog` | Listing and access-request lifecycle, including a refused publish |
@@ -954,8 +967,9 @@ Rules, enforced by the capture tests:
    emitted events in-process, and `platform-api/tests/audit_coverage.rs`
    asserts the contract for data access (ok + miss), auth denial, key
    enrollment (ok + denied), suite refusals (enrollment and open), query
-   attestation + execution (ok + failed), query refusals by each kind of
-   resource limit (denied), provisioning, steward uploads (ok, committed,
+   attestation + execution (ok + denied), query refusals by each reason
+   class and each kind of resource limit (denied), a charged research
+   query that fails (failed), provisioning, steward uploads (ok, committed,
    pruned, denied), the dataset listing (ok + denied over its cap),
    connector snapshot commit and prune, the research catalog (ok +
    denied): publish and its refusal, request, approval and its retry, deny,

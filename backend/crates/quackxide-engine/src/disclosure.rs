@@ -30,6 +30,25 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 use crate::QueryError;
 use crate::policy::{aggregate_call, is_non_null_literal};
 
+/// Why disclosure control refused a query ([`QueryError::Disclosure`]). The
+/// caller gets one refusal for both; the audit record names which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisclosureRefusal {
+    /// The plan or its result has no genuine `COUNT(*) AS n`.
+    CountColumn(&'static str),
+    /// The cohort threshold or the dominance rule is missing or below 1, a
+    /// misconfiguration that refuses every gated query.
+    Configuration(&'static str),
+}
+
+impl std::fmt::Display for DisclosureRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CountColumn(why) | Self::Configuration(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Result rows after disclosure control, plus what was withheld.
 pub struct DisclosureOutcome {
     pub batches: Vec<RecordBatch>,
@@ -51,25 +70,25 @@ pub struct MinCountThreshold {
 impl DisclosurePolicy for MinCountThreshold {
     fn apply(&self, batches: Vec<RecordBatch>) -> Result<DisclosureOutcome, QueryError> {
         if self.k < 1 {
-            return Err(QueryError::Disclosure(
-                "minimum cohort size is not configured".into(),
-            ));
+            return Err(QueryError::Disclosure(DisclosureRefusal::Configuration(
+                "minimum cohort size is not configured",
+            )));
         }
         let mut out = Vec::with_capacity(batches.len());
         let mut suppressed = 0usize;
         for batch in batches {
             let Some((index, _)) = batch.schema().column_with_name("n") else {
-                return Err(QueryError::Disclosure(
-                    "results must include COUNT(*) AS n".into(),
-                ));
+                return Err(QueryError::Disclosure(DisclosureRefusal::CountColumn(
+                    "results must include COUNT(*) AS n",
+                )));
             };
             let counts = batch
                 .column(index)
                 .as_any()
                 .downcast_ref::<Int64Array>()
-                .ok_or_else(|| {
-                    QueryError::Disclosure("column n must be a COUNT aggregate".into())
-                })?;
+                .ok_or(QueryError::Disclosure(DisclosureRefusal::CountColumn(
+                    "column n must be a COUNT aggregate",
+                )))?;
 
             let mask: BooleanArray = (0..counts.len())
                 .map(|i| Some(!counts.is_null(i) && counts.value(i) >= self.k))
@@ -110,9 +129,9 @@ impl DisclosurePolicy for CompositePolicy {
 pub fn verify_count_column(plan: &LogicalPlan) -> Result<(), QueryError> {
     let has_n = plan.schema().fields().iter().any(|f| f.name() == "n");
     if !has_n {
-        return Err(QueryError::Disclosure(
-            "queries must include COUNT(*) AS n (the cohort size)".into(),
-        ));
+        return Err(QueryError::Disclosure(DisclosureRefusal::CountColumn(
+            "queries must include COUNT(*) AS n (the cohort size)",
+        )));
     }
     ensure_n_is_count(plan)
 }
@@ -183,8 +202,8 @@ fn ensure_n_is_count(plan: &LogicalPlan) -> Result<(), QueryError> {
     if all_counts {
         Ok(())
     } else {
-        Err(QueryError::Disclosure(
-            "column n must be produced by COUNT(*), not a computed value".into(),
-        ))
+        Err(QueryError::Disclosure(DisclosureRefusal::CountColumn(
+            "column n must be produced by COUNT(*), not a computed value",
+        )))
     }
 }

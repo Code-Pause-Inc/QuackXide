@@ -62,8 +62,8 @@ Goal: obtain record-level data, or re-identify individuals from aggregates.
 | Running statements before the gate (`CREATE TABLE … AS`, `DROP TABLE`, `SET`, `PREPARE`) | Statements are refused before planning finishes, so nothing runs ahead of the plan gate | Built, tested (`tests/bypass.rs`) |
 | Spoofed cohort size (`9999 AS n`) | `disclosure::verify_count_column` requires a genuine `COUNT(*) AS n` | Built, tested |
 | Runtime-error oracle (a conditional division by zero or failing cast answers one bit about rows below *k*) | Expression allowlist on the analyzed plan ([ADR 0011](adr/0011-refuse-expressions-that-can-fail-at-runtime.md)) | Built, tested (`tests/bypass.rs`, `research_api.rs`) |
-| Small-cohort queries that isolate individuals | `MinCountThreshold` drops rows with `n < RESEARCH_MIN_COHORT_SIZE` | Built, tested |
-| Unlimited adaptive probing | `BudgetLedger`: charged before execution, no refunds, monotonic per grant | Built, tested |
+| Small-cohort queries that isolate individuals | `MinCountThreshold` drops rows with `n < RESEARCH_MIN_COHORT_SIZE`. Configuration cannot set it below the floor the build compiles in (11, or the simulator's 2 in development builds): startup refuses a lower value, and the query service refuses every gated query if handed one | Built, tested |
+| Unlimited adaptive probing | `BudgetLedger`: one unit per research query, charged after the grant, attestation and snapshot-record checks and before the plaintext slot, key release and execution, so a plan-gate refusal or any failure after the charge costs it; no refunds; monotonic per grant | Built, tested |
 | Querying without a grant, or after revocation | `GrantRegistry` check before any decryption (403) | Built, tested |
 | Discovering unpublished datasets or other grants | No-oracle responses: revoked, unknown, and foreign look identical | Built, tested |
 | Differencing overlapping aggregates | Budget bounds it; perturbation `DisclosurePolicy` seam exists | **Residual risk** — see below |

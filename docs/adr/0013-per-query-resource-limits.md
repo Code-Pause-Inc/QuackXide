@@ -27,8 +27,8 @@ Three facts shape the decision:
   decoded, and for how long, is what can be done.
 * `register_parquet_many` decodes synchronously, so a timer cannot
   interrupt decoding.
-* The budget charge order is P54's decision. Today a research query is
-  charged after the attestation gate and before it waits for a slot.
+* A research query is charged after the attestation gate and before it
+  waits for a slot, the order P54 keeps.
 
 ## Decision
 
@@ -136,7 +136,7 @@ limits count only the rows released.
 
 **Budget.** Every limit refusal of a research query comes after the
 charge, so each costs one unit, the slot-wait refusal included. Tests pin
-this order; if P54 moves the charge, they move with it.
+this order.
 
 **Exit paths.** The time limit wraps everything that holds plaintext, so
 on expiry the work is dropped, the plan with it. The slot permit and the

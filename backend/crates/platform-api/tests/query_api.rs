@@ -1059,8 +1059,8 @@ async fn spent(research: &ResearchService, researcher: TenantId, grant_id: &str)
 
 const RESEARCH_SQL: &str = "SELECT currency, COUNT(*) AS n FROM quickbooks GROUP BY currency";
 
-/// Today a research query is charged before it waits for a slot (P54
-/// decides that order), so a query refused for want of a slot costs a unit.
+/// A research query is charged before it waits for a slot, so a query
+/// refused for want of a slot costs a unit.
 #[tokio::test(start_paused = true)]
 async fn a_research_query_refused_for_a_slot_is_charged() {
     let steward = TenantId::generate();
@@ -1139,6 +1139,48 @@ async fn research_queries_refused_by_a_size_limit_are_charged() {
             spent(&research, researcher, &grant_id).await,
             1,
             "{expected}"
+        );
+    }
+}
+
+/// Failures after the charge cost the unit too: a key that cannot be
+/// released (here the first envelope fails to open, as when key release
+/// fails) and a service with no plaintext slots. Only the grant,
+/// attestation, snapshot-record and budget checks before the charge are
+/// free.
+#[tokio::test]
+async fn research_queries_that_fail_after_the_charge_are_charged() {
+    for (observe, expected) in [
+        (
+            Observe {
+                fail_on_call: Some(1),
+                ..Observe::default()
+            },
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            Observe {
+                max_concurrent_queries: 0,
+                ..Observe::default()
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let steward = TenantId::generate();
+        let researcher = TenantId::generate();
+        let keypair = TenantKeypair::generate(EnvelopeSuite::CURRENT);
+        let vault = synced_vault(steward, &keypair, 1).await;
+        let (research, grant_id) = research_grant(&vault, steward, researcher).await;
+        let (service, _) = observed(steward, keypair, vault, observe, dev_attestation(), false);
+        let service = service.with_research(research.clone());
+
+        let result = research_json(&service, researcher, steward, &quickbooks()).await;
+        let (status, _, message) = refusal(result).await;
+        assert_eq!(status, expected, "{message}");
+        assert_eq!(
+            spent(&research, researcher, &grant_id).await,
+            1,
+            "{message}"
         );
     }
 }
@@ -1303,7 +1345,11 @@ async fn own_data_refusals(zk: ZkMode) -> GatedRefusals {
 fn limit_denials(audit: &[platform_telemetry::capture::CapturedAudit]) -> Vec<&str> {
     audit
         .iter()
-        .filter(|event| event.audit_kind == "engine.query" && event.outcome == "denied")
+        .filter(|event| {
+            event.audit_kind == "engine.query"
+                && event.outcome == "denied"
+                && event.detail.contains("reason=resource")
+        })
         .map(|event| event.detail.as_str())
         .collect()
 }
@@ -1329,11 +1375,12 @@ async fn a_researcher_cannot_tell_a_memory_or_time_refusal_from_a_disclosure_ref
     let denials = limit_denials(&refusals.audit);
     assert_eq!(denials.len(), 2, "{denials:?}");
     assert!(
-        denials[0].ends_with("connector=quickbooks limit=memory budget_remaining=9"),
+        denials[0]
+            .ends_with("connector=quickbooks reason=resource limit=memory budget_remaining=9"),
         "{denials:?}"
     );
     assert!(
-        denials[1].ends_with("connector=quickbooks limit=time budget_remaining=9"),
+        denials[1].ends_with("connector=quickbooks reason=resource limit=time budget_remaining=9"),
         "{denials:?}"
     );
 }
@@ -1350,8 +1397,8 @@ async fn a_zk_query_cannot_tell_a_memory_or_time_refusal_from_a_disclosure_refus
     assert_eq!(
         limit_denials(&refusals.audit),
         [
-            "connector=quickbooks limit=memory zk=true",
-            "connector=quickbooks limit=time zk=true"
+            "connector=quickbooks reason=resource limit=memory zk=true",
+            "connector=quickbooks reason=resource limit=time zk=true"
         ]
     );
 

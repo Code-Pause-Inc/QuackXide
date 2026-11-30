@@ -45,8 +45,8 @@ use datafusion::logical_expr::{
     GroupsAccumulator, LogicalPlan, Projection, Signature, Volatility,
 };
 
-use crate::QueryError;
 use crate::policy::aggregate_call;
+use crate::{DisclosureRefusal, QueryError};
 
 /// The p% rule's parameter. `p` is an integer percent; below 1 is a
 /// misconfiguration, and a scope with such a rule refuses every gated
@@ -60,9 +60,9 @@ impl PercentRule {
     /// Refuses a rule that would release every sum ([`QueryError::Disclosure`]).
     pub(crate) fn check(self) -> Result<Self, QueryError> {
         if self.p < 1 {
-            return Err(QueryError::Disclosure(
-                "the dominance rule is not configured".into(),
-            ));
+            return Err(QueryError::Disclosure(DisclosureRefusal::Configuration(
+                "the dominance rule is not configured",
+            )));
         }
         Ok(self)
     }

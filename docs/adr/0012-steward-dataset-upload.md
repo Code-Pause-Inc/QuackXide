@@ -270,8 +270,7 @@ and for an upload passes the declared schema and row cap to the engine.
 the rows its footer reports before decoding, and the decoded rows after.
 A mismatch is `QueryError::DeclarationMismatch`, which names the check and
 never a column, and the API returns 502. The research budget is charged
-before decryption, so a mismatch is charged today; P54 decides whether
-that stays.
+before decryption, so a mismatch costs a unit (P54).
 
 A manifest that lists an object that is not stored fails closed with 502,
 not 404.
@@ -311,7 +310,7 @@ APIs and features are built (no `with_context` streams, no `seekable`, no
   version choice, both seals, and the plaintext-schema notice. P42 deletes
   the whole dataset prefix, records included. P52 reuses
   `DATASET_MAX_MIB`. P53 keeps the declared check when it rewrites
-  `register_parquet_many`. P54 decides whether a mismatch is charged.
+  `register_parquet_many`. P54 keeps a mismatch charged.
 * The committed `steward_upload` envelope vectors put a UUID in the
   dataset field. The `info` format allows it, but it is not an upload id.
   P40's browser vectors should use an `upload_` name.
