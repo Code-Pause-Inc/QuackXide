@@ -31,7 +31,8 @@ uses [Semantic Versioning](https://semver.org/).
   warning, the interval coming from each run's mean and standard error. A
   benchmark with one sample, such as the wasm cold start, is listed but not
   judged, and the job fails only when the comparison cannot run. The job
-  summary also gives each commit's wasm module size. `scripts/bench-targets.sh`
+  summary also gives each commit's wasm module sizes (raw, gzip and brotli)
+  and warns when the head's is over its target. `scripts/bench-targets.sh`
   now lists the bench targets of every workspace crate, and
   `docs/BENCHMARKS.md` says how a new benchmark joins the comparison.
 * Steward dataset upload in the browser (ADR 0014, P40): the research
@@ -772,6 +773,12 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+* The browser's wasm code is two modules (#239): the seal module
+  (`envelope-wasm`) and the enclave-check module (`enclave-check-wasm`),
+  which only the researcher's attestation path loads
+  (`frontend/src/lib/crypto/enclaveCheck.ts`). Stewards no longer download
+  the enclave checks, which had made the one module about 234 KB with
+  brotli. The size targets are in `docs/BENCHMARKS.md`.
 * `PUT /api/v1/drive/enrollment` no longer replaces an enrolled key: the
   same key again succeeds, a different key is 409 (audited
   `crypto.key_enrollment` "denied"), and a stored record that fails

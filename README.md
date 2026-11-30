@@ -141,11 +141,11 @@ cargo run -p platform-api        # /healthz, /readyz, /api/v1/meta; metrics on 1
 ```
 
 Frontend (Node, pinned in `.nvmrc`), from `frontend/`. The crypto worker
-loads a wasm build of the backend's envelope code, which
+loads wasm builds of the backend's envelope code and enclave checks, which
 `scripts/build-wasm.sh` writes into `frontend/src/lib/crypto/wasm/` (not
 committed). It needs the `wasm32-unknown-unknown` target, which
 `rust-toolchain.toml` lists, and the `wasm-bindgen` CLI at the version
-`backend/Cargo.lock` pins. Rerun it after changing the envelope code.
+`backend/Cargo.lock` pins. Rerun it after changing either.
 
 The drive works in current Chromium, Firefox and Safari (WebKit), which CI
 tests (`npm run test:browser`).

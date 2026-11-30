@@ -6,6 +6,8 @@ name: bench
 # is significantly more than 10 % slower (scripts/bench-compare.sh). Each
 # fails only when its comparison cannot run. Shared runners vary between
 # runs, so numbers are only compared within a job. Not a required check.
+# `browser-timings` also gives each wasm module's size, base and head, and
+# warns when the head's is over its target.
 # docs/BENCHMARKS.md describes the method, the recorded numbers and targets.
 # The `wasm-seal` job runs the wasm envelope seal in Chromium and reports
 # only; it fails only when a seal fails.
@@ -19,10 +21,12 @@ on:
       - "scripts/bench-wasm-seal.sh"
       - "scripts/build-wasm.sh"
       - "frontend/src/lib/crypto/envelope.ts"
+      - "frontend/src/lib/crypto/enclaveCheck.ts"
       - "frontend/src/lib/crypto/seal*"
       - "frontend/src/lib/crypto/core.ts"
       - "frontend/src/**/*.browser.bench.ts"
       - "frontend/scripts/seal-bench-report.mjs"
+      - "frontend/scripts/wasm-sizes.mjs"
       - "frontend/package.json"
       - "frontend/package-lock.json"
       - "frontend/vite.config.ts"
@@ -38,10 +42,12 @@ on:
       - "scripts/bench-wasm-seal.sh"
       - "scripts/build-wasm.sh"
       - "frontend/src/lib/crypto/envelope.ts"
+      - "frontend/src/lib/crypto/enclaveCheck.ts"
       - "frontend/src/lib/crypto/seal*"
       - "frontend/src/lib/crypto/core.ts"
       - "frontend/src/**/*.browser.bench.ts"
       - "frontend/scripts/seal-bench-report.mjs"
+      - "frontend/scripts/wasm-sizes.mjs"
       - "frontend/package.json"
       - "frontend/package-lock.json"
       - "frontend/vite.config.ts"
@@ -236,6 +242,9 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
+          # Both sides measure their modules with the head's script, which an
+          # older base commit does not have.
+          cp frontend/scripts/wasm-sizes.mjs "$RUNNER_TEMP/"
           # build-wasm.sh refuses a CLI other than the one Cargo.lock pins.
           pin() {
             local version
@@ -280,8 +289,7 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add wasm32-unknown-unknown
           scripts/build-wasm.sh
-          wasm=frontend/src/lib/crypto/wasm/envelope_bg.wasm
-          echo "$(wc -c < "$wasm") bytes, $(gzip -c "$wasm" | wc -c) gzipped" > "$RUNNER_TEMP/$SIDE-module.txt"
+          node "$RUNNER_TEMP/wasm-sizes.mjs" frontend/src/lib/crypto/wasm > "$RUNNER_TEMP/$SIDE-module.txt"
           cd frontend
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
@@ -313,8 +321,8 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add wasm32-unknown-unknown
           scripts/build-wasm.sh
-          wasm=frontend/src/lib/crypto/wasm/envelope_bg.wasm
-          echo "$(wc -c < "$wasm") bytes, $(gzip -c "$wasm" | wc -c) gzipped" > "$RUNNER_TEMP/$SIDE-module.txt"
+          node "$RUNNER_TEMP/wasm-sizes.mjs" frontend/src/lib/crypto/wasm > "$RUNNER_TEMP/$SIDE-module.txt"
+          node "$RUNNER_TEMP/wasm-sizes.mjs" frontend/src/lib/crypto/wasm --warn > "$RUNNER_TEMP/head-warnings.txt"
           cd frontend
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
@@ -332,7 +340,10 @@ jobs:
           {
             lscpu | grep -E '^(Model name|CPU\(s\)):'
             echo "Chromium: base $(cat "$RUNNER_TEMP/base-chromium.txt"), head $(cat "$RUNNER_TEMP/head-chromium.txt")"
-            echo "wasm envelope module: base $(cat "$RUNNER_TEMP/base-module.txt"), head $(cat "$RUNNER_TEMP/head-module.txt")"
+            echo "wasm modules, base:"
+            cat "$RUNNER_TEMP/base-module.txt"
+            echo "wasm modules, head:"
+            cat "$RUNNER_TEMP/head-module.txt"
           } | tee "$RUNNER_TEMP/machine.txt"
           cat "$RUNNER_TEMP/compare.md"
           {
@@ -348,7 +359,15 @@ jobs:
             cat "$RUNNER_TEMP/machine.txt"
             echo '```'
             echo
+            if [[ -s "$RUNNER_TEMP/head-warnings.txt" ]]; then
+              echo "Over target:"
+              echo
+              sed 's/^::warning::/* /' "$RUNNER_TEMP/head-warnings.txt"
+              echo
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
+          # Outside the summary, so each becomes an annotation.
+          cat "$RUNNER_TEMP/head-warnings.txt"
           # A regression is a warning until the team decides to gate on it.
           # Exit 2 (nothing judged, unusable reports) still fails the job.
           if [[ $status == 1 ]]; then

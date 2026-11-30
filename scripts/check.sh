@@ -27,7 +27,7 @@ echo "== backend: cargo test =="
 cargo test --manifest-path "$ROOT/backend/Cargo.toml" --workspace --locked
 
 echo "== wasm: clippy for the browser target (warnings are errors) =="
-cargo clippy --manifest-path "$ROOT/backend/Cargo.toml" -p envelope-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+cargo clippy --manifest-path "$ROOT/backend/Cargo.toml" -p envelope-wasm -p enclave-check-wasm --target wasm32-unknown-unknown --locked -- -D warnings
 
 echo "== wasm: browser envelope module =="
 "$ROOT/scripts/build-wasm.sh"

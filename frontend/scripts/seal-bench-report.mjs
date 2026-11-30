@@ -1,4 +1,4 @@
-// Markdown report for scripts/bench-wasm-seal.sh: the module's size in the
+// Markdown report for scripts/bench-wasm-seal.sh: the modules' sizes in the
 // built bundle, and the load and seal figures seal.browser.perf.ts wrote.
 //
 //   node scripts/seal-bench-report.mjs <bench-data dir> <dist dir>
@@ -30,11 +30,13 @@ const size = (bytes) =>
 const lines = [];
 lines.push("## Browser envelope seal", "", "```", machine, results.userAgent, "```", "");
 
-// Bundle size: the module as shipped, and the worker chunk that loads it.
+// Bundle size: the modules as shipped, the seal module first, and the
+// worker chunk that loads them.
 const assets = join(distDir, "assets");
 const files = readdirSync(assets);
-const wasm = files.filter((f) => f.endsWith(".wasm"));
-if (wasm.length !== 1) throw new Error(`expected one .wasm in ${assets}, found ${wasm.length}`);
+const isSeal = (f) => f.startsWith("envelope_bg-");
+const wasm = files.filter((f) => f.endsWith(".wasm")).sort((a, b) => Number(isSeal(b)) - Number(isSeal(a)));
+if (!wasm.some(isSeal)) throw new Error(`no envelope_bg-*.wasm (the seal module) in ${assets}`);
 lines.push("| Bundle file | Size | gzip -9 | brotli -11 |", "| --- | --- | --- | --- |");
 for (const name of [...wasm, ...files.filter((f) => /^worker-.*\.js$/.test(f))]) {
   const bytes = readFileSync(join(assets, name));

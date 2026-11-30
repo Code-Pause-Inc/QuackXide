@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # bench-wasm-seal.sh — the browser envelope seal benchmark (docs/BENCHMARKS.md,
-# "Browser envelope seal"). Builds the wasm module and the frontend, generates
+# "Browser envelope seal"). Builds the wasm modules and the frontend, generates
 # synthetic Parquet with synth-data into frontend/bench-data/ (git-ignored),
 # seals it in Chromium's worker (`npm run bench:seal`) and prints a
 # Markdown report: bundle size, module load time, seal time and peak memory.

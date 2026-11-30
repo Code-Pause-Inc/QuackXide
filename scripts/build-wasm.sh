@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-# build-wasm.sh — build the browser envelope module (backend/crates/envelope-wasm)
-# into frontend/src/lib/crypto/wasm/, which is git-ignored. The frontend's
-# typecheck, tests and build need it, so check.sh and CI run this first.
+# build-wasm.sh — build the browser's wasm modules into
+# frontend/src/lib/crypto/wasm/, which is git-ignored: the seal module
+# (backend/crates/envelope-wasm) and the enclave-check module
+# (backend/crates/enclave-check-wasm). The frontend's typecheck, tests and
+# build need them, so check.sh and CI run this first.
 #
 # Needs the wasm32-unknown-unknown target (rust-toolchain.toml installs it)
 # and the wasm-bindgen CLI at exactly the version Cargo.lock pins:
@@ -36,10 +38,16 @@ fi
 
 # No debug info, and source paths remapped, so no local path (and so no
 # repository name) reaches the shipped bundle.
-RUSTFLAGS="--remap-path-prefix=$ROOT=. --remap-path-prefix=$CARGO_DIR=/cargo" \
-    cargo build --manifest-path "$ROOT/backend/Cargo.toml" --locked \
-    -p envelope-wasm --target wasm32-unknown-unknown --profile wasm
+# One build per crate: built together, Cargo would unify the enclave-check
+# crate's dependency features into the seal module.
+for crate in envelope-wasm enclave-check-wasm; do
+    RUSTFLAGS="--remap-path-prefix=$ROOT=. --remap-path-prefix=$CARGO_DIR=/cargo" \
+        cargo build --manifest-path "$ROOT/backend/Cargo.toml" --locked \
+        -p "$crate" --target wasm32-unknown-unknown --profile wasm
+done
 
 rm -rf "$OUT"
 wasm-bindgen --target web --out-dir "$OUT" --out-name envelope \
     "$ROOT/backend/target/wasm32-unknown-unknown/wasm/envelope_wasm.wasm"
+wasm-bindgen --target web --out-dir "$OUT" --out-name enclave_check \
+    "$ROOT/backend/target/wasm32-unknown-unknown/wasm/enclave_check_wasm.wasm"

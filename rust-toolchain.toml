@@ -1,6 +1,6 @@
 [toolchain]
 channel = "1.100.0"
 components = ["rustfmt", "clippy"]
-# The browser envelope module (backend/crates/envelope-wasm).
+# The browser's wasm modules (backend/crates/envelope-wasm, enclave-check-wasm).
 targets = ["wasm32-unknown-unknown"]
 profile = "minimal"

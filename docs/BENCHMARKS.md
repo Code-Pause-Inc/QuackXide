@@ -106,10 +106,11 @@ scripts/bench-compare.sh vitest frontend/.vitest/base.json frontend/.vitest/benc
 
 On a pull request that touches the timed code, the `bench` workflow's
 `browser-timings` job does this in Chromium: each commit, base first, builds
-its own wasm module and installs its own dependencies on the same runner,
+its own wasm modules and installs its own dependencies on the same runner,
 and the script judges the result with the same threshold. The job summary
-also gives each commit's Chromium version and the wasm module's size, raw
-and gzipped. As above, a regression is a warning, and the job fails only
+also gives each commit's Chromium version and each wasm module's size, raw,
+gzipped and brotli-compressed (`frontend/scripts/wasm-sizes.mjs`), and warns
+when the head's is over its target ("Targets" below). As above, a regression is a warning, and the job fails only
 when the comparison cannot run (a benchmark failed, none could be judged, a
 report is unreadable).
 
@@ -198,9 +199,6 @@ own rather than across:
 | `encryptPayload` 4 KiB, p50 / p99 | 9.6 / 12.7 µs | 65.8 / 86 µs | 32 / 39.1 µs |
 | `encryptPayload` 4 MiB, p50 / p99 | 6.19 / 11.6 ms | 7.29 / 8.79 ms | 0.927 / 1.1 ms |
 | Wasm cold start (load + first seal) | 16.1 ms | 26 ms | 21 ms |
-
-The wasm envelope module, with the enclave evidence checks linked, is
-901 598 bytes, 306 648 gzipped.
 
 * Chromium's 4 MiB p99 is 1.9× its p50, so that run was noisy; take another
   run before setting a target from it.
@@ -425,8 +423,23 @@ Agreed with the maintainer (2026-11-23). On the machine above, in Chromium:
 
 * a 100 MiB payload seals in under 3 s (now 1.99 s);
 * the module's peak stays at most 3.1 times the payload at 100 MiB and above;
-* the module stays under 64 KiB brotli-compressed (now 31.8 KiB), with room
-  for the hybrid suite (#187).
+* the seal module (`envelope_bg.wasm`) stays under 80 KiB
+  brotli-compressed (now 68.5 KiB), with the hybrid suite (#187) linked and
+  room for the browser's `HPK2` seal (#186). Proposed on #239 (2026-11-28),
+  awaiting the maintainer.
+
+Agreed with the maintainer on #239 (2026-11-27):
+
+* the enclave-check module (`enclave_check_bg.wasm`), which only
+  researchers load, stays under 256 KiB brotli-compressed (now 208.1 KiB);
+  if it grows past that, a jsonwebtoken provider that only verifies RS256 is
+  the first thing to try.
+
+The module sizes are from
+[run 46224586500](https://github.com/Code-Pause-Inc/QuackXide/actions/runs/46224586500)
+of #325's `browser-timings` job, on a GitHub-hosted `ubuntu-latest` runner:
+the seal module is 171 012 bytes (70 123 brotli-compressed) and the
+enclave-check module 781 694 bytes (213 129).
 
 The regression threshold is the one above. Since these runs are
 not criterion runs, base and head are compared by running the script on
