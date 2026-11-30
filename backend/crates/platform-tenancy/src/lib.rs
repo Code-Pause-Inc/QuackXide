@@ -15,6 +15,8 @@ use serde::Serialize;
 
 pub mod budget;
 pub mod catalog;
+#[cfg(feature = "test-support")]
+pub mod conformance;
 pub mod grants;
 pub use budget::{BudgetError, BudgetLedger, BudgetState, InMemoryBudgetLedger};
 pub use catalog::{

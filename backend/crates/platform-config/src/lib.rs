@@ -17,6 +17,21 @@ pub const DEFAULT_PUBLIC_NAME: &str = "Confidential Drive";
 const DEFAULT_SYNC_INTERVAL_SECS: u64 = 900;
 /// A common small-cell suppression threshold for health statistics.
 pub const DEFAULT_MIN_COHORT_SIZE: u64 = 11;
+/// The smallest `RESEARCH_MIN_COHORT_SIZE` this build accepts, which
+/// configuration cannot lower: the release attestation policy's floor, or
+/// in `dev` builds the simulator's, whose cohorts are built for k = 2
+/// ([`ConfigPolicy`]). Startup refuses a lower value, and the query service
+/// refuses every zero-knowledge and research query if handed one.
+pub const MIN_COHORT_FLOOR: u64 = min_cohort_floor(cfg!(feature = "dev"));
+
+/// [`MIN_COHORT_FLOOR`] for a `dev` build or a release build.
+const fn min_cohort_floor(dev_build: bool) -> u64 {
+    if dev_build {
+        ConfigPolicy::SIMULATOR.min_cohort_floor
+    } else {
+        ConfigPolicy::RELEASE.min_cohort_floor
+    }
+}
 /// The p% rule's `p` (ADR 0015): a sum or mean is masked when anyone who
 /// knows its second-largest contribution would learn the largest to within
 /// 10%.
@@ -193,12 +208,13 @@ impl DemoTenantConfig {
 #[derive(Debug, Clone)]
 pub struct ResearchConfig {
     /// `RESEARCH_MIN_COHORT_SIZE` — result rows whose cohort (`COUNT(*) AS n`)
-    /// is smaller are suppressed before egress.
+    /// is smaller are suppressed before egress. At least
+    /// [`MIN_COHORT_FLOOR`]; a lower value refuses startup.
     pub min_cohort_size: u64,
     /// `RESEARCH_DOMINANCE_PERCENT` — the p% rule's `p`, an integer percent
     /// (ADR 0015): a `SUM` or `AVG` that one or two rows dominate is
     /// released as null. Zero refuses every zero-knowledge and research
-    /// query, as a zero cohort size does.
+    /// query.
     pub dominance_percent: u64,
     /// `RESEARCH_DEFAULT_QUERY_BUDGET` — query units for a new grant when the
     /// steward sets none. Budgets bound adaptive (differencing) querying and
@@ -521,8 +537,17 @@ impl PlatformConfig {
             },
         };
 
+        let min_cohort_size = parse_u64(&get, "RESEARCH_MIN_COHORT_SIZE", DEFAULT_MIN_COHORT_SIZE)?;
+        if min_cohort_size < MIN_COHORT_FLOOR {
+            return Err(ConfigError::Invalid {
+                key: "RESEARCH_MIN_COHORT_SIZE",
+                reason: format!(
+                    "must be at least {MIN_COHORT_FLOOR}, the floor this build enforces, got {min_cohort_size}"
+                ),
+            });
+        }
         let research = ResearchConfig {
-            min_cohort_size: parse_u64(&get, "RESEARCH_MIN_COHORT_SIZE", DEFAULT_MIN_COHORT_SIZE)?,
+            min_cohort_size,
             dominance_percent: parse_u64(
                 &get,
                 "RESEARCH_DOMINANCE_PERCENT",
@@ -971,6 +996,55 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Configuration cannot lower `k` below the floor this build compiles
+    /// in, in development mode either.
+    #[test]
+    fn a_cohort_size_below_the_compiled_floor_is_refused() {
+        for env in ["development", "production"] {
+            for k in [0, MIN_COHORT_FLOOR - 1] {
+                let k = k.to_string();
+                let err = PlatformConfig::from_source(source(&[
+                    ("APP_ENV", env),
+                    ("RESEARCH_MIN_COHORT_SIZE", k.as_str()),
+                ]))
+                .expect_err("below the floor");
+                assert!(
+                    matches!(
+                        err,
+                        ConfigError::Invalid {
+                            key: "RESEARCH_MIN_COHORT_SIZE",
+                            ..
+                        }
+                    ),
+                    "{env} k={k}: {err}"
+                );
+            }
+            let floor = MIN_COHORT_FLOOR.to_string();
+            let cfg = PlatformConfig::from_source(source(&[
+                ("APP_ENV", env),
+                ("RESEARCH_MIN_COHORT_SIZE", floor.as_str()),
+            ]))
+            .expect("the floor loads");
+            assert_eq!(cfg.research.min_cohort_size, MIN_COHORT_FLOOR);
+        }
+    }
+
+    /// The floor is the attestation policy's for the build: 11 in release
+    /// builds, and the simulator's 2 in `dev` builds, which tests are.
+    #[test]
+    fn the_compiled_floor_is_the_attestation_policys() {
+        assert_eq!(
+            min_cohort_floor(false),
+            ConfigPolicy::RELEASE.min_cohort_floor
+        );
+        assert_eq!(min_cohort_floor(false), DEFAULT_MIN_COHORT_SIZE);
+        assert_eq!(
+            min_cohort_floor(true),
+            ConfigPolicy::SIMULATOR.min_cohort_floor
+        );
+        assert_eq!(MIN_COHORT_FLOOR, min_cohort_floor(true));
     }
 
     #[test]

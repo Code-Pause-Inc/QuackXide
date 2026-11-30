@@ -11,9 +11,10 @@
 # that does not undo the revoke; refusal of tampered tokens; a vault that
 # holds only the upload, its object and manifest sealed and its record in
 # plaintext, both after the upload and after the queries; and, after a
-# restart that lowers k, a stale key set told to re-attest and a deployment
-# refused by both enclave-check and key release. Needs Docker, curl, openssl
-# and jq.
+# restart that lowers the p% rule's p, a stale key set told to re-attest and
+# a deployment refused by both enclave-check and key release. (k cannot be
+# lowered that way: the API refuses to start below its compiled floor.)
+# Needs Docker, curl, openssl and jq.
 set -euo pipefail
 
 COMPOSE_FILE="docker-compose.simulated-tee.yml"
@@ -368,10 +369,12 @@ echo "==> [9/10] Checking the vault again after the queries..."
 check_vault after-queries
 echo "    The vault still holds only the upload's two HPK2 envelopes and its record."
 
-echo "==> [10/10] Restarting enclave-api with a cohort floor below the policy's..."
-# A restart is a new key set; this one also reports k = 1, which loosens
-# disclosure control (ADR 0010 check 5, ADR 0005).
-RESEARCH_MIN_COHORT_SIZE=1 \
+echo "==> [10/10] Restarting enclave-api with a dominance percent below the policy's..."
+# A restart is a new key set; this one also reports p = 9, below the floor of
+# 10, which loosens disclosure control (ADR 0010 check 5, ADR 0015). The API
+# would refuse to start with k below its floor, so p is the bound value
+# loosened here.
+RESEARCH_MIN_COHORT_SIZE="${MIN_COHORT}" RESEARCH_DOMINANCE_PERCENT=9 \
   docker compose -f "${COMPOSE_FILE}" up -d --force-recreate enclave-api >/dev/null
 wait_for_http "http://127.0.0.1:8080/healthz"
 
@@ -379,7 +382,7 @@ api POST /api/v1/research/query "${RESEARCHER_TOKEN}" "${STALE_SEALED}"
 expect_response "a query sealed to the previous key set is told to re-attest" 409 '.error == "reattest"'
 
 if VERIFY_OUT=$(enclave_check verify --api http://enclave-api:8080 2>&1); then
-  echo "ERROR: enclave-check accepted a deployment that lowers k: ${VERIFY_OUT}" >&2
+  echo "ERROR: enclave-check accepted a deployment that lowers p: ${VERIFY_OUT}" >&2
   exit 1
 fi
 if [[ "${VERIFY_OUT}" != *"check 5"* ]]; then
@@ -388,12 +391,12 @@ if [[ "${VERIFY_OUT}" != *"check 5"* ]]; then
 fi
 echo "    enclave-check refused it: ${VERIFY_OUT}"
 if research_query "${GRANT_ID}" "${AGG_SQL}" >/dev/null 2>&1; then
-  echo "ERROR: enclave-check sealed a query to a deployment that lowers k" >&2
+  echo "ERROR: enclave-check sealed a query to a deployment that lowers p" >&2
   exit 1
 fi
 CODE=$(query_status)
 if [[ "${CODE}" != "503" ]]; then
-  echo "ERROR: expected key release to refuse k = 1 (HTTP 503), got ${CODE}" >&2
+  echo "ERROR: expected key release to refuse p = 9 (HTTP 503), got ${CODE}" >&2
   exit 1
 fi
 echo "    Key release refused it too: the query got HTTP 503."

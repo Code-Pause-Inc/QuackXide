@@ -8,6 +8,33 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* A concurrency check every budget ledger must pass (P54, #173):
+  `platform_tenancy::conformance::budget_ledger_conformance`, behind the
+  test-only `test-support` feature, releases 256 one-unit charges at once
+  on a grant of 64 units, on a multi-thread runtime, and asserts that
+  exactly 64 succeed, each applied once, and the rest are refused as
+  exhausted, so spend ends at the limit. `InMemoryBudgetLedger`'s tests
+  run it, and a durable ledger's tests must too (`docs/TESTING.md`).
+* Disclosure controls traced to their tests (P54, #173): the A1 table in
+  `docs/THREAT_MODEL.md` has a Test column naming the tests behind each
+  control, and the differencing residual names the test that pins it.
+* The bypass suite checks that no accepted query shape returns
+  overlapping groups (ADR 0002): every case it accepts runs again over
+  tables of identical rows, where a result whose groups overlap counts a
+  row twice, and a test shows the check finds each grouping set.
+* The research result contract (P54, #173), in `docs/ARCHITECTURE.md`:
+  the eight fields of a research result and what each discloses, the
+  empty result for a dataset with no data objects (200, all counts 0,
+  charged), the four fields a sealed response carries in the clear, and no
+  inner `schema_version` until a change would break clients. The own-data
+  result's six fields are documented apart. Tests pin both shapes, the
+  empty result and the sealing boundary; nothing in either response
+  changes.
+* A test pins what suppression metadata leaks (P54, #173): a non-zero
+  `suppressed_rows` says that some cohort below *k* matched, one bit per
+  query, which bisects the bypass fixture's largest salary in 14 queries.
+  The threat model's differencing residual says so, and that two released
+  totals give the same salary in two.
 * Create-once key enrollment (P33, #175; ADR 0004). An enrollment record
   carries `key_id` (the lowercase hex SHA-256 of the raw public key), the
   key's suite and `created_at_unix`, and `verify_enrollment_record`
@@ -519,6 +546,13 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+* Configuration can no longer turn cohort suppression off (P54, #173).
+  `RESEARCH_MIN_COHORT_SIZE` has a compiled floor,
+  `platform_config::MIN_COHORT_FLOOR`: 11 in release builds and 2 in `dev`
+  builds, the attestation policies' floors. Startup refuses a lower value
+  in every mode, where before development mode accepted `k = 1`, which
+  released every cohort. The query service refuses every zero-knowledge and
+  research query if its `k` is below the floor, however it was built.
 * `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620: its AVX-512 backend could
   miscompute a scalar multiplication on an attacker-chosen Edwards or
   Ristretto point), in `backend/Cargo.lock` and `backend/fuzz/Cargo.lock`.
@@ -778,6 +812,24 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+* The research budget's charge order is settled (P54, #173): one unit is
+  charged after the grant, attestation and snapshot-record checks and
+  before the plaintext slot, key release, decryption and planning, with no
+  refunds. `docs/ARCHITECTURE.md`, `docs/THREAT_MODEL.md` and ADRs 0010-0013
+  now say so: refusals before the charge are free, and everything after it
+  costs the unit, a plan-gate refusal and an outage alike (a failing key
+  release or no plaintext slot, each with a new test).
+* `engine.query` records every way a query stops once it passes the
+  attestation gate (a research query also its charge), own-data and
+  research alike, and never the SQL (P54, #173). A refusal is "denied"
+  with a reason class (`reason=plan`, `count_column`,
+  `threshold_configuration`, `execution` or `resource`; a resource limit
+  still names itself), so SQL that cannot run is now "denied" with
+  `reason=execution` rather than "failed". "failed" is kept for failures
+  (5xx), now also those before the engine runs, such as a key release that
+  fails, so every charged research query reaches the meter. The engine's
+  `QueryError::Disclosure` carries a `DisclosureRefusal` (`CountColumn` or
+  `Configuration`) instead of a string.
 * The browser's wasm code is two modules (#239): the seal module
   (`envelope-wasm`) and the enclave-check module (`enclave-check-wasm`),
   which only the researcher's attestation path loads

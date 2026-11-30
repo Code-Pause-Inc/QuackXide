@@ -10,6 +10,7 @@ except fuzzing; `CONTRIBUTING.md` lists what CI runs on each pull request.
 | Layer | Location | Copy from |
 | --- | --- | --- |
 | Crate unit tests | `#[cfg(test)] mod tests` beside the code, in each crate under `backend/crates/` | `backend/crates/platform-storage/src/lib.rs` |
+| Registry conformance | `backend/crates/platform-tenancy/src/conformance.rs`, run from each registry backend's unit tests | `in_memory_ledger_passes_the_conformance_checks` in `backend/crates/platform-tenancy/src/budget.rs` |
 | API integration tests | `backend/crates/platform-api/tests/*.rs` | `backend/crates/platform-api/tests/research_api.rs` |
 | Audit assertions | `backend/crates/platform-api/tests/audit_coverage.rs` | the same file |
 | Disclosure attacks | `backend/crates/quackxide-engine/tests/bypass.rs` | add a case to `CASES`, `ZK_CASES` or `DOMINANCE_CASES` |
@@ -24,6 +25,20 @@ except fuzzing; `CONTRIBUTING.md` lists what CI runs on each pull request.
 
 Test one crate's logic without the HTTP layer. Run them with
 `cargo test -p <crate>` from `backend/`.
+
+### Registry conformance
+
+`platform_tenancy::conformance` holds the checks a registry backend must
+pass, written once against the trait object. `budget_ledger_conformance`
+releases 256 one-unit charges at once on a grant of 64 units and asserts
+that exactly 64 succeed, each seeing a different spend from 1 to 64, that
+the rest are refused as exhausted with the exhausted standing, and that
+spend ends at the limit. A backend's unit tests call it on a fresh ledger
+from a multi-thread runtime (`#[tokio::test(flavor = "multi_thread")]`),
+as `InMemoryBudgetLedger`'s do; it refuses a current-thread runtime, where
+the charges would not run in parallel. The module exists only with the
+test-only `test-support` feature; `platform-tenancy` lists itself as a
+dev-dependency with that feature on, so test builds enable it.
 
 ### API integration tests
 
@@ -98,10 +113,15 @@ Two rules come from `backend/crates/platform-telemetry/src/capture.rs`:
 
 `bypass.rs` runs adversarial queries against the zero-knowledge and research
 gates. Each case must be refused or return only rows with `n >= K` that
-carry no identifier or small-cohort value. A dominated sum is not a value
-that check can recognise, so `DOMINANCE_CASES` compare whole results. A
-new disclosure rule or query shape adds cases here, not a new file.
-`disclosure.rs` beside it covers the gate's expected behaviour.
+carry no identifier or small-cohort value. An accepted case also runs over
+tables of identical rows (one row, and `K + 1` copies of it, for each
+department), where it must count each row at most once and count some
+row, so no accepted shape returns overlapping groups. A dominated sum is
+not a value that check can recognise, so `DOMINANCE_CASES` compare whole
+results. A new disclosure rule or query shape adds cases here, not a new
+file. `disclosure.rs` beside it covers the gate's expected behaviour, and
+`docs/THREAT_MODEL.md`'s A1 table names the tests behind each control:
+name a new test there when it covers a row.
 
 ### Property tests
 

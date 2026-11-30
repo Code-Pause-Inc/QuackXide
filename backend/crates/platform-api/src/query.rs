@@ -18,8 +18,16 @@
 //! a bounded wait for a plaintext slot, input sized before any key is
 //! released, and one time limit over everything that holds plaintext. Each
 //! refusal is an [`ApiError::QueryLimit`] with an `engine.query` "denied"
-//! event naming the limit. A research query is charged before any of them,
-//! so each costs a unit, as a plan-gate refusal does (P54 decides the order).
+//! event of reason class `resource` naming the limit. A research query is
+//! charged before any of them, so each costs a unit, as a plan-gate refusal
+//! or a key-release failure does.
+//!
+//! Once a query passes the attestation gate (a research query also its
+//! charge), every way it stops is one `engine.query` record that never
+//! names the SQL: "denied" with a reason class (`plan`, `count_column`,
+//! `threshold_configuration`, `execution` or `resource`) for a refusal, and
+//! "failed" for a failure (5xx).
+//!
 //! A gated query's memory and time refusals depend on rows that suppression
 //! withholds, so the caller gets them as a disclosure-control refusal
 //! ([`ApiError::GatedQueryLimit`]); only the audit event names the limit.
@@ -44,7 +52,8 @@ use platform_telemetry::{AuditKind, security_audit_event};
 use platform_tenancy::BudgetError;
 use prometheus_client::metrics::histogram::Histogram;
 use quackxide_engine::{
-    DisclosurePolicy, EngineSettings, MinCountThreshold, PercentRule, QueryError, QueryScope,
+    DisclosurePolicy, DisclosureRefusal, EngineSettings, MinCountThreshold, PercentRule,
+    QueryError, QueryScope,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -219,7 +228,8 @@ pub struct ConnectorQueryService {
     /// refuse with 503.
     research: Option<Arc<ResearchService>>,
     /// Minimum cohort size `k` for disclosure control, shared by
-    /// zero-knowledge and research queries. Zero refuses every such query.
+    /// zero-knowledge and research queries. A `k` below
+    /// [`platform_config::MIN_COHORT_FLOOR`] refuses every such query.
     min_cohort: u64,
     /// The p% rule's `p`, shared the same way (ADR 0015). Zero refuses
     /// every such query.
@@ -389,7 +399,9 @@ impl ConnectorQueryService {
         self
     }
 
-    /// Set the minimum cohort size `k` (`RESEARCH_MIN_COHORT_SIZE`).
+    /// Set the minimum cohort size `k` (`RESEARCH_MIN_COHORT_SIZE`). Below
+    /// [`platform_config::MIN_COHORT_FLOOR`], every zero-knowledge and
+    /// research query is refused, as startup refuses such a configuration.
     pub fn with_min_cohort(mut self, min_cohort: u64) -> Self {
         self.min_cohort = min_cohort;
         self
@@ -413,14 +425,19 @@ impl ConnectorQueryService {
         }
     }
 
+    /// The cohort threshold. A `k` below the compiled floor, however it got
+    /// here, becomes 0, which the engine refuses for every result.
     fn threshold(&self) -> Arc<dyn DisclosurePolicy> {
         #[cfg(test)]
         if let Some(policy) = &self.disclosure_for_tests {
             return policy.clone();
         }
-        Arc::new(MinCountThreshold {
-            k: i64::try_from(self.min_cohort).unwrap_or(i64::MAX),
-        })
+        let k = if self.min_cohort < platform_config::MIN_COHORT_FLOOR {
+            0
+        } else {
+            i64::try_from(self.min_cohort).unwrap_or(i64::MAX)
+        };
+        Arc::new(MinCountThreshold { k })
     }
 
     /// Attestation gate + audit, shared by own-data and research queries.
@@ -732,10 +749,7 @@ impl ConnectorQueryService {
             }
             let (rows, suppressed) = run_scoped(settings, disclosure, dataset, decrypted, sql)
                 .await
-                .map_err(|err| Stopped {
-                    err,
-                    objects: Some(objects),
-                })?;
+                .map_err(|err| Stopped::in_engine(err, objects))?;
             Ok(Ran {
                 objects,
                 rows,
@@ -914,11 +928,11 @@ impl ConnectorQueryService {
             }
         };
         let outcome = async {
-            // Budget charge — after the attestation gate so operator
-            // infrastructure failures never burn researcher budget, but before
-            // any data is opened: an accepted query consumes budget even if the
-            // plan gate later rejects it, so probing the aggregate-only boundary
-            // costs budget. Charges are not refunded.
+            // Budget charge, after the grant, attestation and snapshot-record
+            // checks, which cost nothing, and before the slot, key release and
+            // decryption. Every refusal or failure from here on costs the
+            // unit, a plan-gate refusal and an outage alike, so probing the
+            // aggregate-only boundary costs budget. Charges are not refunded.
             let budget = match research.charge(&grant.grant_id, RESEARCH_QUERY_COST).await {
                 Ok(state) => state,
                 Err(err) => {
@@ -944,8 +958,8 @@ impl ConnectorQueryService {
             // The steward's key is released into the enclave to decrypt their
             // data. A dataset that does not match its declaration, and every
             // resource-limit refusal from the slot wait on, are refused after
-            // this charge (ADR 0012; P54 decides whether that stays). Research
-            // mode always enforces aggregate-only and disclosure control.
+            // this charge (ADR 0012). Research mode always enforces
+            // aggregate-only and disclosure control.
             let research_settings = EngineSettings {
                 zk: platform_core::ZkMode::Enabled,
                 ..self.settings.clone()
@@ -1112,36 +1126,102 @@ struct Stopped {
     /// The objects decrypted when the engine failed or refused the query;
     /// `None` when it stopped before the engine ran.
     objects: Option<usize>,
+    /// What the engine refused, if it refused the query rather than failed.
+    refusal: Option<Refusal>,
 }
 
 impl Stopped {
     fn before_engine(err: ApiError) -> Self {
-        Self { err, objects: None }
+        Self {
+            err,
+            objects: None,
+            refusal: None,
+        }
     }
 
-    /// Records the stop as `engine.query` and returns the error: "denied"
-    /// naming the limit for a resource-limit refusal, wherever it came
-    /// from; "failed" with the object count when the engine failed; and
-    /// nothing for another failure before the engine ran, which the check
-    /// that failed records if it is a security decision. `subject` names
-    /// the dataset and `context` ends the record.
-    fn audit(self, actor: TenantId, subject: &str, context: &str) -> ApiError {
-        match (&self.err, self.objects) {
-            (ApiError::QueryLimit(limit), _) => security_audit_event(
-                AuditKind::QueryExecuted,
-                Some(actor),
-                "denied",
-                &format!("{subject} limit={limit} {context}"),
-            ),
-            (_, Some(objects)) => security_audit_event(
-                AuditKind::QueryExecuted,
-                Some(actor),
-                "failed",
-                &format!("{subject} objects={objects} {context}"),
-            ),
-            (_, None) => {}
+    /// The engine refused or failed the query after `objects` were decrypted.
+    fn in_engine(err: QueryError, objects: usize) -> Self {
+        Self {
+            refusal: Refusal::of(&err),
+            err: map_query_error(err),
+            objects: Some(objects),
         }
+    }
+
+    /// Records the stop as `engine.query` and returns the error. A refusal
+    /// is "denied" with its reason class, and a resource-limit refusal,
+    /// wherever it came from, also names the limit. Anything else is a
+    /// failure (5xx), "failed", with the object count once the engine ran.
+    /// Neither names the SQL. `subject` names the dataset and `context` ends
+    /// the record. A research query's every stop is charged, so each one
+    /// reaches the meter.
+    fn audit(self, actor: TenantId, subject: &str, context: &str) -> ApiError {
+        let (outcome, detail) = match (&self.err, self.refusal, self.objects) {
+            (ApiError::QueryLimit(limit), _, _) => (
+                "denied",
+                format!(
+                    "{subject} reason={} limit={limit} {context}",
+                    Refusal::Resource.as_str()
+                ),
+            ),
+            (_, Some(refusal), _) => (
+                "denied",
+                format!("{subject} reason={} {context}", refusal.as_str()),
+            ),
+            (_, None, Some(objects)) => {
+                ("failed", format!("{subject} objects={objects} {context}"))
+            }
+            (_, None, None) => ("failed", format!("{subject} {context}")),
+        };
+        security_audit_event(AuditKind::QueryExecuted, Some(actor), outcome, &detail);
         self.err
+    }
+}
+
+/// The reason class an `engine.query` denial names: what refused the query,
+/// never its SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// The plan gate: a plan that is not aggregate-only, an expression that
+    /// can fail at runtime, or a statement that is not a read-only query.
+    Plan,
+    /// No genuine `COUNT(*) AS n` in the plan or its result.
+    CountColumn,
+    /// The cohort threshold or the dominance rule is not configured, which
+    /// refuses every gated query.
+    ThresholdConfiguration,
+    /// The SQL could not be planned or executed (400).
+    Execution,
+    /// A resource limit (`QueryLimits`).
+    Resource,
+}
+
+impl Refusal {
+    /// The class of an engine error, or `None` for a failure (5xx): a stored
+    /// object that does not decode or match its declaration.
+    fn of(err: &QueryError) -> Option<Self> {
+        match err {
+            QueryError::ZkPolicy | QueryError::StatementNotAllowed => Some(Self::Plan),
+            QueryError::Disclosure(DisclosureRefusal::CountColumn(_)) => Some(Self::CountColumn),
+            QueryError::Disclosure(DisclosureRefusal::Configuration(_)) => {
+                Some(Self::ThresholdConfiguration)
+            }
+            QueryError::Execution(_) => Some(Self::Execution),
+            QueryError::LimitExceeded(_) => Some(Self::Resource),
+            QueryError::Parquet(_)
+            | QueryError::Serialize(_)
+            | QueryError::DeclarationMismatch(_) => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::CountColumn => "count_column",
+            Self::ThresholdConfiguration => "threshold_configuration",
+            Self::Execution => "execution",
+            Self::Resource => "resource",
+        }
     }
 }
 
@@ -1158,7 +1238,7 @@ async fn run_scoped(
     dataset: &ConnectorSlug,
     decrypted: DecryptedDataset,
     sql: &str,
-) -> Result<(Value, usize), ApiError> {
+) -> Result<(Value, usize), QueryError> {
     let mut scope = QueryScope::new(settings);
     if let Some(Disclosure { threshold, rule }) = disclosure {
         scope.set_disclosure(threshold, rule);
@@ -1169,10 +1249,9 @@ async fn run_scoped(
             scope.register_parquet_declared(dataset.as_str(), &blob_refs, schema, *row_cap)
         }
         None => scope.register_parquet_many(dataset.as_str(), &blob_refs),
-    }
-    .map_err(map_query_error)?;
+    }?;
     drop(decrypted);
-    let rows = scope.sql_json(sql).await.map_err(map_query_error)?;
+    let rows = scope.sql_json(sql).await?;
     Ok((rows, scope.last_suppressed_rows()))
 }
 
@@ -1580,5 +1659,15 @@ mod tests {
             serde_json::json!([{ "condition": "flu", "n": 3 }])
         );
         assert_eq!(spent().await, 2, "charged once each");
+    }
+
+    /// The floor the query service holds `k` to is the one key release and
+    /// enclave-check hold a deployment's bound `k` to.
+    #[test]
+    fn the_cohort_floor_is_the_compiled_attestation_policys() {
+        assert_eq!(
+            platform_config::MIN_COHORT_FLOOR,
+            crate::key_release::compiled_config_policy().min_cohort_floor
+        );
     }
 }

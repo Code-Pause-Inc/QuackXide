@@ -14,7 +14,10 @@ workspace = true
 [features]
 default = []
 # DEV ONLY: `PlatformConfig::from_env_dev_tool`, which loads `.env` and forces
-# development mode. Enabled by `platform-api/dev`; release builds omit it.
+# development mode, and the simulator's `RESEARCH_MIN_COHORT_SIZE` floor of 2
+# instead of 11 (`MIN_COHORT_FLOOR`). Enabled by `platform-api/dev`; release
+# builds omit it. Test builds enable it through the dev-dependency below, as
+# a workspace test run does through `platform-api`.
 dev = []
 
 [dependencies]
@@ -25,3 +28,6 @@ thiserror.workspace = true
 zeroize.workspace = true
 # The configuration names attestation binds (`EnclaveConfig::attested_env`).
 platform-enclave.workspace = true
+
+[dev-dependencies]
+platform-config = { path = ".", features = ["dev"] }
