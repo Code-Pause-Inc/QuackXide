@@ -32,10 +32,14 @@ use platform_storage::{ObjectVersion, StorageError, TenantPaths, VaultPath, Vaul
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::TenancyError;
+use crate::{BudgetError, TenancyError};
 
+mod budget;
+mod grants;
 mod tenants;
 
+pub use budget::VaultBudgetLedger;
+pub use grants::VaultGrantRegistry;
 pub use tenants::VaultTenantRegistry;
 
 /// The schema version of the store and of every stored form this binary
@@ -63,6 +67,12 @@ pub(crate) struct Unavailable;
 impl From<Unavailable> for TenancyError {
     fn from(_: Unavailable) -> Self {
         TenancyError::Unavailable
+    }
+}
+
+impl From<Unavailable> for BudgetError {
+    fn from(_: Unavailable) -> Self {
+        BudgetError::Unavailable
     }
 }
 
@@ -170,6 +180,16 @@ impl RegistryStore {
         VaultTenantRegistry::new(self.clone(), default_connectors)
     }
 
+    /// The grant registry.
+    pub fn grants(&self) -> VaultGrantRegistry {
+        VaultGrantRegistry::new(self.clone())
+    }
+
+    /// The budget ledger.
+    pub fn budgets(&self) -> VaultBudgetLedger {
+        VaultBudgetLedger::new(self.clone())
+    }
+
     /// The record at `path` and the version it was read at; `None` if there
     /// is none.
     pub(crate) async fn read<T: DeserializeOwned>(
@@ -210,6 +230,15 @@ impl RegistryStore {
         }
     }
 
+    /// Create-only write of an empty object at `path`, a marker whose path
+    /// is all it says. One that exists already is left as it is.
+    pub(crate) async fn mark(&self, path: &VaultPath) -> Result<(), Unavailable> {
+        match self.vault.put_if_absent(path, Bytes::new()).await {
+            Ok(()) | Err(StorageError::AlreadyExists) => Ok(()),
+            Err(err) => Err(failed(path, &err)),
+        }
+    }
+
     /// The uniqueness key at `path`: `key`, by a create-only write, or the
     /// key another call made first. Also says whether this call made it.
     pub(crate) async fn claim<K: Serialize + DeserializeOwned>(
@@ -245,25 +274,71 @@ impl RegistryStore {
             let Some((current, version)) = self.read::<T>(path).await? else {
                 return Ok(None);
             };
-            let (next, answer) = match change(current)? {
-                Change::Keep(answer) => return Ok(Some(answer)),
-                Change::Write(next, answer) => (next, answer),
-            };
-            match self
-                .vault
-                .put_if_unchanged(path, encode(path, &next)?, &version)
-                .await
-            {
-                Ok(()) => return Ok(Some(answer)),
-                // Another write landed since the read: read it and decide again.
-                Err(StorageError::PreconditionFailed) => continue,
-                Err(err) => return Err(failed(path, &err)),
+            if let Some(answer) = self.apply(path, change(current)?, &version).await? {
+                return Ok(Some(answer));
             }
         }
-        Err(failed(
-            path,
-            &format_args!("{MAX_UPDATE_ATTEMPTS} failed preconditions in a row"),
-        ))
+        Err(gave_up(path))
+    }
+
+    /// As [`update`](Self::update), except that with no record at `path`
+    /// it writes the one `create` makes, create-only, and answers what
+    /// `create` says. Racing calls settle: a create that finds a record
+    /// changes that one instead.
+    pub(crate) async fn upsert<T, R, C, F>(
+        &self,
+        path: &VaultPath,
+        mut create: C,
+        mut change: F,
+    ) -> Result<R, Unavailable>
+    where
+        T: Serialize + DeserializeOwned + Send,
+        R: Send,
+        C: FnMut() -> (T, R) + Send,
+        F: FnMut(T) -> Result<Change<T, R>, Unavailable> + Send,
+    {
+        for _ in 0..MAX_UPDATE_ATTEMPTS {
+            match self.read::<T>(path).await? {
+                None => {
+                    let (record, answer) = create();
+                    if self.create(path, &record).await? {
+                        return Ok(answer);
+                    }
+                    // Another call created it first: change theirs.
+                }
+                Some((current, version)) => {
+                    if let Some(answer) = self.apply(path, change(current)?, &version).await? {
+                        return Ok(answer);
+                    }
+                }
+            }
+        }
+        Err(gave_up(path))
+    }
+
+    /// Carries out one step's decision about the record read at `version`:
+    /// the answer, or `None` when another write landed first and the caller
+    /// must read again.
+    async fn apply<T: Serialize, R>(
+        &self,
+        path: &VaultPath,
+        change: Change<T, R>,
+        version: &ObjectVersion,
+    ) -> Result<Option<R>, Unavailable> {
+        let (next, answer) = match change {
+            Change::Keep(answer) => return Ok(Some(answer)),
+            Change::Write(next, answer) => (next, answer),
+        };
+        match self
+            .vault
+            .put_if_unchanged(path, encode(path, &next)?, version)
+            .await
+        {
+            Ok(()) => Ok(Some(answer)),
+            // Another write landed since the read: read it and decide again.
+            Err(StorageError::PreconditionFailed) => Ok(None),
+            Err(err) => Err(failed(path, &err)),
+        }
     }
 
     /// The path of every object under `prefix`.
@@ -273,6 +348,14 @@ impl RegistryStore {
             .await
             .map_err(|err| failed(prefix, &err))
     }
+}
+
+/// An update that kept losing to other writes.
+fn gave_up(path: &VaultPath) -> Unavailable {
+    failed(
+        path,
+        &format_args!("{MAX_UPDATE_ATTEMPTS} failed preconditions in a row"),
+    )
 }
 
 /// The version in a schema record; versions start at 1.
@@ -333,6 +416,26 @@ fn failed(path: &VaultPath, error: &dyn fmt::Display) -> Unavailable {
 pub(crate) fn unreadable(path: &VaultPath, reason: &dyn fmt::Display) -> Unavailable {
     tracing::error!(%path, %reason, "unreadable registry record");
     Unavailable
+}
+
+/// A write a backend cannot make because the call names something no
+/// record can be stored under (an id the registries never mint, or a
+/// dataset that is not a slug). The value is not logged: it can be the
+/// caller's text.
+pub(crate) fn unstorable(what: &'static str) -> Unavailable {
+    tracing::error!(
+        what,
+        "a registry write named something no record is stored under"
+    );
+    Unavailable
+}
+
+/// Whether every time a record holds is RFC 3339, as the backends write
+/// them.
+pub(crate) fn times_are_rfc3339<'a>(times: impl IntoIterator<Item = &'a String>) -> bool {
+    times
+        .into_iter()
+        .all(|time| chrono::DateTime::parse_from_rfc3339(time).is_ok())
 }
 
 /// Vaults for the backends' tests.

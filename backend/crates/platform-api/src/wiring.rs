@@ -12,10 +12,11 @@
 //!
 //! The registries live in the vault (ADR 0016): [`open_registry_store`]
 //! checks the registry store's schema version before anything is served,
-//! and the tenant registry is built over it. The dev-only local-directory
-//! vault has no conditional writes, so with it the registries stay in
-//! memory. The grant, budget and catalog registries are in memory until
-//! P62 makes them durable too, so production mode refuses to start.
+//! and the tenant registry, the grant registry and the budget ledger are
+//! built over it. The dev-only local-directory vault has no conditional
+//! writes, so with it the registries stay in memory. The catalog is in
+//! memory until P62 makes it durable too, so production mode refuses to
+//! start.
 //!
 //! Before any of that, [`PlatformConfig::enforce_production`] runs the
 //! production-mode gate
@@ -115,18 +116,26 @@ pub async fn build_state(config: PlatformConfig) -> anyhow::Result<AppState> {
     }
 
     // One `Arc` for the research routes and the query service, so the grant
-    // a route creates is the one `research_query` checks and charges. The
-    // stores are in memory until P62 makes them durable. The vault is the
-    // one the app serves, so publishing sees what uploads and syncs stored.
+    // a route creates is the one `research_query` checks and charges. Grants
+    // and budgets live in the registry store; the catalog is in memory until
+    // P62 makes it durable. The vault is the one the app serves, so
+    // publishing sees what uploads and syncs stored.
+    let stores = match &registry_store {
+        Some(store) => ResearchStores {
+            grants: Arc::new(store.grants()),
+            budgets: Arc::new(store.budgets()),
+            catalog: Arc::new(platform_tenancy::InMemoryCatalogRegistry::default()),
+        },
+        None => ResearchStores::in_memory(),
+    };
     let research = Arc::new(ResearchService::from_config(
-        ResearchStores::in_memory(),
+        stores,
         vault.clone(),
         &config.research,
     ));
     tracing::warn!(
-        research_stores = "memory",
-        "in-memory research stores (not durable; catalog listings, access requests, \
-         grants and budgets are lost on restart)"
+        catalog = "memory",
+        "in-memory catalog (not durable; listings and access requests are lost on restart)"
     );
 
     let query = match config.enclave.key_release_url.as_deref() {
@@ -192,16 +201,16 @@ pub async fn open_registry_store(vault: Arc<dyn VaultStore>) -> anyhow::Result<R
 }
 
 /// Production refuses a registry in memory, since a restart would lose
-/// grants, revocations and spend (ADR 0016). The tenant registry is in
-/// memory only beside the dev-only local-directory vault, whose unset
-/// `STORAGE_BUCKET` the production-mode gate already refuses; the grant,
-/// budget and catalog registries are in memory until P62 makes them
+/// grants, revocations, spend or approvals (ADR 0016). The tenant, grant
+/// and budget registries are in memory only beside the dev-only
+/// local-directory vault, whose unset `STORAGE_BUCKET` the production-mode
+/// gate already refuses; the catalog is in memory until P62 makes it
 /// durable, so for now production always refuses here.
 fn refuse_in_memory_registries(config: &PlatformConfig) -> anyhow::Result<()> {
     if !config.env.is_production() {
         return Ok(());
     }
-    let reason = "production mode refuses in-memory registries: the grant, budget and catalog registries are in memory";
+    let reason = "production mode refuses in-memory registries: the catalog registry is in memory";
     security_audit_event(AuditKind::ServiceStart, None, "denied", reason);
     anyhow::bail!("refusing to start: {reason}")
 }

@@ -79,6 +79,17 @@ on every CI runner. Copy `store/tenants.rs`'s tests, which run:
 * partial failures: a vault that refuses writes after the first few, and
   a retry that finishes what the failed call started.
 
+The grant paths span two stores, so `research_api.rs` also runs them on the
+durable stores (`common::durable_stores`). `RegistryFaults` fails the next
+writes under one registry prefix (`GRANT_RECORDS`, `BUDGET_ENTRIES`), which
+cuts a direct grant, a re-grant or an approval off partway, and each test
+then checks that the retry converges. `two_instances` builds two apps over
+one registry store, each with its own locks, as two instances behind a
+load balancer; their tests run conflicting grant paths on both at once, on
+a multi-thread runtime so the requests run in parallel, and check that no
+budget is dropped or added twice. `RevokeAfterDecision` lands another
+instance's revoke between an approval's decision and its re-activation.
+
 ### API integration tests
 
 Each file builds the full router with `platform_api::build_app` and sends

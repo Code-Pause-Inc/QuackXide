@@ -106,8 +106,29 @@ pub struct AccessRequest {
     /// approval, so a retry finishes the same decision. `None` unless
     /// approved.
     pub approved_budget: Option<u64>,
+    /// The revocation generation of the researcher's grant on the dataset
+    /// when the steward approved (0 if there was no grant yet), recorded in
+    /// the same step as the approval. A first approval re-activates only a
+    /// grant still at it, and a retry is refused once the grant has moved
+    /// past it. `None` unless approved. Kept out of API responses.
+    #[serde(skip_serializing)]
+    pub approved_generation: Option<u64>,
     pub created_at_iso: String,
     pub updated_at_iso: String,
+}
+
+/// How [`CatalogRegistry::resolve`] resolves a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    /// Approve, recording the query budget (`budget_override`, else the
+    /// listing's included budget) and the revocation generation of the
+    /// researcher's grant on the dataset as the steward's decision saw it.
+    Approve {
+        budget_override: Option<u64>,
+        revocation_generation: u64,
+    },
+    /// Deny.
+    Deny,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -167,22 +188,29 @@ pub trait CatalogRegistry: Send + Sync {
     async fn list_requests_for(&self, tenant: TenantId)
     -> Result<Vec<AccessRequest>, TenancyError>;
 
+    /// The request `request_id`, in any status, whoever its parties are.
+    /// The caller checks that the tenant asking is one, and answers anyone
+    /// else as it answers an unknown id.
+    async fn get_request(&self, request_id: &str) -> Result<Option<AccessRequest>, TenancyError>;
+
     /// Resolve a Pending request (approve or deny). Only the listing's
     /// steward may; unknown ids, other stewards' requests, and
     /// already-resolved requests are indistinguishable (`None`). Approved
     /// and Denied requests are never re-resolved: Denied is terminal, and a
     /// caller retrying an approval's grant and budget steps finds the
-    /// Approved request with `list_requests_for`. An approval records its
-    /// query budget in the same step (`approved_budget`): `budget_override`,
-    /// else the listing's included budget. A denial ignores
-    /// `budget_override`. A request whose listing is no longer published
-    /// cannot be approved (`None`, and it stays Pending); it can be denied.
+    /// Approved request with [`get_request`]. An approval records, in the
+    /// same step, its query budget (`approved_budget`: the override, else
+    /// the listing's included budget) and the revocation generation it was
+    /// decided at (`approved_generation`). A request whose listing is no
+    /// longer published cannot be approved (`None`, and it stays Pending);
+    /// it can be denied.
+    ///
+    /// [`get_request`]: CatalogRegistry::get_request
     async fn resolve(
         &self,
         steward: TenantId,
         request_id: &str,
-        approve: bool,
-        budget_override: Option<u64>,
+        resolution: Resolution,
     ) -> Result<Option<AccessRequest>, TenancyError>;
 }
 
@@ -312,6 +340,7 @@ impl CatalogRegistry for InMemoryCatalogRegistry {
             note: note.to_owned(),
             status: RequestStatus::Pending,
             approved_budget: None,
+            approved_generation: None,
             created_at_iso: now.clone(),
             updated_at_iso: now,
         };
@@ -336,12 +365,15 @@ impl CatalogRegistry for InMemoryCatalogRegistry {
         Ok(out)
     }
 
+    async fn get_request(&self, request_id: &str) -> Result<Option<AccessRequest>, TenancyError> {
+        Ok(self.lock().requests.get(request_id).cloned())
+    }
+
     async fn resolve(
         &self,
         steward: TenantId,
         request_id: &str,
-        approve: bool,
-        budget_override: Option<u64>,
+        resolution: Resolution,
     ) -> Result<Option<AccessRequest>, TenancyError> {
         let mut inner = self.lock();
         let Inner { listings, requests } = &mut *inner;
@@ -350,17 +382,22 @@ impl CatalogRegistry for InMemoryCatalogRegistry {
                 if request.steward_tenant == steward
                     && request.status == RequestStatus::Pending =>
             {
-                if approve {
-                    let Some(listing) = listings
-                        .get(&request.listing_id)
-                        .filter(|listing| listing.published)
-                    else {
-                        return Ok(None);
-                    };
-                    request.status = RequestStatus::Approved;
-                    request.approved_budget = budget_override.or(Some(listing.grant_budget));
-                } else {
-                    request.status = RequestStatus::Denied;
+                match resolution {
+                    Resolution::Approve {
+                        budget_override,
+                        revocation_generation,
+                    } => {
+                        let Some(listing) = listings
+                            .get(&request.listing_id)
+                            .filter(|listing| listing.published)
+                        else {
+                            return Ok(None);
+                        };
+                        request.status = RequestStatus::Approved;
+                        request.approved_budget = budget_override.or(Some(listing.grant_budget));
+                        request.approved_generation = Some(revocation_generation);
+                    }
+                    Resolution::Deny => request.status = RequestStatus::Denied,
                 }
                 request.updated_at_iso = now_iso();
                 Ok(Some(request.clone()))

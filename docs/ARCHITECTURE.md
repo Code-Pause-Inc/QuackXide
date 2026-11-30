@@ -748,8 +748,9 @@ only; revoke and top-up are steward-only. `DELETE /api/v1/grants/{id}`,
 `GET /api/v1/grants/{id}/budget` and `POST /api/v1/grants/{id}/budget`
 answer a grant id that is unknown and one the caller may not act on with
 the same 404 body, each audited as a denial. A steward's revoked grant
-stays its own: revoking it again succeeds and records the later time, and its
-budget can still be read and topped up, which does not restore access.
+stays its own: revoking it again succeeds, raises its revocation generation
+again and records the later time, and its budget can still be read and
+topped up, which does not restore access.
 `POST /api/v1/grants` for an active grant that already has a budget is
 refused with 409 (a `tenant.provisioned` `denied` event) and a body that
 points to `POST /api/v1/grants/{grant_id}/budget`, where the steward raises
@@ -760,11 +761,29 @@ funded. A revoked grant is re-activated first, with a `tenant.provisioned`
 funding fails, the grant stays active with its old budget; a retry is then
 refused like any direct grant of an active grant if the grant already had a
 budget, and funds it otherwise, so nothing is added twice or dropped. Every
-top-up that raises the limit emits a `research.budget` event. Direct grants, approvals, top-ups and revokes take
-one lock, because a grant and its budget live in two stores; that holds in one
-process, and several instances need conditional writes in the durable stores
-(ADR 0016, P62). Metering rides the `engine.query` event and doubles as the
-billing meter.
+top-up that raises the limit emits a `research.budget` event naming what
+that write added.
+
+A grant and its budget live in two stores, so each step of a grant path is
+one conditional write that reports what it found, and no step writes on the
+strength of an earlier read: `open` says whether it inserted the budget
+(whether the grant already had one), a top-up returns the limit just before
+it (so the raise it audits is exactly its own), and a re-activation is
+conditional on the grant's revocation generation. Every revoke raises that
+generation, a revoke of a revoked grant included. An approval records the
+generation it was decided at, in the same step as the decision: a first
+approval re-activates a revoked grant only at that generation, so a revoke
+that lands after the decision, on any instance, stands and the approval is
+refused (404, a `research.catalog` `denied` event, `reason=revoked_since`);
+a retry is refused once the grant's generation is past it, a revoke and
+re-grant since the approval. A direct re-grant re-activates at the
+generation it just read, so of two re-grants at once one re-activates and
+the other is refused with 409. On one instance, a direct grant, an approval
+and a revoke of the same grant also take that grant's lock, one of 64
+stripes, so a revoke lands before or after a grant in flight, never between
+its re-activation and its reply, while other grants go on; a top-up and a
+denial take none. Metering rides the `engine.query` event and doubles as
+the billing meter.
 
 Catalog, access requests, grants and budgets need no key material. They
 live in `research::ResearchService` (`AppState::research`), which
@@ -773,9 +792,10 @@ live in `research::ResearchService` (`AppState::research`), which
 `RESEARCH_DEFAULT_QUERY_BUDGET`, so their
 routes answer without key release; with no research service they refuse
 with 503. The query service holds the same `Arc`, so a research query
-checks and charges the grant those routes created. The stores are in
-memory: grants, budgets, listings and requests are lost on restart (P62
-makes them durable, ADR 0016). The service also holds the app's vault,
+checks and charges the grant those routes created. Grants and budgets are
+durable, in the registry store (ADR 0016); listings and requests are in
+memory and lost on restart until P62 makes the catalog durable. The
+service also holds the app's vault,
 which it reads only to check that a steward holds a dataset before
 publishing it.
 
@@ -814,7 +834,7 @@ nothing. The budget write creates the entry if there is none, so a failure
 leaves no placeholder entry. A
 pending request whose listing has been unpublished can be denied but not
 approved (404, `denied` event). The approval is recorded first, with its
-query budget, so a failure
+query budget and the revocation generation it was decided at, so a failure
 partway leaves an approved request, never a grant behind a pending or
 denied one. A new grant is then unusable until funded; a revoked grant the
 approval re-activated (audited at once, as a direct grant's) is usable on
@@ -824,7 +844,8 @@ change it. A retry never undoes a revoke: while the steward's grant to that
 researcher for that connector is revoked, the retry is refused (404) with a
 `denied` event, and only an explicit re-grant or a new request restores
 access. A retry is also refused once the grant was revoked after the
-approval, even if it has since been re-granted. Denied is terminal. `research.catalog` events carry identifiers
+approval, even if it has since been re-granted: its revocation generation
+is past the recorded one. Denied is terminal. `research.catalog` events carry identifiers
 only.
 
 **Residual risk:** overlapping-query differencing. See
@@ -890,7 +911,7 @@ browser ──redirect──▶ Auth0 Universal Login (OIDC code + PKCE)
 | platform-storage | `TenantPaths` (sole `VaultPath` factory), `VaultStore` trait, the plaintext `SnapshotRecord` | Raw-string storage paths |
 | platform-enclave | `AttestationProvider` seam, Confidential Space token verifier, the evidence-bundle wire types and `verify_bundle` (builds for wasm32, because `enclave-check-wasm` links it), fail-closed dev stub; token simulator behind the dev-only `simulated` feature | "Trust me" attestation bypasses |
 | platform-connectors | Connector catalog with each mapper's columns, OAuth2 grants, NDJSON bounds, Parquet-out, dataset snapshots (commit, prune, "holds"), the upload body parser and writer | Plaintext persistence |
-| platform-tenancy | Tenant/grant/budget/catalog registries (traits + in-memory), the registry store in the vault and its durable tenant backend (ADR 0016), listings' data dictionaries, the backend conformance checks (test-only) | Disclosure decisions |
+| platform-tenancy | Tenant/grant/budget/catalog registries (traits + in-memory), the registry store in the vault and its durable tenant, grant and budget backends (ADR 0016), listings' data dictionaries, the backend conformance checks (test-only) | Disclosure decisions |
 | platform-billing | MoR (Paddle) webhook signature verification, replay guard, status-change ordering by `occurred_at` | Webhook secrets in Debug output |
 | quackxide-engine | `QueryScope` RAII, declared-shape check, plan gate, p% rule, disclosure policies, SQL table names | Customer-facing naming |
 | platform-api | HTTP edge, routing, JWT tenant middleware | Business logic |
@@ -901,9 +922,14 @@ implementations. [ADR 0016](adr/0016-registry-store.md) stores them durably
 as versioned JSON records in the vault bucket under `control/registry/`,
 changed only by create-only and update-if-unchanged writes
 (`VaultStore::put_if_absent`, `put_if_unchanged`), with no deletes. The
-tenant registry is built there (`platform_tenancy::store`,
-`VaultTenantRegistry`); the grant, budget and catalog registries are in
-memory until P62 moves them. A durable backend keeps nothing in memory, so
+tenant registry, the grant registry and the budget ledger are built there
+(`platform_tenancy::store`: `VaultTenantRegistry`, `VaultGrantRegistry`,
+`VaultBudgetLedger`); the catalog is in memory until P62 moves it. A
+charge is one update of the grant's budget entry, so concurrent charges
+from any number of instances never pass the limit or lose a charge. Ids
+from a caller (a grant id in a route or a sealed request) are parsed as
+canonical record ids before any path is built; anything else names no
+record. A durable backend keeps nothing in memory, so
 every instance over one bucket reads the same records and a restart loses
 none. Each record kind has a stored form of its own, separate from the API
 types, with its schema version (`"schema": 1`) and unknown fields refused.
@@ -1166,9 +1192,8 @@ listed and a `service.start` "denied" audit event naming keys only, when:
 
 Later plan items add their refusals to the same function. After it,
 `platform-api` also refuses production while a registry would be in memory,
-with a `service.start` "denied" event of its own (ADR 0016): the grant,
-budget and catalog registries are in memory until P62 makes them durable,
-so for now it always refuses. Until the production key provider,
+with a `service.start` "denied" event of its own (ADR 0016): the catalog is
+in memory until P62 makes it durable, so for now it always refuses. Until the production key provider,
 verification keys, durable registries and identity stores land,
 production mode cannot boot, and local runs, CI and the simulated TEE set
 `APP_ENV=development`.

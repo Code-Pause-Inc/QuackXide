@@ -25,13 +25,18 @@ use platform_core::{ConnectorSlug, TenantId, ZkMode};
 use platform_config::PlatformConfig;
 use platform_crypto::{EnvelopeSuite, TenantKeypair};
 use platform_enclave::{AttestationProvider, DevAttestation};
+use platform_storage::{ObjectStoreVault, VaultStore};
 use platform_tenancy::{
-    BudgetError, BudgetLedger, BudgetState, DatasetGrant, GrantOutcome, GrantRegistry,
-    InMemoryBudgetLedger, InMemoryGrantRegistry, TenancyError,
+    BudgetError, BudgetLedger, BudgetState, CatalogRegistry, DatasetGrant, GrantOutcome,
+    GrantRegistry, InMemoryBudgetLedger, InMemoryCatalogRegistry, InMemoryGrantRegistry, Opened,
+    Reactivation, RegistryStore, TenancyError, ToppedUp,
 };
 use quackxide_engine::{EngineSettings, QueryLimits};
 
-use common::{RegistryOutage, assert_event, call, dev_attestation, grant_body, post};
+use common::{
+    BUDGET_ENTRIES, GRANT_RECORDS, RegistryFaults, RegistryOutage, RevokeAfterDecision,
+    assert_event, call, dev_attestation, grant_body, post,
+};
 
 const SECRET: &str = "research-itest-secret";
 
@@ -979,12 +984,13 @@ async fn direct_grant_retried_after_a_budget_failure_opens_its_budget() {
     assert_eq!(grant["budget"]["limit"], 28, "{grant}");
 }
 
-/// A failed budget read is a 502 on every grant path, never read as "no
-/// budget": a direct grant of a funded grant would then reopen it with its
-/// old limit and drop the new amount with a 200, and a re-grant would do the
-/// same to a re-activated grant.
+/// Whether a grant has a budget is what the budget write itself reports, so
+/// a failed `open` or keyed top-up is a 502 on every grant path, never taken
+/// as "no budget": a direct grant of a funded grant would then reopen it
+/// with its old limit and drop the new amount with a 200, and a re-grant
+/// would do the same to a re-activated grant.
 #[tokio::test]
-async fn a_failed_budget_read_fails_a_direct_grant_of_a_funded_grant() {
+async fn a_failed_budget_open_fails_a_direct_grant_of_a_funded_grant() {
     let steward = TenantId::generate();
     let researcher = TenantId::generate();
     let ledger = Arc::new(TestLedger::default());
@@ -1003,7 +1009,7 @@ async fn a_failed_budget_read_fails_a_direct_grant_of_a_funded_grant() {
     assert_eq!(status, StatusCode::OK, "grant: {grant}");
     let grant_id = grant["grant_id"].as_str().expect("grant id");
 
-    ledger.fail_state.store(true, Ordering::SeqCst);
+    ledger.fail_open.store(true, Ordering::SeqCst);
     let body = grant_body(researcher, 50);
     let (status, answer) = post(&app, "/api/v1/grants", &stoken, &body).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
@@ -1013,7 +1019,7 @@ async fn a_failed_budget_read_fails_a_direct_grant_of_a_funded_grant() {
 }
 
 #[tokio::test]
-async fn a_failed_budget_read_fails_a_re_grant_after_re_activating() {
+async fn a_failed_budget_open_fails_a_re_grant_after_re_activating() {
     let steward = TenantId::generate();
     let researcher = TenantId::generate();
     let ledger = Arc::new(TestLedger::default());
@@ -1029,7 +1035,7 @@ async fn a_failed_budget_read_fails_a_re_grant_after_re_activating() {
     .await;
     let grant_id = grant_and_revoke(&app, steward, researcher, 28).await;
 
-    ledger.fail_state.store(true, Ordering::SeqCst);
+    ledger.fail_open.store(true, Ordering::SeqCst);
     let body = grant_body(researcher, 50);
     let (status, answer) = post(&app, "/api/v1/grants", &token_for(steward), &body).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
@@ -1041,7 +1047,7 @@ async fn a_failed_budget_read_fails_a_re_grant_after_re_activating() {
 }
 
 #[tokio::test]
-async fn a_failed_budget_read_fails_an_approval_and_its_retry_converges() {
+async fn a_failed_keyed_top_up_fails_an_approval_and_its_retry_converges() {
     let capture = platform_telemetry::capture::AuditCapture::install();
     let steward = TenantId::generate();
     let researcher = TenantId::generate();
@@ -1051,7 +1057,7 @@ async fn a_failed_budget_read_fails_an_approval_and_its_retry_converges() {
     let stoken = token_for(steward);
     let approve = format!("/api/v1/research/requests/{request_id}/approve");
 
-    ledger.fail_state.store(true, Ordering::SeqCst);
+    ledger.fail_top_up_once.store(true, Ordering::SeqCst);
     let (status, answer) = post(&app, &approve, &stoken, "{}").await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
     let (status, retry) = post(&app, &approve, &stoken, "{}").await;
@@ -1088,7 +1094,7 @@ async fn re_grant_converges_after_a_failure(revoke_between: bool) {
     let stoken = token_for(steward);
     let grant_id = &grant_and_revoke(&app, steward, researcher, 28).await;
 
-    registry.fail_create.store(true, Ordering::SeqCst);
+    registry.fail_reactivation.store(true, Ordering::SeqCst);
     let body = grant_body(researcher, 50);
     let (status, _) = post(&app, "/api/v1/grants", &stoken, &body).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -1169,7 +1175,7 @@ async fn a_re_grant_after_a_failed_one_adds_its_own_amount() {
     let researcher = TenantId::generate();
     let stores = ResearchStores {
         grants: Arc::new(TestRegistry {
-            fail_create: armed(),
+            fail_reactivation: armed(),
             ..TestRegistry::default()
         }),
         ..ResearchStores::in_memory()
@@ -1294,7 +1300,7 @@ async fn a_failed_re_grant_leaves_the_budget_for_a_later_approval_to_add_to() {
     let researcher = TenantId::generate();
     let stores = ResearchStores {
         grants: Arc::new(TestRegistry {
-            fail_create: armed(),
+            fail_reactivation: armed(),
             ..TestRegistry::default()
         }),
         ..ResearchStores::in_memory()
@@ -1334,11 +1340,11 @@ async fn a_second_revoke_still_refuses_a_stale_approval_retry() {
     let capture = platform_telemetry::capture::AuditCapture::install();
     let steward = TenantId::generate();
     let researcher = TenantId::generate();
-    // The approval's `create` fails; the direct grant before it and the
-    // re-grant after it succeed.
+    // The approval's re-activation fails; the direct grant before it and
+    // the re-grant after it succeed.
     let stores = ResearchStores {
         grants: Arc::new(TestRegistry {
-            fail_create: armed(),
+            fail_reactivation: armed(),
             ..TestRegistry::default()
         }),
         ..ResearchStores::in_memory()
@@ -1448,10 +1454,11 @@ async fn a_revoke_racing_a_grant_lands_after_it() {
     let grant_id = grants["grants"][0]["grant_id"].as_str().expect("grant id");
     let revoke = format!("/api/v1/grants/{grant_id}");
 
-    // The direct grant finds the grant and yields before funding it. A
+    // The direct grant funds the grant and yields before answering. A
     // revoke that ran now would answer 200 before the grant's own 200 for a
-    // grant it is about to report as active, so it waits.
-    ledger.yield_on_state.store(true, Ordering::SeqCst);
+    // grant it is about to report as active, so it waits for the grant's
+    // lock.
+    ledger.yield_after_write.store(true, Ordering::SeqCst);
     let finished = AtomicUsize::new(0);
     let (grant_done, revoke_done) = tokio::join!(
         async {
@@ -1525,10 +1532,11 @@ async fn a_revoke_queued_before_an_approval_lands_before_its_decision() {
     let revoke = format!("/api/v1/grants/{grant_id}");
     let approve = format!("/api/v1/research/requests/{request_id}/approve");
 
-    // A direct grant holds the lock (it yields in `state`), a revoke queues
-    // behind it, and then the approval arrives. The approval's decision
-    // must come after the revoke, so its retry is not "revoked since".
-    ledger.yield_on_state.store(true, Ordering::SeqCst);
+    // A direct grant holds the grant's lock (it yields after its budget
+    // write), a revoke queues behind it, and then the approval arrives. The
+    // approval's decision must come after the revoke, so it re-activates the
+    // grant and its retry is not "revoked since".
+    ledger.yield_after_write.store(true, Ordering::SeqCst);
     let direct = grant_body(researcher, 5);
     let (_, revoked, approved) = tokio::join!(
         post(&app, "/api/v1/grants", &stoken, &direct),
@@ -1560,9 +1568,9 @@ async fn a_top_up_racing_a_follow_up_approval_is_not_counted_as_its_own() {
     let approve = format!("/api/v1/research/requests/{request_id}/approve");
     let budget_uri = format!("/api/v1/grants/{grant_id}/budget");
 
-    // The approval yields after reading the budget; the steward's top-up
-    // arrives meanwhile.
-    ledger.yield_on_state.store(true, Ordering::SeqCst);
+    // The approval yields after its keyed top-up writes; the steward's
+    // top-up, which takes no lock, lands meanwhile.
+    ledger.yield_after_write.store(true, Ordering::SeqCst);
     let (approved, topped) = tokio::join!(
         post(&app, &approve, &stoken, r#"{"query_budget":3}"#),
         post(&app, &budget_uri, &stoken, r#"{"additional":100}"#),
@@ -1571,7 +1579,7 @@ async fn a_top_up_racing_a_follow_up_approval_is_not_counted_as_its_own() {
     assert_eq!(topped.0, StatusCode::OK, "top-up: {}", topped.1);
     // A retry alongside another top-up adds nothing and audits nothing. The
     // yield is armed again, so the top-up lands while the retry waits.
-    ledger.yield_on_state.store(true, Ordering::SeqCst);
+    ledger.yield_after_write.store(true, Ordering::SeqCst);
     let (retry, topped) = tokio::join!(
         post(&app, &approve, &stoken, "{}"),
         post(&app, &budget_uri, &stoken, r#"{"additional":7}"#),
@@ -1663,10 +1671,11 @@ async fn a_zero_budget_grant_is_still_a_grant_a_direct_grant_cannot_replace() {
 async fn a_grant_and_an_approval_at_once_drop_no_budget() {
     let steward = TenantId::generate();
     let researcher = TenantId::generate();
-    // The direct grant's first `state` yields, so the approval runs mid-grant.
+    // The direct grant yields after its budget write, so the approval
+    // arrives mid-grant and waits for the grant's lock.
     let stores = ResearchStores {
         budgets: Arc::new(TestLedger {
-            yield_on_state: armed(),
+            yield_after_write: armed(),
             ..TestLedger::default()
         }),
         ..ResearchStores::in_memory()
@@ -1703,10 +1712,11 @@ async fn a_grant_and_an_approval_at_once_drop_no_budget() {
 async fn of_two_simultaneous_grants_only_one_is_made() {
     let steward = TenantId::generate();
     let researcher = TenantId::generate();
-    // The first `state` yields, so the other request runs mid-grant.
+    // The first budget write yields, so the other request arrives
+    // mid-grant.
     let stores = ResearchStores {
         budgets: Arc::new(TestLedger {
-            yield_on_state: armed(),
+            yield_after_write: armed(),
             ..TestLedger::default()
         }),
         ..ResearchStores::in_memory()
@@ -1739,6 +1749,353 @@ async fn of_two_simultaneous_grants_only_one_is_made() {
     let grant_id = made["grant_id"].as_str().expect("grant id");
     let budget = budget_of(&app, steward, grant_id).await;
     assert_eq!(budget["limit"], made["budget"]["limit"], "{budget} {made}");
+}
+
+// ── The durable stores: partial failures, and two instances at once ──
+
+/// The steward's app over the durable research stores: grants and budgets
+/// in the registry store in `bucket`, beside `catalog`.
+async fn durable_app(
+    steward: TenantId,
+    bucket: Arc<dyn VaultStore>,
+    catalog: Arc<dyn CatalogRegistry>,
+) -> Router {
+    research_app_with_stores(
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        common::durable_stores(bucket, catalog).await,
+    )
+    .await
+}
+
+/// The id of `steward`'s grant to `researcher`, as the steward's grant
+/// list shows it.
+async fn grant_of(app: &Router, steward: TenantId, researcher: TenantId) -> String {
+    let (status, listed) = call(app, "GET", "/api/v1/grants", &token_for(steward), None).await;
+    assert_eq!(status, StatusCode::OK, "grants: {listed}");
+    let researcher = researcher.to_string();
+    listed["grants"]
+        .as_array()
+        .expect("grants")
+        .iter()
+        .find(|g| g["researcher_tenant"] == researcher.as_str())
+        .and_then(|g| g["grant_id"].as_str())
+        .unwrap_or_else(|| panic!("no grant to {researcher}: {listed}"))
+        .to_owned()
+}
+
+/// A direct grant on the durable stores whose budget write fails: the grant
+/// exists with no budget, so a query is refused as exhausted, and the retry
+/// funds it once.
+#[tokio::test]
+async fn on_the_durable_stores_a_direct_grant_converges_after_its_budget_write_fails() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let faults = Arc::new(RegistryFaults::default());
+    let app = durable_app(
+        steward,
+        faults.clone(),
+        Arc::new(InMemoryCatalogRegistry::default()),
+    )
+    .await;
+    let stoken = token_for(steward);
+    let body = grant_body(researcher, 28);
+
+    faults.fail_writes(BUDGET_ENTRIES, 1);
+    let (status, answer) = post(&app, "/api/v1/grants", &stoken, &body).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
+    let (status, _) = research_query(&app, researcher, steward).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a grant with no budget serves no query"
+    );
+
+    let (status, grant) = post(&app, "/api/v1/grants", &stoken, &body).await;
+    assert_eq!(status, StatusCode::OK, "retry: {grant}");
+    assert_eq!(grant["budget"]["limit"], 28, "{grant}");
+    let (status, _) = post(&app, "/api/v1/grants", &stoken, &body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a third attempt adds nothing");
+    let grant_id = grant["grant_id"].as_str().expect("grant id");
+    assert_eq!(budget_of(&app, steward, grant_id).await["limit"], 28);
+}
+
+/// A re-grant of a revoked grant on the durable stores re-activates it
+/// first, audited. If funding then fails, the grant is active with its old
+/// budget and the retry is refused when it had a budget; one that never had
+/// a budget is funded by the retry.
+#[tokio::test]
+async fn on_the_durable_stores_a_re_grant_converges_after_a_partial_failure() {
+    let capture = platform_telemetry::capture::AuditCapture::install();
+    let steward = TenantId::generate();
+    let faults = Arc::new(RegistryFaults::default());
+    let app = durable_app(
+        steward,
+        faults.clone(),
+        Arc::new(InMemoryCatalogRegistry::default()),
+    )
+    .await;
+    let stoken = token_for(steward);
+
+    // A funded grant, revoked.
+    let funded = TenantId::generate();
+    let grant_id = grant_and_revoke(&app, steward, funded, 28).await;
+    faults.fail_writes(BUDGET_ENTRIES, 1);
+    let body = grant_body(funded, 50);
+    let (status, _) = post(&app, "/api/v1/grants", &stoken, &body).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_event(
+        &capture,
+        "tenant.provisioned",
+        "ok",
+        &format!("reactivated researcher={funded} connector=health grant={grant_id}"),
+    );
+    let (status, answer) = research_query(&app, funded, steward).await;
+    assert_eq!(status, StatusCode::OK, "query: {answer}");
+    assert_eq!(answer["budget_remaining"], 27);
+    let (status, refused) = post(&app, "/api/v1/grants", &stoken, &body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "retry: {refused}");
+    assert_eq!(refused["error"], ALREADY_GRANTED);
+    assert_eq!(budget_of(&app, steward, &grant_id).await["limit"], 28);
+
+    // A grant that never had a budget (its approval's budget write failed),
+    // revoked.
+    let unfunded = TenantId::generate();
+    let request_id = pending_request(&app, steward, unfunded).await;
+    let approve = format!("/api/v1/research/requests/{request_id}/approve");
+    faults.fail_writes(BUDGET_ENTRIES, 1);
+    let (status, _) = post(&app, &approve, &stoken, "{}").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let unfunded_grant = grant_of(&app, steward, unfunded).await;
+    revoke(&app, steward, &unfunded_grant).await;
+    faults.fail_writes(BUDGET_ENTRIES, 1);
+    let body = grant_body(unfunded, 50);
+    let (status, _) = post(&app, "/api/v1/grants", &stoken, &body).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, regrant) = post(&app, "/api/v1/grants", &stoken, &body).await;
+    assert_eq!(status, StatusCode::OK, "retry: {regrant}");
+    assert_eq!(regrant["grant_id"], unfunded_grant.as_str());
+    assert_eq!(regrant["budget"]["limit"], 50, "{regrant}");
+    let (status, _) = post(&app, "/api/v1/grants", &stoken, &body).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+/// An approval on the durable stores whose grant record write fails leaves
+/// the request Approved with no grant: a deny is refused, and the retry
+/// mints and funds the grant. One whose budget write fails leaves an active
+/// grant with no budget, which the retry funds once (the P27 guarantees).
+#[tokio::test]
+async fn on_the_durable_stores_an_approval_converges_after_a_partial_failure() {
+    let steward = TenantId::generate();
+    let faults = Arc::new(RegistryFaults::default());
+    let app = durable_app(
+        steward,
+        faults.clone(),
+        Arc::new(InMemoryCatalogRegistry::default()),
+    )
+    .await;
+    let stoken = token_for(steward);
+
+    let first = TenantId::generate();
+    let request_id = pending_request(&app, steward, first).await;
+    let uri = |action: &str| format!("/api/v1/research/requests/{request_id}/{action}");
+    faults.fail_writes(GRANT_RECORDS, 1);
+    let (status, _) = post(&app, &uri("approve"), &stoken, "{}").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, _) = post(&app, &uri("deny"), &stoken, "{}").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "an Approved request is not denied"
+    );
+    let (_, grants) = call(&app, "GET", "/api/v1/grants", &stoken, None).await;
+    assert_eq!(
+        grants["grants"],
+        serde_json::json!([]),
+        "no grant until its record is written"
+    );
+    let (status, _) = research_query(&app, first, steward).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, resolved) = post(&app, &uri("approve"), &stoken, "{}").await;
+    assert_eq!(status, StatusCode::OK, "retry: {resolved}");
+    assert_eq!(resolved["grant"]["budget"]["limit"], 25, "{resolved}");
+    let (status, _) = research_query(&app, first, steward).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let second = TenantId::generate();
+    let request_id = pending_request(&app, steward, second).await;
+    let approve = format!("/api/v1/research/requests/{request_id}/approve");
+    faults.fail_writes(BUDGET_ENTRIES, 1);
+    let (status, _) = post(&app, &approve, &stoken, "{}").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, _) = research_query(&app, second, steward).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    for _ in 0..2 {
+        let (status, resolved) = post(&app, &approve, &stoken, "{}").await;
+        assert_eq!(status, StatusCode::OK, "retry: {resolved}");
+        assert_eq!(
+            resolved["grant"]["budget"]["limit"], 25,
+            "funded once: {resolved}"
+        );
+    }
+}
+
+/// Two instances over one registry store, each with its own locks: the
+/// steward's apps behind one load balancer.
+async fn two_instances(steward: TenantId) -> (Router, Router) {
+    let bucket: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+    let catalog: Arc<dyn CatalogRegistry> = Arc::new(InMemoryCatalogRegistry::default());
+    (
+        durable_app(steward, bucket.clone(), catalog.clone()).await,
+        durable_app(steward, bucket, catalog).await,
+    )
+}
+
+/// `post` on a task of its own, so two requests run on two threads.
+fn spawn_post(
+    app: &Router,
+    uri: String,
+    token: String,
+    body: String,
+) -> tokio::task::JoinHandle<(StatusCode, serde_json::Value)> {
+    let app = app.clone();
+    tokio::spawn(async move { post(&app, &uri, &token, &body).await })
+}
+
+/// Many researchers at once, each getting a direct grant on one instance
+/// and an approval on the other at the same time: no budget is dropped or
+/// added twice. The approval always adds its 25; a direct grant that got
+/// 200 has its 28 in the budget too, and one that came second is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_instances_granting_at_once_drop_no_budget() {
+    let steward = TenantId::generate();
+    let (a, b) = two_instances(steward).await;
+    let stoken = token_for(steward);
+    let mut rounds = Vec::new();
+    for _ in 0..16 {
+        let researcher = TenantId::generate();
+        let request_id = pending_request(&a, steward, researcher).await;
+        let grant = spawn_post(
+            &a,
+            "/api/v1/grants".to_owned(),
+            stoken.clone(),
+            grant_body(researcher, 28),
+        );
+        let approve = spawn_post(
+            &b,
+            format!("/api/v1/research/requests/{request_id}/approve"),
+            stoken.clone(),
+            "{}".to_owned(),
+        );
+        rounds.push((grant, approve));
+    }
+    for (grant, approve) in rounds {
+        let (grant_status, granted) = grant.await.expect("grant task");
+        let (approve_status, approved) = approve.await.expect("approve task");
+        assert_eq!(approve_status, StatusCode::OK, "approve: {approved}");
+        let grant_id = approved["grant"]["grant_id"].as_str().expect("grant id");
+        let expected = match grant_status {
+            StatusCode::OK => 53,
+            StatusCode::CONFLICT => 25,
+            other => panic!("grant: {other} {granted}"),
+        };
+        let budget = budget_of(&a, steward, grant_id).await;
+        assert_eq!(budget["limit"], expected, "{budget} {granted} {approved}");
+    }
+}
+
+/// The same, on revoked grants: a re-grant on one instance and an approval
+/// on the other re-activate the grant once between them, and every amount
+/// that got 200 is in the budget once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_instances_re_granting_and_approving_at_once_drop_no_budget() {
+    let steward = TenantId::generate();
+    let (a, b) = two_instances(steward).await;
+    let stoken = token_for(steward);
+    let mut rounds = Vec::new();
+    for _ in 0..16 {
+        let researcher = TenantId::generate();
+        let grant_id = grant_and_revoke(&a, steward, researcher, 28).await;
+        let request_id = pending_request(&a, steward, researcher).await;
+        let regrant = spawn_post(
+            &a,
+            "/api/v1/grants".to_owned(),
+            stoken.clone(),
+            grant_body(researcher, 50),
+        );
+        let approve = spawn_post(
+            &b,
+            format!("/api/v1/research/requests/{request_id}/approve"),
+            stoken.clone(),
+            "{}".to_owned(),
+        );
+        rounds.push((grant_id, regrant, approve));
+    }
+    for (grant_id, regrant, approve) in rounds {
+        let (regrant_status, regranted) = regrant.await.expect("re-grant task");
+        let (approve_status, approved) = approve.await.expect("approve task");
+        assert_eq!(approve_status, StatusCode::OK, "approve: {approved}");
+        let expected = match regrant_status {
+            StatusCode::OK => 28 + 50 + 25,
+            StatusCode::CONFLICT => 28 + 25,
+            other => panic!("re-grant: {other} {regranted}"),
+        };
+        let budget = budget_of(&a, steward, &grant_id).await;
+        assert_eq!(budget["limit"], expected, "{budget} {regranted} {approved}");
+        let (_, listed) = call(&a, "GET", "/api/v1/grants", &stoken, None).await;
+        let grant = listed["grants"]
+            .as_array()
+            .expect("grants")
+            .iter()
+            .find(|g| g["grant_id"] == grant_id.as_str())
+            .cloned()
+            .expect("the grant");
+        assert_eq!(grant["revoked"], false, "{grant}");
+    }
+}
+
+/// A revoke on another instance that lands after an approval's decision and
+/// before its re-activation stands: the approval re-activates only at the
+/// revocation generation it recorded, so it is refused (audited, the same
+/// 404) and the grant stays revoked, and its retry is refused too.
+#[tokio::test]
+async fn a_revoke_on_another_instance_between_an_approval_and_its_reactivation_stands() {
+    let capture = platform_telemetry::capture::AuditCapture::install();
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let bucket: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+    let other_instance = RegistryStore::open(bucket.clone())
+        .await
+        .expect("open the registry store");
+    let hook = Arc::new(RevokeAfterDecision {
+        inner: Arc::new(InMemoryCatalogRegistry::default()),
+        revoker: Arc::new(other_instance.grants()),
+        armed: AtomicBool::new(false),
+    });
+    let app = durable_app(steward, bucket, hook.clone()).await;
+    let stoken = token_for(steward);
+    let (status, grant) = post(&app, "/api/v1/grants", &stoken, &grant_body(researcher, 28)).await;
+    assert_eq!(status, StatusCode::OK, "grant: {grant}");
+    let grant_id = grant["grant_id"].as_str().expect("grant id").to_owned();
+    let request_id = pending_request(&app, steward, researcher).await;
+    let approve = format!("/api/v1/research/requests/{request_id}/approve");
+
+    hook.armed.store(true, Ordering::SeqCst);
+    let (status, body) = post(&app, &approve, &stoken, "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "approve: {body}");
+    assert_event(
+        &capture,
+        "research.catalog",
+        "denied",
+        &format!("approve refused request={request_id} grant={grant_id} reason=revoked_since"),
+    );
+    let (status, _) = research_query(&app, researcher, steward).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the revoke stands");
+    assert_eq!(budget_of(&app, steward, &grant_id).await["limit"], 28);
+    let (status, _) = post(&app, &approve, &stoken, "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the retry is refused too");
+    let (status, _) = research_query(&app, researcher, steward).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 // ── What a grant covers, and refusals that reveal nothing ──
@@ -2127,18 +2484,27 @@ async fn a_budget_ledger_outage_is_502_never_404_or_429() {
 /// The in-memory budget ledger with one-shot faults. Each switch, while
 /// armed (true), acts on the next call of its method and disarms itself:
 /// `fail_*` fails that call before it changes anything, as an outage of the
-/// ledger's store (`Unavailable`), and
-/// `yield_on_state` yields after the read, so a concurrent request runs
-/// while the reader holds a stale answer. A test arms a switch when it
-/// builds the ledger, or after its setup.
+/// ledger's store (`Unavailable`), and `yield_after_write` yields once the
+/// next `open`, `top_up` or `top_up_once` has written, before its caller
+/// goes on, so a concurrent request runs while that caller holds its answer
+/// and any lock it took. A test arms a switch when it builds the ledger, or
+/// after its setup.
 #[derive(Default)]
 struct TestLedger {
     inner: InMemoryBudgetLedger,
     fail_open: AtomicBool,
     fail_top_up: AtomicBool,
     fail_top_up_once: AtomicBool,
-    fail_state: AtomicBool,
-    yield_on_state: AtomicBool,
+    yield_after_write: AtomicBool,
+}
+
+impl TestLedger {
+    /// Yields if `yield_after_write` was armed, and disarms it.
+    async fn after_write(&self) {
+        if fires(&self.yield_after_write) {
+            tokio::task::yield_now().await;
+        }
+    }
 }
 
 /// Whether `switch` was armed; disarms it.
@@ -2153,22 +2519,26 @@ fn armed() -> AtomicBool {
 
 #[async_trait]
 impl BudgetLedger for TestLedger {
-    async fn open(&self, grant_id: &str, limit: u64) -> Result<BudgetState, TenancyError> {
+    async fn open(&self, grant_id: &str, limit: u64) -> Result<Opened, TenancyError> {
         if fires(&self.fail_open) {
             return Err(TenancyError::Unavailable);
         }
-        self.inner.open(grant_id, limit).await
+        let opened = self.inner.open(grant_id, limit).await;
+        self.after_write().await;
+        opened
     }
 
     async fn charge(&self, grant_id: &str, cost: u64) -> Result<BudgetState, BudgetError> {
         self.inner.charge(grant_id, cost).await
     }
 
-    async fn top_up(&self, grant_id: &str, additional: u64) -> Result<BudgetState, BudgetError> {
+    async fn top_up(&self, grant_id: &str, additional: u64) -> Result<ToppedUp, BudgetError> {
         if fires(&self.fail_top_up) {
             return Err(BudgetError::Unavailable);
         }
-        self.inner.top_up(grant_id, additional).await
+        let topped = self.inner.top_up(grant_id, additional).await;
+        self.after_write().await;
+        topped
     }
 
     async fn top_up_once(
@@ -2176,35 +2546,32 @@ impl BudgetLedger for TestLedger {
         grant_id: &str,
         key: &str,
         additional: u64,
-    ) -> Result<BudgetState, BudgetError> {
+    ) -> Result<ToppedUp, BudgetError> {
         if fires(&self.fail_top_up_once) {
             return Err(BudgetError::Unavailable);
         }
-        self.inner.top_up_once(grant_id, key, additional).await
+        let topped = self.inner.top_up_once(grant_id, key, additional).await;
+        self.after_write().await;
+        topped
     }
 
     async fn state(&self, grant_id: &str) -> Result<Option<BudgetState>, TenancyError> {
-        if fires(&self.fail_state) {
-            return Err(TenancyError::Unavailable);
-        }
-        let state = self.inner.state(grant_id).await;
-        if fires(&self.yield_on_state) {
-            tokio::task::yield_now().await;
-        }
-        state
+        self.inner.state(grant_id).await
     }
 }
 
 /// The in-memory grant registry with one-shot switches, as on
-/// [`TestLedger`]: `fail_create` and `fail_create_unless_revoked` fail that
-/// call before it changes anything, as an outage of the registry's store
-/// (`TenancyError::Unavailable`, which the API answers with 502), and
-/// `yield_after_check` yields after `create_unless_revoked` answers, so a
-/// concurrent request runs before this one acts on that answer.
+/// [`TestLedger`]: `fail_reactivation` fails the next re-activation
+/// (`reactivate_if`, or `create`) and `fail_create_unless_revoked` the next
+/// call of that method, each before it changes anything, as an outage of
+/// the registry's store (`TenancyError::Unavailable`, which the API answers
+/// with 502), and `yield_after_check` yields after `create_unless_revoked`
+/// answers, so a concurrent request runs before this one acts on that
+/// answer.
 #[derive(Default)]
 struct TestRegistry {
     inner: InMemoryGrantRegistry,
-    fail_create: AtomicBool,
+    fail_reactivation: AtomicBool,
     fail_create_unless_revoked: AtomicBool,
     yield_after_check: AtomicBool,
 }
@@ -2217,7 +2584,7 @@ impl GrantRegistry for TestRegistry {
         researcher: TenantId,
         connector: &str,
     ) -> Result<DatasetGrant, TenancyError> {
-        if fires(&self.fail_create) {
+        if fires(&self.fail_reactivation) {
             return Err(TenancyError::Unavailable);
         }
         self.inner.create(steward, researcher, connector).await
@@ -2240,6 +2607,31 @@ impl GrantRegistry for TestRegistry {
             tokio::task::yield_now().await;
         }
         outcome
+    }
+
+    async fn reactivate_if(
+        &self,
+        steward: TenantId,
+        grant_id: &str,
+        expected: u64,
+    ) -> Result<Option<Reactivation>, TenancyError> {
+        if fires(&self.fail_reactivation) {
+            return Err(TenancyError::Unavailable);
+        }
+        self.inner.reactivate_if(steward, grant_id, expected).await
+    }
+
+    async fn find(
+        &self,
+        steward: TenantId,
+        researcher: TenantId,
+        connector: &str,
+    ) -> Result<Option<DatasetGrant>, TenancyError> {
+        self.inner.find(steward, researcher, connector).await
+    }
+
+    async fn get(&self, grant_id: &str) -> Result<Option<DatasetGrant>, TenancyError> {
+        self.inner.get(grant_id).await
     }
 
     async fn find_active(
@@ -2302,6 +2694,28 @@ impl GrantRegistry for RevokeDuringRetry {
         self.inner
             .create_unless_revoked(steward, researcher, connector)
             .await
+    }
+
+    async fn reactivate_if(
+        &self,
+        steward: TenantId,
+        grant_id: &str,
+        expected: u64,
+    ) -> Result<Option<Reactivation>, TenancyError> {
+        self.inner.reactivate_if(steward, grant_id, expected).await
+    }
+
+    async fn find(
+        &self,
+        steward: TenantId,
+        researcher: TenantId,
+        connector: &str,
+    ) -> Result<Option<DatasetGrant>, TenancyError> {
+        self.inner.find(steward, researcher, connector).await
+    }
+
+    async fn get(&self, grant_id: &str) -> Result<Option<DatasetGrant>, TenancyError> {
+        self.inner.get(grant_id).await
     }
 
     async fn find_active(
@@ -2612,8 +3026,8 @@ async fn approval_retry_racing_a_revoke_is_refused() {
     let request_id = pending_request(&app, steward, researcher).await;
     let approve = format!("/api/v1/research/requests/{request_id}/approve");
 
-    // The first approval mints the grant through `create`, which the
-    // wrapper leaves alone, and the researcher has access.
+    // The first approval mints the grant; no grant existed, so the wrapper
+    // revoked nothing, and the researcher has access.
     let (status, resolved) = post(&app, &approve, &stoken, "{}").await;
     assert_eq!(status, StatusCode::OK, "approve: {resolved}");
     let grant_id = resolved["grant"]["grant_id"].as_str().expect("grant id");

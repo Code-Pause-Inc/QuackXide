@@ -13,6 +13,10 @@
 //! control/registry/schema.json
 //! control/registry/tenants/{tenant_id}.json
 //! control/registry/subscriptions/{subscription hash}.json
+//! control/registry/grants/{grant_id}.json
+//! control/registry/grant-keys/{steward_id}/{researcher_id}/{slug}.json
+//! control/registry/grants-of/{tenant_id}/{grant_id}
+//! control/registry/budgets/{grant_id}.json
 //! ```
 //!
 //! `{slug}` names a research dataset: a connector's, or one a steward
@@ -48,7 +52,7 @@ use object_store::{
     RetryConfig, UpdateVersion,
 };
 use platform_config::StorageClientConfig;
-use platform_core::{ConnectorSlug, DeclaredSchema, ObjectId, SnapshotVersion, TenantId};
+use platform_core::{ConnectorSlug, DeclaredSchema, ObjectId, RecordId, SnapshotVersion, TenantId};
 use serde::{Deserialize, Serialize};
 
 /// A storage path that can only be constructed through [`TenantPaths`] (or
@@ -259,6 +263,50 @@ impl TenantPaths {
             let _ = write!(name, "{byte:02x}");
         }
         VaultPath(format!("control/registry/subscriptions/{name}.json"))
+    }
+
+    /// One grant's registry record.
+    pub fn registry_grant(grant: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/grants/{grant}.json"))
+    }
+
+    /// The uniqueness key of the grant of one steward, researcher and
+    /// dataset: it holds that grant's id.
+    pub fn registry_grant_key(
+        steward: TenantId,
+        researcher: TenantId,
+        dataset: &ConnectorSlug,
+    ) -> VaultPath {
+        VaultPath(format!(
+            "control/registry/grant-keys/{steward}/{researcher}/{dataset}.json"
+        ))
+    }
+
+    /// Every grant marker of one tenant (listing its grants).
+    pub fn registry_grant_markers(tenant: TenantId) -> VaultPath {
+        VaultPath(format!("control/registry/grants-of/{tenant}"))
+    }
+
+    /// Marks `tenant` as a party to `grant`, as steward or researcher. The
+    /// object holds nothing; its path is the mark.
+    pub fn registry_grant_marker(tenant: TenantId, grant: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/grants-of/{tenant}/{grant}"))
+    }
+
+    /// The grant a [`registry_grant_marker`](Self::registry_grant_marker)
+    /// path of `tenant` names; `None` for any other path.
+    pub fn registry_grant_marker_of(tenant: TenantId, path: &VaultPath) -> Option<RecordId> {
+        let prefix = Self::registry_grant_markers(tenant);
+        path.as_str()
+            .strip_prefix(prefix.as_str())?
+            .strip_prefix('/')?
+            .parse()
+            .ok()
+    }
+
+    /// One grant's budget entry.
+    pub fn registry_budget(grant: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/budgets/{grant}.json"))
     }
 
     /// Prefix that holds nothing. Readiness lists it to check the store is
@@ -1137,6 +1185,67 @@ mod tests {
                     .as_str()
                     .starts_with(TenantPaths::all_tenants().as_str()),
                 "{path}"
+            );
+        }
+
+        let grant: RecordId = "8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6".parse().expect("id");
+        let slug = ConnectorSlug::new("health").expect("slug");
+        let grant_paths = [
+            (
+                TenantPaths::registry_grant(grant),
+                "control/registry/grants/8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6.json",
+            ),
+            (
+                TenantPaths::registry_grant_key(tenant_a(), tenant_b(), &slug),
+                "control/registry/grant-keys/6f2c8a2e-1111-4222-8333-444455556666/\
+                 0d9e7c66-2222-4333-8444-555566667777/health.json",
+            ),
+            (
+                TenantPaths::registry_grant_marker(tenant_a(), grant),
+                "control/registry/grants-of/6f2c8a2e-1111-4222-8333-444455556666/\
+                 8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6",
+            ),
+            (
+                TenantPaths::registry_budget(grant),
+                "control/registry/budgets/8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6.json",
+            ),
+        ];
+        for (path, expected) in &grant_paths {
+            assert_eq!(path.as_str(), *expected);
+            assert!(
+                !path
+                    .as_str()
+                    .starts_with(TenantPaths::all_tenants().as_str())
+            );
+        }
+        let marker = TenantPaths::registry_grant_marker(tenant_a(), grant);
+        assert!(marker.as_str().starts_with(&format!(
+            "{}/",
+            TenantPaths::registry_grant_markers(tenant_a())
+        )));
+        assert_eq!(
+            TenantPaths::registry_grant_marker_of(tenant_a(), &marker),
+            Some(grant)
+        );
+        // Another tenant's marker, a non-canonical id, and a deeper path
+        // name no grant of this tenant.
+        assert_eq!(
+            TenantPaths::registry_grant_marker_of(tenant_b(), &marker),
+            None
+        );
+        for raw in [
+            format!(
+                "control/registry/grants-of/{}/{}",
+                tenant_a(),
+                grant.to_string().to_uppercase()
+            ),
+            format!("control/registry/grants-of/{}/{grant}/x", tenant_a()),
+            format!("control/registry/grants-of/{}/{grant}.json", tenant_a()),
+        ] {
+            assert_eq!(
+                TenantPaths::registry_grant_marker_of(tenant_a(), &VaultPath(raw.clone())),
+                None,
+                "{raw}"
             );
         }
 

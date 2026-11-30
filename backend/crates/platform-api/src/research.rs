@@ -12,12 +12,14 @@
 //! upload's, with a committed snapshot), opting it into discoverability. The
 //! service reads the vault only for that check, which lists the dataset's
 //! manifests and opens nothing. Researchers browse the catalog and file
-//! access requests. A direct grant, an approval, a top-up and a revoke take
-//! one lock (see `ResearchService::minting`). An approval adds its budget to
-//! an active grant, a direct grant of an active grant that has a budget is
-//! refused, re-activating a revoked grant is audited when it happens, and a
-//! retried approval never re-activates a revoked grant. Prices are integer
-//! cents in the configured currency.
+//! access requests. A direct grant, an approval and a revoke of one grant
+//! take that grant's lock (see `ResearchService::minting`), and every step
+//! acts on what its own write reports, so several instances keep the same
+//! guarantees. An approval adds its budget to an active grant, a direct
+//! grant of an active grant that has a budget is refused, re-activating a
+//! revoked grant is audited when it happens and never undoes a revoke it
+//! did not see, and a retried approval never re-activates a revoked grant.
+//! Prices are integer cents in the configured currency.
 //!
 //! A listing's data dictionary tells researchers how to query the dataset:
 //! its SQL table name, derived here from the slug, and the columns the
@@ -38,7 +40,7 @@ use platform_telemetry::{AuditKind, security_audit_event};
 use platform_tenancy::{
     AccessRequest, BudgetError, BudgetLedger, BudgetState, CatalogError, CatalogRegistry,
     DataDictionary, DatasetGrant, DictionaryColumn, GrantOutcome, GrantRegistry, ListingDetails,
-    RequestStatus,
+    Reactivation, RequestStatus, Resolution, ToppedUp,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,19 +86,27 @@ pub struct ResearchService {
     /// Budget units allocated to a grant when the steward doesn't specify
     /// (`RESEARCH_DEFAULT_QUERY_BUDGET`).
     default_budget: u64,
-    /// One lock for the paths that change a grant or its budget, in two
-    /// stores. A direct grant and an approval read the grant and the budget
-    /// and then write both, so they must not interleave with each other. A
-    /// top-up takes it so a grant path's audited raise (the change in the
-    /// limit) never counts a concurrent top-up as its own, and a revoke so it
-    /// lands before or after a grant in flight, never between its re-activation
-    /// and its reply. A top-up takes it after its ownership check (a grant's
-    /// steward never changes), and a denial not at all. One
-    /// lock for every tenant, held across store calls, holds in one process
-    /// only: several instances need conditional writes in the durable stores,
-    /// and striping once the stores do I/O (P62).
-    minting: tokio::sync::Mutex<()>,
+    /// Locks for the paths that change a grant or its budget, striped by
+    /// the grant's steward, researcher and dataset ([`MINTING_STRIPES`]). A
+    /// direct grant, an approval and a revoke of one grant take turns, so a
+    /// revoke lands before or after a grant in flight, never between its
+    /// re-activation and its reply, while other grants go on and one slow
+    /// store call stalls only its own stripe. A lock holds in one process
+    /// only; across instances the writes keep the guarantees themselves:
+    /// `open` and the keyed top-up report what they found, a re-activation
+    /// is conditional on the revocation generation its caller read, and no
+    /// step writes on the strength of an earlier read. A top-up takes no
+    /// lock, since the raise it reports is its own write's, and a denial
+    /// none either.
+    minting: Box<[tokio::sync::Mutex<()>]>,
 }
+
+/// How many locks [`ResearchService::minting`] stripes the grants over.
+const MINTING_STRIPES: usize = 64;
+
+/// Times a direct grant reads and re-activates a revoked grant that a
+/// revoke keeps landing on before it gives up with 409.
+const REACTIVATION_ATTEMPTS: usize = 3;
 
 /// Bounds on user-authored free text; oversize input is refused, not
 /// truncated.
@@ -186,8 +196,24 @@ impl ResearchService {
             min_cohort,
             dominance_percent: platform_config::DEFAULT_DOMINANCE_PERCENT,
             default_budget,
-            minting: tokio::sync::Mutex::new(()),
+            minting: (0..MINTING_STRIPES)
+                .map(|_| tokio::sync::Mutex::new(()))
+                .collect(),
         }
+    }
+
+    /// The lock of the grant of `steward`, `researcher` and `connector`.
+    async fn lock_grant(
+        &self,
+        steward: TenantId,
+        researcher: TenantId,
+        connector: &str,
+    ) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (steward, researcher, connector).hash(&mut hasher);
+        let stripe = (hasher.finish() % self.minting.len() as u64) as usize;
+        self.minting[stripe].lock().await
     }
 
     /// Set the p% rule's `p` (`RESEARCH_DOMINANCE_PERCENT`).
@@ -237,8 +263,10 @@ impl ResearchService {
     /// omitted. If funding fails after the re-activation, the grant is active
     /// with its old budget; a retry is then refused like any direct grant of
     /// an active grant if the grant already had a budget, and funds it
-    /// otherwise. Nothing is added twice or dropped. Approvals mint their
-    /// grant in [`resolve_access_request`](Self::resolve_access_request).
+    /// otherwise. Nothing is added twice or dropped: whether the grant had a
+    /// budget is what `open`'s own insert-if-absent write found, never an
+    /// earlier read. Approvals mint their grant in
+    /// [`resolve_access_request`](Self::resolve_access_request).
     pub async fn grant(
         &self,
         steward: TenantId,
@@ -246,122 +274,128 @@ impl ResearchService {
         connector: &ConnectorSlug,
         query_budget: Option<u64>,
     ) -> Result<Value, ApiError> {
-        let _minting = self.minting.lock().await;
+        let _minting = self
+            .lock_grant(steward, researcher, connector.as_str())
+            .await;
         // Re-activate first: a failure after this changes no budget, so a
         // retry adds its own amount.
-        let (grant, reactivated) = match self
-            .grants
-            .create_unless_revoked(steward, researcher, connector.as_str())
-            .await
-            .map_err(|_| ApiError::Backend)?
-        {
-            GrantOutcome::Active(grant) => (grant, false),
-            GrantOutcome::Revoked(_) => {
-                (self.reactivate(steward, researcher, connector).await?, true)
-            }
-        };
-        // No entry is a new grant, or one whose funding failed; an entry
-        // means it was funded before.
+        let (grant, reactivated) = self
+            .grant_or_reactivate(steward, researcher, connector)
+            .await?;
         let id = &grant.grant_id;
-        let before = self
+        let opened = self
             .budgets
-            .state(id)
+            .open(id, query_budget.unwrap_or(self.default_budget))
             .await
             .map_err(|_| ApiError::Backend)?;
-        let budget = match before {
-            None => self
-                .budgets
-                .open(id, query_budget.unwrap_or(self.default_budget))
-                .await
-                .map_err(|_| ApiError::Backend)?,
-            Some(_) if !reactivated => {
-                security_audit_event(
-                    AuditKind::TenantProvisioned,
-                    Some(steward),
-                    "denied",
-                    &format!(
-                        "grant refused researcher={researcher} connector={connector} grant={id} reason=already_granted"
-                    ),
-                );
-                return Err(ApiError::ConflictWith(
-                    "grant already exists; raise its budget with POST /api/v1/grants/{grant_id}/budget",
-                ));
-            }
+        let budget = if opened.inserted {
+            // A new grant, or one whose funding failed: funded now.
+            opened.state
+        } else if !reactivated {
+            security_audit_event(
+                AuditKind::TenantProvisioned,
+                Some(steward),
+                "denied",
+                &format!(
+                    "grant refused researcher={researcher} connector={connector} grant={id} reason=already_granted"
+                ),
+            );
+            return Err(ApiError::ConflictWith(
+                "grant already exists; raise its budget with POST /api/v1/grants/{grant_id}/budget",
+            ));
+        } else {
             // A re-activated grant keeps its budget and gets only what the
             // steward names on top.
-            Some(before) => {
-                let budget = self
-                    .budgets
-                    .top_up(id, query_budget.unwrap_or(0))
-                    .await
-                    .map_err(|_| ApiError::Backend)?;
-                audit_raise(&grant, &before, &budget);
-                budget
-            }
+            let topped = self
+                .budgets
+                .top_up(id, query_budget.unwrap_or(0))
+                .await
+                .map_err(|_| ApiError::Backend)?;
+            audit_raise(&grant, &topped);
+            topped.state
         };
         granted_json(&grant, &budget)
     }
 
-    /// Re-activate `researcher`'s revoked grant on `steward`'s `connector`,
-    /// audited at once: the grant is usable from here, whether or not its
-    /// funding then succeeds.
-    async fn reactivate(
+    /// The grant of `steward`, `researcher` and `connector`: the active one,
+    /// a new one, or the revoked one re-activated and audited at once (it is
+    /// usable from here, whether or not its funding then succeeds); and
+    /// whether this call re-activated it. The re-activation is conditional
+    /// on the revocation generation just read, so a revoke landing in
+    /// between, on any instance, is not undone: the grant is read again and
+    /// the steward's re-grant lands after that revoke. Of two re-grants at
+    /// once, one re-activates and the other finds the grant active.
+    async fn grant_or_reactivate(
         &self,
         steward: TenantId,
         researcher: TenantId,
         connector: &ConnectorSlug,
-    ) -> Result<DatasetGrant, ApiError> {
-        let grant = self
-            .grants
-            .create(steward, researcher, connector.as_str())
-            .await
-            .map_err(|_| ApiError::Backend)?;
-        security_audit_event(
-            AuditKind::TenantProvisioned,
-            Some(steward),
-            "ok",
-            &format!(
-                "reactivated researcher={researcher} connector={connector} grant={}",
-                grant.grant_id
-            ),
-        );
-        Ok(grant)
+    ) -> Result<(DatasetGrant, bool), ApiError> {
+        for _ in 0..REACTIVATION_ATTEMPTS {
+            let revoked = match self
+                .grants
+                .create_unless_revoked(steward, researcher, connector.as_str())
+                .await
+                .map_err(|_| ApiError::Backend)?
+            {
+                GrantOutcome::Active(grant) => return Ok((grant, false)),
+                GrantOutcome::Revoked(revoked) => revoked,
+            };
+            match self
+                .grants
+                .reactivate_if(steward, &revoked.grant_id, revoked.revocation_generation)
+                .await
+                .map_err(|_| ApiError::Backend)?
+            {
+                Some(Reactivation::Reactivated(grant)) => {
+                    audit_reactivated(&grant);
+                    return Ok((grant, true));
+                }
+                // Another call re-activated it first.
+                Some(Reactivation::Active(grant)) => return Ok((grant, false)),
+                // Revoked again since the read: read it again.
+                Some(Reactivation::Changed(_)) => continue,
+                // The registry gave this steward's grant, whose steward never
+                // changes: a store that says otherwise is not trusted.
+                None => return Err(ApiError::Backend),
+            }
+        }
+        Err(ApiError::ConflictWith(
+            "the grant was revoked while it was being granted; try again",
+        ))
     }
 
     /// Add an approval's budget to its grant, once per access request
     /// (`key`), creating the entry if there is none: a follow-up request
     /// tops the grant up, and a retry adds nothing. A failed write leaves no
     /// entry, so "has an entry" means "was funded". Audits the grant, and a
-    /// raise of an existing budget as `research.budget`, and returns the
-    /// grant with its budget as JSON.
+    /// raise of an existing budget as `research.budget` with exactly what
+    /// this write added, and returns the grant with its budget as JSON.
     async fn fund_approval(
         &self,
         grant: &DatasetGrant,
         query_budget: Option<u64>,
         key: &str,
     ) -> Result<Value, ApiError> {
-        let id = &grant.grant_id;
         let units = query_budget.unwrap_or(self.default_budget);
-        let before = self
+        let topped = self
             .budgets
-            .state(id)
+            .top_up_once(&grant.grant_id, key, units)
             .await
             .map_err(|_| ApiError::Backend)?;
-        let budget = self
-            .budgets
-            .top_up_once(id, key, units)
-            .await
-            .map_err(|_| ApiError::Backend)?;
-        if let Some(before) = before {
-            audit_raise(grant, &before, &budget);
+        // A new entry is the grant's opening budget, not a raise.
+        if topped.prior_limit.is_some() {
+            audit_raise(grant, &topped);
         }
-        granted_json(grant, &budget)
+        granted_json(grant, &topped.state)
     }
 
     /// Steward-only budget top-up. Non-stewards — including the grant's own
     /// researcher — get the same "not found" as an unknown id: allocation
     /// control mirrors the revoke discipline (no existence oracle). Either
-    /// refusal is audited as `denied`.
+    /// refusal is audited as `denied`. It takes no lock: the raise it audits
+    /// is its own write's, and a grant path running at the same time audits
+    /// only its own.
     pub async fn top_up_budget(
         &self,
         steward: TenantId,
@@ -370,11 +404,10 @@ impl ResearchService {
     ) -> Result<Value, ApiError> {
         let owns = self
             .grants
-            .list_for(steward)
+            .get(grant_id)
             .await
             .map_err(|_| ApiError::Backend)?
-            .into_iter()
-            .any(|g| g.grant_id == grant_id && g.steward_tenant == steward);
+            .is_some_and(|g| g.steward_tenant == steward);
         if !owns {
             security_audit_event(
                 AuditKind::ResearchBudget,
@@ -384,17 +417,13 @@ impl ResearchService {
             );
             return Err(ApiError::NotFound);
         }
-        // Serialised with the grant paths, which audit the change in the
-        // limit, so a concurrent top-up is never counted as theirs. Taken
-        // after the ownership check: a grant's steward never changes.
-        let _minting = self.minting.lock().await;
-        let budget = self
+        let topped = self
             .budgets
             .top_up(grant_id, additional)
             .await
             .map_err(|_| ApiError::Backend)?;
-        audit_top_up(steward, grant_id, additional, &budget);
-        budget_json(&budget)
+        audit_top_up(steward, grant_id, topped.added(), &topped.state);
+        budget_json(&topped.state)
     }
 
     /// Budget standing — visible only to the grant's parties (steward or
@@ -403,11 +432,10 @@ impl ResearchService {
     pub async fn budget_state(&self, caller: TenantId, grant_id: &str) -> Result<Value, ApiError> {
         let is_party = self
             .grants
-            .list_for(caller)
+            .get(grant_id)
             .await
             .map_err(|_| ApiError::Backend)?
-            .into_iter()
-            .any(|g| g.grant_id == grant_id);
+            .is_some_and(|g| g.steward_tenant == caller || g.researcher_tenant == caller);
         if !is_party {
             security_audit_event(
                 AuditKind::ResearchBudget,
@@ -431,9 +459,22 @@ impl ResearchService {
     /// same "not found" as an unknown id, and either refusal is audited as
     /// `denied`.
     pub async fn revoke_grant(&self, steward: TenantId, grant_id: &str) -> Result<Value, ApiError> {
-        // A grant, approval or top-up in flight finishes first, so none of
-        // them reports a grant that a revoke already took away.
-        let _minting = self.minting.lock().await;
+        // A grant or approval of this grant in flight finishes first, so
+        // none of them reports a grant that a revoke already took away. The
+        // lock is the grant's own; another steward's grant takes none.
+        let target = self
+            .grants
+            .get(grant_id)
+            .await
+            .map_err(|_| ApiError::Backend)?
+            .filter(|g| g.steward_tenant == steward);
+        let _minting = match &target {
+            Some(g) => Some(
+                self.lock_grant(g.steward_tenant, g.researcher_tenant, &g.connector)
+                    .await,
+            ),
+            None => None,
+        };
         let revoked = self
             .grants
             .revoke(steward, grant_id)
@@ -635,29 +676,35 @@ impl ResearchService {
     /// Resolve an access request. Only its steward may; other tenants and
     /// unknown ids get the same "not found" (no existence oracle).
     ///
-    /// Approval marks the request Approved first, recording its query budget
-    /// (the steward's override, else the listing's included budget) in the
-    /// same step, then mints the grant and adds that budget to it once,
-    /// keyed by the request (see `fund_approval`). If a later step fails, the
-    /// request stays Approved and the steward retries. A new grant then has
-    /// no budget, so it is unusable (fail closed); a revoked grant that was
-    /// re-activated (audited at once, as a direct grant's) stays active with
-    /// its old budget until the retry adds the approved one. The retry:
-    /// approving an already-Approved request re-runs every step after
-    /// `resolve` (slug, grant and budget), all idempotent, so the retry
-    /// converges. A retry finishes the recorded decision: it adds the
+    /// Approval marks the request Approved first, recording in the same step
+    /// its query budget (the steward's override, else the listing's included
+    /// budget) and the revocation generation of the researcher's grant as
+    /// the decision saw it, then mints the grant and adds that budget to it
+    /// once, keyed by the request (see `fund_approval`). If a later step
+    /// fails, the request stays Approved and the steward retries. A new
+    /// grant then has no budget, so it is unusable (fail closed); a revoked
+    /// grant that was re-activated (audited at once, as a direct grant's)
+    /// stays active with its old budget until the retry adds the approved
+    /// one. The retry: approving an already-Approved request re-runs every
+    /// step after `resolve` (slug, grant and budget), all idempotent, so the
+    /// retry converges. A retry finishes the recorded decision: it adds the
     /// approved budget if the failed attempt did not, and a retry that names
-    /// a different `query_budget` is refused (400) and audited as `denied`. A retry never undoes a
-    /// revoke: in place of `create`, it mints with
+    /// a different `query_budget` is refused (400) and audited as `denied`.
+    ///
+    /// No approval undoes a revoke it did not see. A first approval
+    /// re-activates a revoked grant only at the recorded generation
+    /// ([`GrantRegistry::reactivate_if`]), so a revoke that lands after the
+    /// decision, on any instance, stands and the approval is refused. A retry
+    /// never re-activates: it mints with
     /// [`GrantRegistry::create_unless_revoked`], which checks for a revoked
-    /// grant and creates in one atomic step, so a revoke that lands while
-    /// the retry runs holds too. A retry that finds this researcher's grant
-    /// for the connector revoked is refused with the same "not found", even
-    /// when the revoke came before the approval (fail closed). A retry is
-    /// also refused once the grant was revoked after the approval and then
-    /// re-granted: that re-grant is a newer decision with its own budget.
-    /// Only an explicit re-grant or a new request restores access. A retry is
-    /// audited with `retry=true`, and a refused retry as `denied`.
+    /// grant and creates in one atomic step, and a retry that finds the grant
+    /// revoked is refused, even when the revoke came before the approval
+    /// (fail closed). A retry is also refused once the grant's generation is
+    /// past the recorded one, a revoke and re-grant since the approval: that
+    /// re-grant is a newer decision with its own budget. Only an explicit
+    /// re-grant or a new request restores access. Each refusal is audited as
+    /// `denied` and answered with the same "not found"; a retry is audited
+    /// with `retry=true`.
     ///
     /// Denial acts only on a Pending request and only records the outcome.
     /// Denied is terminal and an Approved request cannot be denied (the
@@ -670,76 +717,60 @@ impl ResearchService {
         approve: bool,
         budget_override: Option<u64>,
     ) -> Result<Value, ApiError> {
-        // Held from the decision until it is audited, so a revoke cannot land
-        // between recording the approval and re-activating the grant, nor be
-        // logged before it. A denial changes no grant and takes no lock.
-        let _minting = if approve {
-            Some(self.minting.lock().await)
-        } else {
-            None
+        if !approve {
+            return self.deny_access_request(steward, request_id).await;
+        }
+        // The request names the grant, whose lock is held from the decision
+        // until it is audited, so a revoke on this instance lands before the
+        // decision or after the approval, and is never logged in between.
+        let Some(found) = self.steward_request(steward, request_id).await? else {
+            return Err(ApiError::NotFound);
+        };
+        let researcher = found.researcher_tenant;
+        let connector = ConnectorSlug::new(&found.connector).map_err(|_| ApiError::Backend)?;
+        let _minting = self
+            .lock_grant(steward, researcher, connector.as_str())
+            .await;
+        // The generation the decision sees: the grant's, or 0 with no grant.
+        let generation = self
+            .grants
+            .find(steward, researcher, connector.as_str())
+            .await
+            .map_err(|_| ApiError::Backend)?
+            .map_or(0, |grant| grant.revocation_generation);
+        let resolution = Resolution::Approve {
+            budget_override,
+            revocation_generation: generation,
         };
         let (request, retry) = match self
             .catalog
-            .resolve(steward, request_id, approve, budget_override)
+            .resolve(steward, request_id, resolution)
             .await
             .map_err(|_| ApiError::Backend)?
         {
             // A Pending request, now resolved: a first decision.
             Some(request) => (request, false),
             // An earlier approval recorded Approved, then failed: a retry.
-            // Re-run the steps below for the request's own steward only.
             // Denied stays terminal.
-            None if approve => {
-                let Some(request) = self.approved_request(steward, request_id).await? else {
+            None => match self.steward_request(steward, request_id).await? {
+                Some(request) if request.status == RequestStatus::Approved => (request, true),
+                Some(pending) if pending.status == RequestStatus::Pending => {
                     // Still Pending after an approval: its listing was
                     // unpublished. The caller gets the same "not found".
-                    if let Some(pending) = self
-                        .own_request(steward, request_id, RequestStatus::Pending)
-                        .await?
-                    {
-                        security_audit_event(
-                            AuditKind::ResearchCatalog,
-                            Some(steward),
-                            "denied",
-                            &format!(
-                                "approve refused request={request_id} researcher={} reason=unpublished",
-                                pending.researcher_tenant
-                            ),
-                        );
-                    }
-                    return Err(ApiError::NotFound);
-                };
-                (request, true)
-            }
-            // Denying an Approved request is refused. Audit the refusal;
-            // the caller still gets the same "not found" as an unknown id.
-            None => {
-                if let Some(approved) = self.approved_request(steward, request_id).await? {
                     security_audit_event(
                         AuditKind::ResearchCatalog,
                         Some(steward),
                         "denied",
                         &format!(
-                            "deny refused request={request_id} researcher={} status=approved",
-                            approved.researcher_tenant
+                            "approve refused request={request_id} researcher={} reason=unpublished",
+                            pending.researcher_tenant
                         ),
                     );
+                    return Err(ApiError::NotFound);
                 }
-                return Err(ApiError::NotFound);
-            }
+                _ => return Err(ApiError::NotFound),
+            },
         };
-        if !approve {
-            security_audit_event(
-                AuditKind::ResearchCatalog,
-                Some(steward),
-                "ok",
-                &format!(
-                    "denied request={request_id} researcher={}",
-                    request.researcher_tenant
-                ),
-            );
-            return Ok(json!({ "request": request }));
-        }
 
         // A retry finishes the recorded decision, budget included: it may
         // repeat the approved budget or leave it out, but not change it.
@@ -754,29 +785,14 @@ impl ResearchService {
                 "a retry cannot change the approved budget",
             ));
         }
-        let connector = ConnectorSlug::new(&request.connector).map_err(|_| ApiError::Backend)?;
         // The approval recorded its budget: the steward's override, else the
         // listing's included budget.
         let query_budget = request.approved_budget;
-        // A first approval is a new decision, so it may re-activate a revoked
-        // grant. A retry may not.
         let grant = if retry {
             self.grant_on_retry(steward, &request, &connector, query_budget)
                 .await?
         } else {
-            let researcher = request.researcher_tenant;
-            let grant = match self
-                .grants
-                .create_unless_revoked(steward, researcher, connector.as_str())
-                .await
-                .map_err(|_| ApiError::Backend)?
-            {
-                GrantOutcome::Active(grant) => grant,
-                GrantOutcome::Revoked(_) => {
-                    self.reactivate(steward, researcher, &connector).await?
-                }
-            };
-            self.fund_approval(&grant, query_budget, &request.request_id)
+            self.grant_on_first_approval(steward, &request, &connector, query_budget, generation)
                 .await?
         };
         let retry_note = if retry { " retry=true" } else { "" };
@@ -792,43 +808,128 @@ impl ResearchService {
         Ok(json!({ "request": request, "grant": grant }))
     }
 
+    /// Deny a Pending request. A denial changes no grant and takes no lock.
+    async fn deny_access_request(
+        &self,
+        steward: TenantId,
+        request_id: &str,
+    ) -> Result<Value, ApiError> {
+        let Some(request) = self
+            .catalog
+            .resolve(steward, request_id, Resolution::Deny)
+            .await
+            .map_err(|_| ApiError::Backend)?
+        else {
+            // Denying an Approved request is refused. Audit the refusal;
+            // the caller still gets the same "not found" as an unknown id.
+            if let Some(approved) = self.approved_request(steward, request_id).await? {
+                security_audit_event(
+                    AuditKind::ResearchCatalog,
+                    Some(steward),
+                    "denied",
+                    &format!(
+                        "deny refused request={request_id} researcher={} status=approved",
+                        approved.researcher_tenant
+                    ),
+                );
+            }
+            return Err(ApiError::NotFound);
+        };
+        security_audit_event(
+            AuditKind::ResearchCatalog,
+            Some(steward),
+            "ok",
+            &format!(
+                "denied request={request_id} researcher={}",
+                request.researcher_tenant
+            ),
+        );
+        Ok(json!({ "request": request }))
+    }
+
+    /// The caller's own request `request_id` as steward, in any status.
+    async fn steward_request(
+        &self,
+        steward: TenantId,
+        request_id: &str,
+    ) -> Result<Option<AccessRequest>, ApiError> {
+        Ok(self
+            .catalog
+            .get_request(request_id)
+            .await
+            .map_err(|_| ApiError::Backend)?
+            .filter(|r| r.steward_tenant == steward))
+    }
+
     /// The caller's own request `request_id`, if it is Approved.
-    /// `list_requests_for` also returns requests where the caller is the
-    /// researcher, so the steward is checked as well.
     async fn approved_request(
         &self,
         steward: TenantId,
         request_id: &str,
     ) -> Result<Option<AccessRequest>, ApiError> {
-        self.own_request(steward, request_id, RequestStatus::Approved)
-            .await
+        Ok(self
+            .steward_request(steward, request_id)
+            .await?
+            .filter(|r| r.status == RequestStatus::Approved))
     }
 
-    /// The caller's own request `request_id` as steward, if it has `status`.
-    async fn own_request(
+    /// Mint the grant for a first approval and fund it. An active or new
+    /// grant is funded. A revoked one is a grant the steward revoked before
+    /// deciding, so the new decision re-activates it, audited at once, but
+    /// only at `generation`, the one the approval recorded: if a revoke
+    /// landed since, on any instance, it stands, and the approval is refused
+    /// (audited, and the same "not found" as an unknown request).
+    async fn grant_on_first_approval(
         &self,
         steward: TenantId,
-        request_id: &str,
-        status: RequestStatus,
-    ) -> Result<Option<AccessRequest>, ApiError> {
-        Ok(self
-            .catalog
-            .list_requests_for(steward)
+        request: &AccessRequest,
+        connector: &ConnectorSlug,
+        query_budget: Option<u64>,
+        generation: u64,
+    ) -> Result<Value, ApiError> {
+        let grant = match self
+            .grants
+            .create_unless_revoked(steward, request.researcher_tenant, connector.as_str())
             .await
             .map_err(|_| ApiError::Backend)?
-            .into_iter()
-            .find(|r| {
-                r.request_id == request_id && r.steward_tenant == steward && r.status == status
-            }))
+        {
+            GrantOutcome::Active(grant) => grant,
+            GrantOutcome::Revoked(revoked) => match self
+                .grants
+                .reactivate_if(steward, &revoked.grant_id, generation)
+                .await
+                .map_err(|_| ApiError::Backend)?
+            {
+                Some(Reactivation::Reactivated(grant)) => {
+                    audit_reactivated(&grant);
+                    grant
+                }
+                Some(Reactivation::Active(grant)) => grant,
+                Some(Reactivation::Changed(grant)) => {
+                    return Err(refuse_approval(
+                        steward,
+                        request,
+                        &grant,
+                        "",
+                        "revoked_since",
+                    ));
+                }
+                // This steward's grant, whose steward never changes.
+                None => return Err(ApiError::Backend),
+            },
+        };
+        self.fund_approval(&grant, query_budget, &request.request_id)
+            .await
     }
 
     /// Mint the grant for an approval retry. The revoked check and the grant
     /// are one registry step ([`GrantRegistry::create_unless_revoked`]), so a
     /// retry never undoes a revoke, even one that lands while it runs. A
-    /// revoked grant stays revoked, and a grant revoked since the approval
-    /// was re-granted by a newer decision, which this retry must not add to.
-    /// Either refusal is audited and the caller gets the same "not found" as
-    /// an unknown request.
+    /// revoked grant stays revoked, and a grant whose revocation generation
+    /// is not the one the approval recorded was revoked since and re-granted
+    /// by a newer decision, which this retry must not add to. Either refusal
+    /// is audited and the caller gets the same "not found" as an unknown
+    /// request.
     async fn grant_on_retry(
         &self,
         steward: TenantId,
@@ -843,7 +944,11 @@ impl ResearchService {
             .map_err(|_| ApiError::Backend)?;
         let (grant, reason) = match outcome {
             GrantOutcome::Revoked(revoked) => (revoked, "revoked"),
-            GrantOutcome::Active(grant) if revoked_since(&grant, request) => {
+            // An approval always records its generation; one without is not
+            // trusted (fail closed).
+            GrantOutcome::Active(grant)
+                if Some(grant.revocation_generation) != request.approved_generation =>
+            {
                 (grant, "revoked_since")
             }
             GrantOutcome::Active(grant) => {
@@ -852,32 +957,49 @@ impl ResearchService {
                     .await;
             }
         };
-        let request_id = &request.request_id;
-        security_audit_event(
-            AuditKind::ResearchCatalog,
-            Some(steward),
-            "denied",
-            &format!(
-                "approve refused request={request_id} grant={} retry=true reason={reason}",
-                grant.grant_id
-            ),
-        );
-        Err(ApiError::NotFound)
+        Err(refuse_approval(
+            steward,
+            request,
+            &grant,
+            " retry=true",
+            reason,
+        ))
     }
 }
 
-/// Whether `grant` was revoked at or after `request` was approved. A
-/// re-grant since then is a new decision, so the stale approval's retry
-/// must not add to it. Unparseable timestamps count as revoked (fail closed).
-fn revoked_since(grant: &DatasetGrant, request: &AccessRequest) -> bool {
-    let Some(revoked_at) = &grant.revoked_at_iso else {
-        return false;
-    };
-    let parse = |iso: &str| chrono::DateTime::parse_from_rfc3339(iso).ok();
-    match (parse(revoked_at), parse(&request.updated_at_iso)) {
-        (Some(revoked), Some(approved)) => revoked >= approved,
-        _ => true,
-    }
+/// Audit a refused approval of `request`, whose `grant` stays as it is, and
+/// return the "not found" its caller gets.
+fn refuse_approval(
+    steward: TenantId,
+    request: &AccessRequest,
+    grant: &DatasetGrant,
+    retry_note: &str,
+    reason: &str,
+) -> ApiError {
+    security_audit_event(
+        AuditKind::ResearchCatalog,
+        Some(steward),
+        "denied",
+        &format!(
+            "approve refused request={} grant={}{retry_note} reason={reason}",
+            request.request_id, grant.grant_id
+        ),
+    );
+    ApiError::NotFound
+}
+
+/// Audit a revoked grant re-activated by a grant path: usable from now,
+/// whether or not its funding then succeeds.
+fn audit_reactivated(grant: &DatasetGrant) {
+    security_audit_event(
+        AuditKind::TenantProvisioned,
+        Some(grant.steward_tenant),
+        "ok",
+        &format!(
+            "reactivated researcher={} connector={} grant={}",
+            grant.researcher_tenant, grant.connector, grant.grant_id
+        ),
+    );
 }
 
 /// Audit a top-up of `added` units; `budget` is the standing after it.
@@ -893,12 +1015,13 @@ fn audit_top_up(steward: TenantId, grant_id: &str, added: u64, budget: &BudgetSt
     );
 }
 
-/// Audit a grant path's change from `before` to `after` as a top-up, if it
-/// raised the limit: a retry or a zero top-up audits nothing.
-fn audit_raise(grant: &DatasetGrant, before: &BudgetState, after: &BudgetState) {
-    if after.limit != before.limit {
-        let added = after.limit.saturating_sub(before.limit);
-        audit_top_up(grant.steward_tenant, &grant.grant_id, added, after);
+/// Audit a grant path's top-up of an existing budget, if it raised the
+/// limit: a retry or a zero top-up audits nothing. What it added comes from
+/// its own write, so a concurrent top-up is never counted as its own.
+fn audit_raise(grant: &DatasetGrant, topped: &ToppedUp) {
+    let added = topped.added();
+    if added > 0 {
+        audit_top_up(grant.steward_tenant, &grant.grant_id, added, &topped.state);
     }
 }
 

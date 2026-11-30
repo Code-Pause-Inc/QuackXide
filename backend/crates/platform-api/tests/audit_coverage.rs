@@ -1159,6 +1159,77 @@ async fn a_manifest_missing_chunks_is_audited_as_denied() {
 
 /// Asserts a `research.catalog` event with this outcome and exactly this
 /// detail was captured. `contains()` compares only kind and outcome.
+/// A first approval that a revoke overtook after its decision, as one on
+/// another instance can, is refused, audited with the revoke's reason, and
+/// leaves the grant revoked.
+#[tokio::test]
+async fn an_approval_overtaken_by_a_revoke_is_audited() {
+    let capture = AuditCapture::install();
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let grants = Arc::new(platform_tenancy::InMemoryGrantRegistry::default());
+    let hook = Arc::new(common::RevokeAfterDecision {
+        inner: Arc::new(platform_tenancy::InMemoryCatalogRegistry::default()),
+        revoker: grants.clone(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let stores = ResearchStores {
+        grants,
+        catalog: hook.clone(),
+        ..ResearchStores::in_memory()
+    };
+    let app = common::research_app_with_stores(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        stores,
+    )
+    .await;
+    let stoken = token_for(steward);
+    let (status, grant) = post(&app, "/api/v1/grants", &stoken, &grant_body(researcher, 28)).await;
+    assert_eq!(status, StatusCode::OK, "grant: {grant}");
+    let grant_id = grant["grant_id"].as_str().expect("grant id");
+    let (status, listing) = post(
+        &app,
+        "/api/v1/catalog",
+        &stoken,
+        r#"{"connector":"health","title":"Cohorts","license_fee_cents":0,"compute_rate_cents":0}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish: {listing}");
+    let listing_id = listing["listing_id"].as_str().expect("listing id");
+    let (status, request) = post(
+        &app,
+        &format!("/api/v1/catalog/{listing_id}/request"),
+        &token_for(researcher),
+        "{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "request: {request}");
+    let request_id = request["request_id"].as_str().expect("request id");
+
+    hook.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let approve = format!("/api/v1/research/requests/{request_id}/approve");
+    let (status, _) = post(&app, &approve, &stoken, "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_catalog_event(
+        &capture,
+        "denied",
+        &format!("approve refused request={request_id} grant={grant_id} reason=revoked_since"),
+    );
+    assert!(
+        !capture
+            .events()
+            .iter()
+            .any(|e| e.audit_kind == "research.catalog"
+                && e.outcome == "ok"
+                && e.detail
+                    .starts_with(&format!("approved request={request_id}"))),
+        "the overtaken approval is not audited as made: {:?}",
+        capture.events()
+    );
+}
+
 fn assert_catalog_event(capture: &AuditCapture, outcome: &str, detail: &str) {
     let events = capture.events();
     assert!(
@@ -2019,7 +2090,10 @@ async fn registry_store_refusals_are_audited() {
         .map(|e| e.detail.as_str())
         .collect();
     assert_eq!(denied.len(), 3, "{events:?}");
-    assert!(denied[0].contains("in-memory registries"), "{denied:?}");
+    assert!(
+        denied[0].contains("in-memory registries") && denied[0].contains("catalog"),
+        "{denied:?}"
+    );
     assert!(
         denied[1].contains("version 3") && denied[1].contains("version 1"),
         "{denied:?}"

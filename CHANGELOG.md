@@ -8,6 +8,25 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* Durable grants and budgets (P62, #179; ADR 0016). `VaultGrantRegistry`
+  keeps each grant as a record with a uniqueness key and a marker per
+  party, and `VaultBudgetLedger` each budget as one entry that every
+  charge and top-up changes with one update-if-unchanged write; both pass
+  the conformance suites on one instance and on two over one bucket (256
+  charges from two ledgers spend exactly the limit), read back after a
+  restart, refuse unreadable or self-contradicting records (a budget
+  spending more than its limit, a key naming another grant's parties),
+  and take only canonical record ids from callers. `platform-api` builds
+  both from the registry store; tests cut each grant path off partway on
+  the durable stores and check that the retry converges, and run two
+  instances granting at once.
+* A revocation generation on every grant (P62, #179): each revoke raises
+  it, an approval records it with its decision, and
+  `GrantRegistry::reactivate_if` re-activates a revoked grant only at the
+  generation its caller read, so a revoke on any instance is never undone
+  by a re-grant or an approval that did not see it. An approval overtaken
+  that way is refused (404, `approve refused … reason=revoked_since`).
+
 * A durable tenant registry (P62, #179; ADR 0016). `VaultStore` gains a
   versioned read (`get_versioned`) and an update-if-unchanged write
   (`put_if_unchanged`, `PutMode::Update` naming the read's e-tag and
@@ -851,10 +870,19 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+* The grant paths act on what their own writes report (P62, #179):
+  `BudgetLedger::open` says whether it inserted, `top_up` and
+  `top_up_once` return the limit before them (`ToppedUp`), so the raise a
+  grant path or a top-up audits is exactly its own, and an approval retry
+  is refused by revocation generation instead of by comparing a revoke
+  time with an approval time from another store. The single `minting`
+  lock is now 64 locks striped by steward, researcher and dataset, which
+  steward top-ups no longer take; `GrantRegistry` gains `find`, `get` and
+  `reactivate_if`, and `CatalogRegistry` gains `get_request` and resolves
+  with a `Resolution`.
 * Production mode refuses to start while a registry is in memory (P62,
-  #179): today the grant, budget and catalog registries always are, so
-  `platform-api` refuses, with a `service.start` "denied" event, until P62
-  makes them durable. Provisioning no longer writes the
+  #179): today the catalog always is, so `platform-api` refuses, with a
+  `service.start` "denied" event, until P62 makes it durable. Provisioning no longer writes the
   `control/tenants/{tenant}.json` marker, which nothing read; the tenant
   record in the registry store replaces it.
 * The research budget's charge order is settled (P54, #173): one unit is

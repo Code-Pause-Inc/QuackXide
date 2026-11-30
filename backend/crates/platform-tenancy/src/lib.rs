@@ -4,7 +4,8 @@
 //! This is operational metadata, distinct from the ciphertext vault's data.
 //! Each registry is a trait with an in-memory implementation, and `store`
 //! holds the durable backends, versioned records in the vault bucket (ADR
-//! 0016): so far the tenant registry's ([`VaultTenantRegistry`]).
+//! 0016): [`VaultTenantRegistry`], [`VaultGrantRegistry`] and
+//! [`VaultBudgetLedger`] so far.
 //!
 //! Every call either answers from the store or fails with its error type's
 //! `Unavailable` variant: the store failed, could not be reached, or holds
@@ -33,13 +34,15 @@ pub mod catalog;
 pub mod conformance;
 pub mod grants;
 pub mod store;
-pub use budget::{BudgetError, BudgetLedger, BudgetState, InMemoryBudgetLedger};
+pub use budget::{BudgetError, BudgetLedger, BudgetState, InMemoryBudgetLedger, Opened, ToppedUp};
 pub use catalog::{
     AccessRequest, CatalogError, CatalogRegistry, DataDictionary, DatasetListing, DictionaryColumn,
-    InMemoryCatalogRegistry, ListingDetails, RequestStatus,
+    InMemoryCatalogRegistry, ListingDetails, RequestStatus, Resolution,
 };
-pub use grants::{DatasetGrant, GrantOutcome, GrantRegistry, InMemoryGrantRegistry};
-pub use store::{OpenError, RegistryStore, VaultTenantRegistry};
+pub use grants::{DatasetGrant, GrantOutcome, GrantRegistry, InMemoryGrantRegistry, Reactivation};
+pub use store::{
+    OpenError, RegistryStore, VaultBudgetLedger, VaultGrantRegistry, VaultTenantRegistry,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TenancyError {
@@ -119,9 +122,9 @@ pub(crate) fn apply_status(
     StatusOutcome::Applied(record)
 }
 
-/// Random opaque id for registry records.
+/// Random opaque id for registry records, in canonical form.
 pub(crate) fn new_id() -> String {
-    TenantId::generate().to_string()
+    platform_core::RecordId::generate().to_string()
 }
 
 /// Checked for every backend by `conformance::tenant_registry_conformance`.

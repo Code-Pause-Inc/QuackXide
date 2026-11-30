@@ -91,12 +91,40 @@ async fn development_mode_boots_with_dev_paths() {
     );
 }
 
-/// The grant, budget and catalog registries are still in memory, so
-/// production refuses before it builds a vault or reaches the bucket.
+/// The catalog is still in memory, so production refuses before it builds a
+/// vault or reaches the bucket.
 #[tokio::test]
 async fn production_refuses_in_memory_registries() {
     let err = refused(&[("STORAGE_BUCKET", "b")]).await;
     assert!(err.contains("in-memory registries"), "{err}");
+}
+
+#[tokio::test]
+async fn development_keeps_grants_and_budgets_in_the_vaults_registry_store() {
+    let state = wiring::build_state(config(&[("APP_ENV", "development")]))
+        .await
+        .expect("development boots");
+    let research = state.research.as_ref().expect("research access");
+    let granted = research
+        .grant(
+            platform_core::TenantId::generate(),
+            platform_core::TenantId::generate(),
+            &platform_core::ConnectorSlug::new("health").expect("slug"),
+            Some(5),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the grant is made"));
+    let grant: platform_core::RecordId = granted["grant_id"]
+        .as_str()
+        .expect("grant id")
+        .parse()
+        .expect("a record id");
+    for path in [
+        TenantPaths::registry_grant(grant),
+        TenantPaths::registry_budget(grant),
+    ] {
+        assert!(state.vault.get(&path).await.is_ok(), "{path} in the vault");
+    }
 }
 
 #[tokio::test]
