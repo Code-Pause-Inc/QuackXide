@@ -53,7 +53,7 @@ use platform_tenancy::BudgetError;
 use prometheus_client::metrics::histogram::Histogram;
 use quackxide_engine::{
     DisclosurePolicy, DisclosureRefusal, EngineSettings, MinCountThreshold, PercentRule,
-    QueryError, QueryScope,
+    QueryError, QueryRefusal, QueryScope,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -859,7 +859,7 @@ impl ConnectorQueryService {
                 "denied",
                 &format!("no active grant for steward={steward} connector={connector}"),
             );
-            return Err(ApiError::Forbidden);
+            return Err(ApiError::GrantRefused);
         };
 
         let tee_platform = platform_label(self.gate(researcher, "research query").await?);
@@ -1179,7 +1179,8 @@ impl Stopped {
 }
 
 /// The reason class an `engine.query` denial names: what refused the query,
-/// never its SQL.
+/// never its SQL. Coarser than the reason the caller is told: the operator
+/// reads the audit stream, and a sealed query's SQL is the researcher's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refusal {
     /// The plan gate: a plan that is not aggregate-only, an expression that
@@ -1201,16 +1202,19 @@ impl Refusal {
     /// object that does not decode or match its declaration.
     fn of(err: &QueryError) -> Option<Self> {
         match err {
-            QueryError::ZkPolicy | QueryError::StatementNotAllowed => Some(Self::Plan),
-            QueryError::Disclosure(DisclosureRefusal::CountColumn(_)) => Some(Self::CountColumn),
-            QueryError::Disclosure(DisclosureRefusal::Configuration(_)) => {
-                Some(Self::ThresholdConfiguration)
-            }
-            QueryError::Execution(_) => Some(Self::Execution),
+            QueryError::ZkPolicy(_) | QueryError::StatementNotAllowed => Some(Self::Plan),
+            QueryError::Disclosure(
+                DisclosureRefusal::MissingCount | DisclosureRefusal::CountNotGenuine,
+            ) => Some(Self::CountColumn),
+            QueryError::Disclosure(
+                DisclosureRefusal::ThresholdNotConfigured
+                | DisclosureRefusal::DominanceNotConfigured,
+            ) => Some(Self::ThresholdConfiguration),
+            QueryError::Planning | QueryError::Execution(_) => Some(Self::Execution),
             QueryError::LimitExceeded(_) => Some(Self::Resource),
-            QueryError::Parquet(_)
-            | QueryError::Serialize(_)
-            | QueryError::DeclarationMismatch(_) => None,
+            QueryError::Parquet(_) | QueryError::Serialize | QueryError::DeclarationMismatch(_) => {
+                None
+            }
         }
     }
 
@@ -1255,16 +1259,13 @@ async fn run_scoped(
     Ok((rows, scope.last_suppressed_rows()))
 }
 
-/// The message of a disclosure-control refusal (422), which a gated query's
-/// memory and time refusals share.
-pub(crate) const DISCLOSURE_REFUSAL: &str =
-    "query rejected by disclosure control (see cohort-size rules)";
-
 /// What the caller of a gated query (zero-knowledge or research) sees for
 /// `err`, once the audit event has named it. Whether a query runs out of
 /// its memory pool or its time depends on every row it reads, including
 /// cohorts that suppression withholds, so those two refusals are answered
-/// as a disclosure-control refusal ([`ApiError::GatedQueryLimit`]). The
+/// as a disclosure-control refusal, the one with reason
+/// `disclosure_control` that a misconfigured threshold or dominance rule
+/// gets ([`ApiError::GatedQueryLimit`]). The
 /// other limits keep their responses: the slot wait reads no data, the
 /// input and decode limits depend only on the dataset and the columns the
 /// SQL reads, and the result limits only on the rows released.
@@ -1279,18 +1280,16 @@ fn gated_refusal(err: ApiError) -> ApiError {
 
 fn map_query_error(err: QueryError) -> ApiError {
     match err {
-        QueryError::ZkPolicy => {
-            ApiError::QueryRejected("row-level egress is not permitted in zero-knowledge mode")
-        }
-        QueryError::Disclosure(_) => ApiError::QueryRejected(DISCLOSURE_REFUSAL),
-        QueryError::StatementNotAllowed => {
-            ApiError::QueryRejected("only read-only queries are permitted")
-        }
-        // A planning/execution failure is almost always the caller's SQL.
-        QueryError::Execution(_) => ApiError::BadRequest("query could not be executed"),
+        QueryError::ZkPolicy(reason) => ApiError::QueryRejected(QueryRefusal::Plan(reason)),
+        QueryError::Disclosure(reason) => ApiError::QueryRejected(QueryRefusal::Disclosure(reason)),
+        QueryError::StatementNotAllowed => ApiError::QueryRejected(QueryRefusal::Statement),
+        // SQL that does not plan is the caller's, and so, almost always, is
+        // a failure while it runs.
+        QueryError::Planning => ApiError::QueryInvalid,
+        QueryError::Execution(_) => ApiError::QueryFailed,
         // A stored object that fails to decode, at registration or in a
         // scan, or whose columns differ from the others'.
-        QueryError::Parquet(_) | QueryError::Serialize(_) => ApiError::Backend,
+        QueryError::Parquet(_) | QueryError::Serialize => ApiError::Backend,
         // The stored data, not the caller's query, is at fault.
         QueryError::DeclarationMismatch(_) => ApiError::DatasetMismatch,
         // A resource limit, never the caller's SQL error.

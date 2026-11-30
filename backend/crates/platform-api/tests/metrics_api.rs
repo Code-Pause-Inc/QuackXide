@@ -174,8 +174,10 @@ async fn refusals_carry_the_kind_never_the_message_or_tenant() {
     assert!(!body.contains(&tenant.to_string()), "{body}");
 }
 
+/// A request the extractor refuses is an `ApiError` too, counted by its
+/// kind like any other refusal.
 #[tokio::test]
-async fn framework_rejections_count_as_other_refusals() {
+async fn extractor_rejections_count_by_their_kind() {
     let tenant = TenantId::generate();
     let (api, metrics) = apps(tenant).await;
     let request = Request::builder()
@@ -192,9 +194,10 @@ async fn framework_rejections_count_as_other_refusals() {
 
     let body = scrape(&metrics).await;
     assert!(
-        body.contains(r#"api_refusals_total{reason="other"} 1"#),
+        body.contains(r#"api_refusals_total{reason="bad_request"} 1"#),
         "{body}"
     );
+    assert!(!body.contains(r#"reason="other""#), "{body}");
 }
 
 #[tokio::test]

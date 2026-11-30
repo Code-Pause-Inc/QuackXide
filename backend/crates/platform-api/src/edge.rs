@@ -92,7 +92,7 @@ pub(crate) async fn body_gap(
         .run(Request::from_parts(parts, Body::from_stream(body)))
         .await;
     if timed_out.load(Ordering::SeqCst) {
-        return StatusCode::REQUEST_TIMEOUT.into_response();
+        return crate::ApiError::RequestTimeout.into_response();
     }
     response
 }
@@ -105,7 +105,7 @@ pub(crate) fn catch_panics(router: Router) -> Router {
             tracing::error!("request handler panicked");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "error": "internal" })),
+                axum::Json(serde_json::json!({ "error": "internal", "code": "internal" })),
             )
                 .into_response()
         },
@@ -271,8 +271,12 @@ mod tests {
         let (app, _, _serial) = panicking_app().await;
         let (response, body) = get_body(&app, "/boom").await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body, r#"{"error":"internal"}"#);
         assert!(!body.contains("MARKER"));
+        let body: serde_json::Value = serde_json::from_str(&body).expect("JSON body");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "internal", "code": "internal" })
+        );
         for (name, expected) in [
             (header::CONTENT_SECURITY_POLICY, page_csp()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),

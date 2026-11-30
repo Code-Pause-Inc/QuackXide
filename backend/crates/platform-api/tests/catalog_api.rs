@@ -573,31 +573,31 @@ async fn an_oversized_or_malformed_data_dictionary_is_refused() {
         ),
         // Not a dictionary's shape: refused by the JSON extractor, a type
         // family it does not know and a table name the steward cannot set
-        // included.
+        // included. Malformed JSON is 400, as an invalid value is.
         (
             "an unknown type",
             json!({ "columns": [{ "name": "age", "type": "utf8" }] }),
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
         ),
         (
             "no type",
             json!({ "columns": [{ "name": "age" }] }),
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
         ),
         (
             "an unknown column field",
             json!({ "columns": [{ "name": "age", "type": "int64", "nullable": true }] }),
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
         ),
         (
             "a table name",
             json!({ "table": "health", "columns": [] }),
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
         ),
         (
             "columns that are not a list",
             json!({ "columns": "age" }),
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
         ),
     ];
     for (case, dictionary, expected) in refusals {
@@ -609,6 +609,7 @@ async fn an_oversized_or_malformed_data_dictionary_is_refused() {
         )
         .await;
         assert_eq!(status, expected, "{case}: {}", body["error"]);
+        assert_eq!(body["code"], "malformed_request", "{case}");
     }
     let (_, catalog) = call(&app, "GET", "/api/v1/catalog", &token_for(researcher), None).await;
     assert_eq!(catalog["listings"], json!([]), "nothing was published");
@@ -686,10 +687,10 @@ async fn a_digit_leading_hyphenated_slug_is_queried_by_its_quoted_table_name() {
     assert_eq!(body["rows"], json!([{ "n": 7 }]));
 
     // Unquoted, the slug is a number minus a name, not the table: SQL that
-    // cannot run, charged like any other.
+    // does not plan, charged like any other.
     let (status, body) = query(format!("SELECT COUNT(*) AS n FROM {DATASET}")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "unquoted: {body}");
-    assert_eq!(body["error"], "query could not be executed");
+    assert_eq!(body["code"], "query_invalid", "unquoted: {body}");
 }
 
 #[tokio::test]

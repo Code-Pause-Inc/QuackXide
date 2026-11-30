@@ -107,7 +107,10 @@ async fn the_same_nonce_with_another_envelope_is_refused() {
     // Sealing again draws a new ephemeral key, so the frame differs.
     let (status, refusal) = query(&app, researcher, &sealer.body(&grant_id, 1, AGG_SQL)).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(refusal, json!({ "error": "nonce_used" }));
+    assert_eq!(
+        refusal,
+        json!({ "error": "nonce_used", "code": "nonce_used" })
+    );
     assert_eq!(remaining(&app, steward, &grant_id).await, 99);
 }
 
@@ -119,7 +122,7 @@ async fn a_stale_key_id_asks_to_reattest() {
     body["key_id"] = json!(B64URL.encode([0u8; 32]));
     let (status, refusal) = query(&app, researcher, &body.to_string()).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(refusal, json!({ "error": "reattest" }));
+    assert_eq!(refusal, json!({ "error": "reattest", "code": "reattest" }));
     assert_eq!(remaining(&app, steward, &grant_id).await, 100);
 }
 
@@ -285,7 +288,7 @@ async fn timed_out_sealed_query_is_retrievable() {
     let (status, stored) = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let (status, response) = query(&retry_app, researcher, &body).await;
-            if status == StatusCode::CONFLICT && response == json!({ "error": "query_running" }) {
+            if status == StatusCode::CONFLICT && response["code"] == "query_running" {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             }

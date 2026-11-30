@@ -9,7 +9,8 @@ use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use platform_core::ZkMode;
 use quackxide_engine::{
-    EngineSettings, MinCountThreshold, PercentRule, QueryError, QueryLimits, QueryScope,
+    EngineSettings, MinCountThreshold, PercentRule, PlanRefusal, QueryError, QueryLimits,
+    QueryScope,
 };
 
 /// A cohort table: 6 "flu" patients, 1 "rare_disease" patient.
@@ -102,7 +103,10 @@ async fn row_egress_still_blocked_under_research_mode() {
         .sql("SELECT condition, age FROM cohorts")
         .await
         .expect_err("must be rejected");
-    assert!(matches!(err, QueryError::ZkPolicy), "got {err:?}");
+    assert!(
+        matches!(err, QueryError::ZkPolicy(PlanRefusal::NoAggregate)),
+        "got {err:?}"
+    );
 }
 
 /// A table whose source column is literally named `count(x)`, holding

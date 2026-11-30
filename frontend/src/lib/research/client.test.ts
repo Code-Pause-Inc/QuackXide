@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ApiRefusal,
   ResearchClient,
   budgetPath,
   dollarsToCents,
@@ -202,13 +203,26 @@ describe("ResearchClient.researchQuery", () => {
     });
   });
 
-  it("shows the API's fixed refusal message", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response(JSON.stringify({ error: "query refused" }), { status: 422 })),
-    );
-    await expect(new ResearchClient("", "t").researchQuery("s", "c", "x")).rejects.toThrow(
-      "query refused (422)",
-    );
+  it("throws the refusal's status, code, reason and fixed message", async () => {
+    const body = { error: "joins are not permitted", code: "query_rejected", reason: "join" };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status: 422 })));
+    const refusal = await new ResearchClient("", "t")
+      .researchQuery("s", "c", "x")
+      .catch((err: unknown) => err);
+    expect(refusal).toBeInstanceOf(ApiRefusal);
+    expect(refusal).toMatchObject({
+      status: 422,
+      code: "query_rejected",
+      reason: "join",
+      message: "joins are not permitted",
+    });
+  });
+
+  it("keeps the status of a refusal without the API's body", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 503 })));
+    const refusal = await new ResearchClient("", "t")
+      .researchQuery("s", "c", "x")
+      .catch((err: unknown) => err);
+    expect(refusal).toMatchObject({ status: 503, code: null, reason: null, message: "query failed" });
   });
 });

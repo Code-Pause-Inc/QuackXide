@@ -8,6 +8,17 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* Actionable refusals (P60, #318). Every API error body carries a stable
+  `code` beside its fixed message, and a refused research or zero-knowledge
+  query a `reason` naming the construct the disclosure gate refused
+  (`join`, `missing_count`, `expression_may_fail` and so on), which the
+  portal shows. The gate's refusals are typed (`PlanRefusal`,
+  `DisclosureRefusal`), and `tests/bypass.rs` asserts the reason of every
+  case. `docs/RESEARCHER_GUIDE.md` covers the table name, `COUNT(*) AS n`,
+  what a query may contain, the budget and every status and code; a test
+  runs each of its examples. A gated query's memory and time refusals keep
+  exactly the response of the disclosure-control refusal that no SQL
+  explains (`disclosure_control`, ADR 0013).
 * A concurrency check every budget ledger must pass (P54, #173):
   `platform_tenancy::conformance::budget_ledger_conformance`, behind the
   test-only `test-support` feature, releases 256 one-unit charges at once
@@ -811,6 +822,16 @@ uses [Semantic Versioning](https://semver.org/).
   text, which could quote cell values.
 
 ### Changed
+
+* Malformed requests are refused with an `ApiError` (P60, #318): a body
+  that is not JSON or not the expected fields is 400 `malformed_request`,
+  never axum's 422, a body without a JSON content type 415
+  `unsupported_media_type`, a body over its route's limit 413
+  `payload_too_large`, and a path segment or query string that does not
+  parse 400, each with a JSON body and no serde text. SQL that does not
+  plan is now 400 `query_invalid`, apart from a query that fails while it
+  runs (400 `query_failed`), and a research query without an active grant
+  403 `grant_refused`. A stalled upload body's 408 has a JSON body too.
 
 * The research budget's charge order is settled (P54, #173): one unit is
   charged after the grant, attestation and snapshot-record checks and
