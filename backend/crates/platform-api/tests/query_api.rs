@@ -36,6 +36,12 @@ use common::{app_state, bearer, dev_attestation, post_query, send, synced_vault}
 
 const SECRET: &str = "query-itest-secret";
 
+/// The cohort threshold these services query with. The fixture's cohorts
+/// are built for k = 2, the floor of `dev` builds, which test builds are; a
+/// release build's floor would refuse every gated query.
+const MIN_COHORT: u64 = 2;
+const _: () = assert!(MIN_COHORT >= platform_config::MIN_COHORT_FLOOR);
+
 fn token_for(tenant: TenantId) -> String {
     common::token_for(SECRET, tenant)
 }
@@ -66,7 +72,7 @@ async fn app_with_attestation(
         },
         require_attestation,
     )
-    .with_min_cohort(2);
+    .with_min_cohort(MIN_COHORT);
 
     build_app(AppState {
         query: Some(Arc::new(service)),
@@ -96,6 +102,34 @@ async fn confidential_query_returns_aggregate_over_sealed_connector_data() {
     assert_eq!(rows[0]["revenue"], 99.99);
     assert_eq!(rows[1]["currency"], "USD");
     assert_eq!(rows[1]["revenue"], 1730.25);
+}
+
+/// The own-data result: exactly these six fields, unsealed, documented
+/// apart from the research result (`docs/ARCHITECTURE.md`, "Own-data
+/// results").
+#[tokio::test]
+async fn an_own_data_result_has_exactly_its_documented_fields() {
+    let tenant = TenantId::generate();
+    let app = app_with_sealed_quickbooks(tenant, ZkMode::Enabled).await;
+    let (status, body) = post_query(
+        &app,
+        Some(&token_for(tenant)),
+        r#"{"connector":"quickbooks","sql":"SELECT currency, COUNT(*) AS n FROM quickbooks GROUP BY currency"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    // The single EUR invoice is below k = 2.
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "rows": [{ "currency": "USD", "n": 2 }],
+            "row_count": 1,
+            "suppressed_rows": 1,
+            "object_count": 1,
+            "zk_mode": true,
+            "tee_platform": "development",
+        })
+    );
 }
 
 fn simulated_token_provider() -> Arc<platform_enclave::simulated_token::SimulatedTokenProvider> {
@@ -1431,7 +1465,7 @@ fn service_over(
         },
         false,
     )
-    .with_min_cohort(2)
+    .with_min_cohort(MIN_COHORT)
 }
 
 const COHORT_SQL: &str =

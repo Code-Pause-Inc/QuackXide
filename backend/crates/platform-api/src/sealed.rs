@@ -988,10 +988,13 @@ mod tests {
         }
     }
 
+    /// A research result with every field of the contract
+    /// (`docs/ARCHITECTURE.md`, "Research results").
     fn payload() -> Value {
         json!({
             "rows": [{ "condition": "flu", "n": 6 }],
-            "row_count": 1, "suppressed_rows": 1, "budget_remaining": 99,
+            "row_count": 1, "suppressed_rows": 1, "object_count": 1, "min_cohort": 5,
+            "mode": "research", "budget_remaining": 99, "tee_platform": "simulated",
         })
     }
 
@@ -1088,6 +1091,42 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    /// The research result contract's sealing boundary: in the clear, a
+    /// response carries `version`, `key_id`, `sealed_result` and `signature`
+    /// and nothing else; every field of the result is inside the seal.
+    #[test]
+    fn only_the_envelope_fields_are_in_the_clear() {
+        let s = sealed(EnvelopeSuite::Hpk2);
+        let wire = serde_json::to_value(&s.response).expect("json");
+        let fields: Vec<&str> = wire
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(fields, ["key_id", "sealed_result", "signature", "version"]);
+
+        // Quoted, so a match cannot come from inside a base64url value.
+        let wire = wire.to_string();
+        let payload = payload();
+        let names = payload.as_object().expect("an object").keys();
+        for quoted in names
+            .map(|name| format!("\"{name}\""))
+            .chain(["\"flu\"", "\"research\"", "\"simulated\""].map(str::to_owned))
+        {
+            assert!(!wire.contains(&quoted), "{quoted} in {wire}");
+        }
+        let opened = accept(
+            &s.response,
+            &s.identity.verifying_keys(),
+            &s.recipient,
+            s.researcher,
+            &binding(&s.nonce, SQL),
+        )
+        .expect("accepted");
+        assert_eq!(opened, payload);
     }
 
     #[test]

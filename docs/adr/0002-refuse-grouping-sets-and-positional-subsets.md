@@ -57,4 +57,6 @@ allowed again, is not attempted.
   `MIN`/`MAX`).
 * `tests/bypass.rs` covers each refused shape in research and ZK mode.
   Because its leak check inspects one row at a time, any newly accepted
-  shape whose groups overlap must be treated as a defect.
+  shape whose groups overlap must be treated as a defect. The suite runs
+  every case it accepts over tables of identical rows, where a result
+  whose groups overlap counts a row twice, and fails such a case.

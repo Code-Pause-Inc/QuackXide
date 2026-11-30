@@ -567,6 +567,14 @@ POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none wit
 Disabling it permits row-level queries and removes the no-naked-data
 guarantee for that deployment.
 
+**Own-data results.** `POST /api/v1/query` answers with `rows`,
+`row_count`, `suppressed_rows` (0 when ZK mode is off), `object_count`,
+`zk_mode` and `tee_platform`, as JSON and unsealed (ADR 0010), including
+the same empty answer for a dataset with no data objects. The research
+result contract (see "Research results" below) does not cover it;
+`an_own_data_result_has_exactly_its_documented_fields` (`query_api.rs`)
+pins this shape.
+
 ### 5. Research access (two principals)
 
 The research product is the query path with a second principal. The
@@ -673,7 +681,8 @@ Four enforcement layers at one choke point, all in code:
   value in every mode, and the query service, wherever its `k` came from,
   refuses every zero-knowledge and research query when `k` is below it.
 * **Rate level** (`platform_tenancy::BudgetLedger`): each research query
-  spends one unit of the grant's budget, with no refunds. The unit is
+  spends one unit of the grant's budget, a query credit rather than a
+  payment, with no refunds. The unit is
   charged after the grant check, the attestation gate and the check of the
   current snapshot's record, and before the plaintext slot, key release,
   decryption and planning. Every refusal before the charge is free: a
@@ -689,6 +698,36 @@ Four enforcement layers at one choke point, all in code:
   monotonic per grant id; re-granting cannot reset it. The `cost`
   parameter is the seam for a sensitivity-scaled or privacy-loss (ε)
   accountant.
+
+**Research results.** A successful research query answers with exactly
+these fields, the payload the portal shows:
+
+| Field | Value | What it discloses |
+| --- | --- | --- |
+| `rows` | The released rows, each with `n` at least *k*; a dominated `SUM` or `AVG` is null, which the JSON leaves out | Aggregates over cohorts of at least *k* |
+| `row_count` | How many rows `rows` holds | Nothing more than `rows` |
+| `suppressed_rows` | How many result rows the cohort threshold withheld (masked cells are not counted) | Whether cohorts below *k* matched the query's `WHERE` and `HAVING`, and how many: at least one bit per query, which the budget bounds (`docs/THREAT_MODEL.md`, "Overlapping-query differencing") |
+| `object_count` | The data objects the query decrypted | How the steward's snapshot is stored. Kept for compatibility; clients must not depend on it |
+| `min_cohort` | *k* | The deployment's configuration, which attestation reports too |
+| `mode` | `"research"` | Nothing |
+| `budget_remaining` | The grant's units left after this query's charge | The grant's standing, which its parties can read anyway |
+| `tee_platform` | The platform that passed the attestation gate: `amd-sev-snp`, `simulated` or `development` | The deployment |
+
+A dataset that holds no data objects (nothing committed yet) gets 200 with
+`rows: []` and `row_count`, `suppressed_rows` and `object_count` all 0. The
+query is charged, and the engine does not run, so the answer is the same
+whatever the SQL. A sealed request's result is this whole payload,
+serialized and sealed (ADR 0010), and its response carries only `version`
+(1), `key_id`, `sealed_result` and `signature` in the clear.
+`platform_api::sealed` builds that response, but the sealed research route
+does not use it yet (P55; "Read results at the API edge" in
+`docs/THREAT_MODEL.md`) and returns the payload as JSON. The payload has
+no `schema_version`, and the result's `info` binds an empty one, until a
+change to the payload would break its clients; the envelope's `version`
+stays as it is. `a_research_result_has_exactly_the_contract_fields`,
+`a_dataset_with_no_data_objects_gives_an_empty_result_and_is_charged`
+(`research_api.rs`) and `only_the_envelope_fields_are_in_the_clear`
+(`platform_api::sealed`) pin the contract.
 
 Grants (`platform_tenancy::GrantRegistry`) are steward-scoped, revocable by
 the granting steward only, and do not expire. A grant covers one dataset of

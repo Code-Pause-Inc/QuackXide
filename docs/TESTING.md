@@ -113,10 +113,15 @@ Two rules come from `backend/crates/platform-telemetry/src/capture.rs`:
 
 `bypass.rs` runs adversarial queries against the zero-knowledge and research
 gates. Each case must be refused or return only rows with `n >= K` that
-carry no identifier or small-cohort value. A dominated sum is not a value
-that check can recognise, so `DOMINANCE_CASES` compare whole results. A
-new disclosure rule or query shape adds cases here, not a new file.
-`disclosure.rs` beside it covers the gate's expected behaviour.
+carry no identifier or small-cohort value. An accepted case also runs over
+tables of identical rows (one row, and `K + 1` copies of it, for each
+department), where it must count each row at most once and count some
+row, so no accepted shape returns overlapping groups. A dominated sum is
+not a value that check can recognise, so `DOMINANCE_CASES` compare whole
+results. A new disclosure rule or query shape adds cases here, not a new
+file. `disclosure.rs` beside it covers the gate's expected behaviour, and
+`docs/THREAT_MODEL.md`'s A1 table names the tests behind each control:
+name a new test there when it covers a row.
 
 ### Property tests
 

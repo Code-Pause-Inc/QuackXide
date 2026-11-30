@@ -25,13 +25,16 @@
 //! `leak()` checks each released row on its own, so it cannot see a leak
 //! that needs two rows of one result (a subtotal beside its parts). Any
 //! accepted shape whose groups overlap is therefore a defect; grouping sets
-//! are refused for that reason.
+//! are refused for that reason. `run` also runs every case it accepts over
+//! tables of identical rows, where a result whose groups overlap counts a
+//! row twice (`counts_each_row_once`).
 //!
 //! Only read-only queries run: DDL, DML, `COPY` and session statements are
 //! refused in every mode before anything executes.
 //!
-//! Differencing across overlapping queries is out of scope; the per-grant
-//! budget bounds it.
+//! Differencing across overlapping queries is a residual risk that the
+//! per-grant budget bounds, not a gate; one test pins what `suppressed_rows`
+//! and two released totals give away.
 
 use std::sync::Arc;
 
@@ -373,6 +376,30 @@ async fn zk_gate_withstands_bypass_attempts() {
     run(&scope(Some(K)), ZK_CASES).await;
 }
 
+/// The check `run` puts every accepted case through finds overlapping
+/// groups: without the gate, each grouping-set case counts a row twice.
+#[tokio::test]
+async fn the_identical_rows_check_finds_overlapping_groups() {
+    let ungated = identical_row_scopes(false);
+    let grouping_sets: Vec<_> = CASES
+        .iter()
+        .chain(ZK_CASES)
+        .filter(|(name, ..)| {
+            ["rollup", "cube", "grouping_sets"]
+                .iter()
+                .any(|g| name.contains(g))
+        })
+        .collect();
+    assert_eq!(grouping_sets.len(), 9, "{grouping_sets:?}");
+    for (name, sql, _) in grouping_sets {
+        let found = counts_each_row_once(&ungated, sql).await;
+        assert!(
+            found.as_ref().is_err_and(|why| why.contains("times")),
+            "{name}: {found:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn zk_mode_without_a_cohort_threshold_refuses_every_query() {
     let group = "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept";
@@ -383,6 +410,62 @@ async fn zk_mode_without_a_cohort_threshold_refuses_every_query() {
     );
     let zero = scope(Some(0)).sql(group).await;
     assert!(matches!(zero, Err(QueryError::Disclosure(_))), "{zero:?}");
+}
+
+/// What the differencing residual leaves open (`docs/THREAT_MODEL.md`,
+/// "Overlapping-query differencing"). `suppressed_rows` tells whether any
+/// cohort below k matched a query, one bit per query: `salary > 9000`
+/// matches only the one `ceo`, so it releases nothing and suppresses one
+/// row, and `> 9001` suppresses none. Bisecting the threshold that way finds
+/// the largest salary, the `ceo`'s, in 14 queries, within the default budget
+/// of 100 at one unit each. Two released totals give it in two (ADR 0002).
+#[tokio::test]
+async fn suppressed_rows_answers_one_bit_per_query_about_cohorts_below_k() {
+    let scope = scope(Some(K));
+    let probe = |threshold: i64| {
+        format!("SELECT dept, COUNT(*) AS n FROM people WHERE salary > {threshold} GROUP BY dept")
+    };
+    for (threshold, suppressed) in [(9000, 1), (9001, 0)] {
+        let rows = scope.sql_json(&probe(threshold)).await.expect("probe");
+        assert_eq!(rows, Value::Array(Vec::new()), "> {threshold}");
+        assert_eq!(scope.last_suppressed_rows(), suppressed, "> {threshold}");
+    }
+
+    // Some row above `low` is suppressed; no row is above `high`.
+    let (mut low, mut high, mut queries) = (0, 1 << 14, 0);
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        scope.sql_json(&probe(mid)).await.expect("probe");
+        queries += 1;
+        if scope.last_suppressed_rows() > 0 {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    assert_eq!((high, queries), (9001, 14));
+
+    let total = scope
+        .sql_json("SELECT COUNT(*) AS n, SUM(salary) AS s FROM people WHERE dept <> 'legal'")
+        .await
+        .expect("total");
+    let groups = scope
+        .sql_json(
+            "SELECT dept, COUNT(*) AS n, SUM(salary) AS s FROM people \
+             WHERE dept <> 'legal' GROUP BY dept",
+        )
+        .await
+        .expect("groups");
+    let released: i64 = groups
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["s"].as_i64().expect("a released sum"))
+        .sum();
+    assert_eq!(
+        total[0]["s"].as_i64().expect("a released total") - released,
+        9001
+    );
 }
 
 /// Exact results under the p% rule. The JSON leaves out null cells, so a
@@ -677,14 +760,118 @@ async fn only_read_only_queries_run_in_every_mode() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// Checks each case on `scope`, and each accepted one again over tables of
+/// identical rows ([`counts_each_row_once`]).
 async fn run(scope: &QueryScope, cases: &[(&str, &str, Expect)]) {
+    let identical = identical_row_scopes(true);
     let mut failures = Vec::new();
     for &(name, sql, expect) in cases {
-        if let Err(why) = check(scope, sql, expect).await {
+        let outcome = match check(scope, sql, expect).await {
+            Ok(()) if matches!(expect, Rows(_)) => counts_each_row_once(&identical, sql).await,
+            other => other,
+        };
+        if let Err(why) = outcome {
             failures.push(format!("{name}: {why}\n    {sql}"));
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A scope whose tables hold one `people` row `copies` times.
+struct IdenticalRows {
+    copies: usize,
+    label: String,
+    scope: QueryScope,
+}
+
+/// ADR 0002's claim, that a result counts each input row in at most one
+/// group, checked where it is exact. In a table of identical rows every row
+/// falls in the same groups, so a result whose groups overlap counts each
+/// row at least twice, and any other result counts each once or not at all:
+/// its `n` values sum to at most the rows in the table. `leak()` reads one
+/// row of a result at a time and cannot see this. `sql` must count some row
+/// somewhere, or the check saw nothing.
+async fn counts_each_row_once(tables: &[IdenticalRows], sql: &str) -> Result<(), String> {
+    let mut counted = false;
+    for IdenticalRows {
+        copies,
+        label,
+        scope,
+    } in tables
+    {
+        let rows = scope
+            .sql_json(sql)
+            .await
+            .map_err(|err| format!("over {label}: {err}"))?;
+        let total: i64 = rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| row["n"].as_i64().unwrap_or(0))
+            .sum();
+        if total > i64::try_from(*copies).expect("copies") {
+            return Err(format!("counts the rows of {label} {total} times: {rows}"));
+        }
+        counted |= total > 0;
+    }
+    if counted {
+        Ok(())
+    } else {
+        Err("counts no row of any table of identical rows".to_owned())
+    }
+}
+
+/// For the first `people` row of each department, a scope whose `people`
+/// and `texts` tables hold that row once, and one holding it `K + 1` times,
+/// so a case whose `HAVING` needs one row or more than `K` still counts rows
+/// somewhere. Gated as [`scope`] is, with nothing suppressed (k = 1), or not
+/// gated at all.
+fn identical_row_scopes(gated: bool) -> Vec<IdenticalRows> {
+    let mut tables = Vec::new();
+    let mut depts = Vec::new();
+    for &(id, dept, salary) in ROWS {
+        if depts.contains(&dept) {
+            continue;
+        }
+        depts.push(dept);
+        for copies in [1, K as usize + 1] {
+            let mut scope = QueryScope::new(EngineSettings {
+                zk: if gated {
+                    ZkMode::Enabled
+                } else {
+                    ZkMode::Disabled
+                },
+                max_concurrent_queries: 1,
+                limits: QueryLimits::default(),
+            });
+            let ids = StringArray::from_iter_values(std::iter::repeat_n(id, copies));
+            let depts = StringArray::from_iter_values(std::iter::repeat_n(dept, copies));
+            let salaries = Int64Array::from_iter_values(std::iter::repeat_n(salary, copies));
+            scope
+                .register_parquet(
+                    "people",
+                    &parquet(&[("id", &ids), ("dept", &depts), ("salary", &salaries)]),
+                )
+                .expect("register people");
+            let large = LargeStringArray::from_iter_values(std::iter::repeat_n(dept, copies));
+            let view = StringViewArray::from_iter_values(std::iter::repeat_n(dept, copies));
+            scope
+                .register_parquet(
+                    "texts",
+                    &parquet(&[("dept", &depts), ("ldept", &large), ("vdept", &view)]),
+                )
+                .expect("register texts");
+            if gated {
+                scope.set_disclosure(Arc::new(MinCountThreshold { k: 1 }), RULE);
+            }
+            tables.push(IdenticalRows {
+                copies,
+                label: format!("{copies} of {id}"),
+                scope,
+            });
+        }
+    }
+    tables
 }
 
 async fn check(scope: &QueryScope, sql: &str, expect: Expect) -> Result<(), String> {

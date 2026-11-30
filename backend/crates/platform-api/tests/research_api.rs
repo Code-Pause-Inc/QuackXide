@@ -107,6 +107,84 @@ async fn granted_researcher_gets_disclosure_controlled_aggregates() {
     assert_eq!(body["budget_remaining"], 99);
 }
 
+/// The research result contract: a successful research query answers with
+/// exactly these eight fields, the payload a sealed request's result seals
+/// whole (`docs/ARCHITECTURE.md`, "Research results").
+#[tokio::test]
+async fn a_research_result_has_exactly_the_contract_fields() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let app = research_app(steward, TenantKeypair::generate(EnvelopeSuite::CURRENT)).await;
+    grant_health(&app, steward, researcher).await;
+
+    let (status, body) = post(
+        &app,
+        "/api/v1/research/query",
+        &token_for(researcher),
+        &format!(r#"{{"steward_tenant":"{steward}","connector":"health","sql":"{AGG_SQL}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "query: {body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "rows": [{ "condition": "flu", "n": 6 }],
+            "row_count": 1,
+            "suppressed_rows": 1,
+            "object_count": 1,
+            "min_cohort": 5,
+            "mode": "research",
+            "budget_remaining": 99,
+            "tee_platform": "development",
+        })
+    );
+}
+
+/// A granted dataset that holds no data objects (nothing committed yet)
+/// answers 200 with no rows and every count zero, and the query still costs
+/// its unit.
+#[tokio::test]
+async fn a_dataset_with_no_data_objects_gives_an_empty_result_and_is_charged() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let app = research_app(steward, TenantKeypair::generate(EnvelopeSuite::CURRENT)).await;
+    // The steward holds `health` only.
+    let (status, grant) = post(
+        &app,
+        "/api/v1/grants",
+        &token_for(steward),
+        &format!(r#"{{"researcher_tenant":"{researcher}","connector":"quickbooks"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "grant: {grant}");
+    let grant_id = grant["grant_id"].as_str().expect("grant id");
+
+    let (status, body) = post(
+        &app,
+        "/api/v1/research/query",
+        &token_for(researcher),
+        &format!(
+            r#"{{"steward_tenant":"{steward}","connector":"quickbooks","sql":"SELECT COUNT(*) AS n FROM quickbooks"}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "query: {body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "rows": [],
+            "row_count": 0,
+            "suppressed_rows": 0,
+            "object_count": 0,
+            "min_cohort": 5,
+            "mode": "research",
+            "budget_remaining": 99,
+            "tee_platform": "development",
+        })
+    );
+    assert_eq!(budget_of(&app, steward, grant_id).await["spent"], 1);
+}
+
 /// The steward uploads a cohort sealed in `suite` under `config`, and a
 /// granted researcher queries it.
 async fn researcher_queries_an_uploaded_dataset(suite: EnvelopeSuite, config: PlatformConfig) {
