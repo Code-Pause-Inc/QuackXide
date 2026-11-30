@@ -2042,19 +2042,13 @@ async fn production_mode_refusal_is_audited_without_values() {
     );
 }
 
-/// Startup refuses registries it cannot keep (ADR 0016), each refusal
-/// audited as `service.start` "denied": production with registries in
-/// memory, and a registry store that is newer than the binary (naming both
-/// versions) or unreachable (naming no backend detail).
+/// Startup refuses a registry store it cannot keep (ADR 0016), each
+/// refusal audited as `service.start` "denied": one newer than the binary,
+/// naming both versions, and one that is unreachable, naming no backend
+/// detail.
 #[tokio::test]
 async fn registry_store_refusals_are_audited() {
     let capture = AuditCapture::install();
-    let production = platform_config::PlatformConfig::from_source(|key| {
-        (key == "STORAGE_BUCKET").then(|| "audit-bucket".to_owned())
-    })
-    .expect("config loads");
-    assert!(platform_api::wiring::build_state(production).await.is_err());
-
     let newer: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
     newer
         .put(
@@ -2089,19 +2083,15 @@ async fn registry_store_refusals_are_audited() {
         .filter(|e| e.audit_kind == "service.start" && e.outcome == "denied")
         .map(|e| e.detail.as_str())
         .collect();
-    assert_eq!(denied.len(), 3, "{events:?}");
+    assert_eq!(denied.len(), 2, "{events:?}");
     assert!(
-        denied[0].contains("in-memory registries") && denied[0].contains("catalog"),
+        denied[0].contains("version 3") && denied[0].contains("version 1"),
         "{denied:?}"
     );
-    assert!(
-        denied[1].contains("version 3") && denied[1].contains("version 1"),
-        "{denied:?}"
-    );
-    assert_eq!(denied[2], "registry store unreachable", "{denied:?}");
+    assert_eq!(denied[1], "registry store unreachable", "{denied:?}");
     assert!(!capture.contains("service.start", "ok"), "{events:?}");
     assert!(
-        !format!("{events:?}").contains("audit-bucket"),
+        !format!("{events:?}").contains("simulated permission denied"),
         "{events:?}"
     );
 }

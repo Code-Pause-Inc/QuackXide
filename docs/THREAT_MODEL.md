@@ -74,7 +74,7 @@ other name is a test function.
 | Small-cohort queries that isolate individuals | `MinCountThreshold` drops rows with `n < RESEARCH_MIN_COHORT_SIZE`. Configuration can raise it but not set it below the floor the build compiles in (11, or the simulator's 2 in `dev` builds): startup refuses a lower value, and the query service refuses every gated query if handed one | Built, tested | `disclosure.rs`: `small_cohorts_are_suppressed_below_threshold`; `bypass.rs`: every accepted case releases only rows with `n >= K`, `zk_mode_without_a_cohort_threshold_refuses_every_query`; `research_api.rs`: `granted_researcher_gets_disclosure_controlled_aggregates`, `a_cohort_size_below_the_floor_refuses_every_gated_query`; `platform-config`: `a_cohort_size_below_the_compiled_floor_is_refused`, `the_compiled_floor_is_the_attestation_policys` |
 | Unlimited adaptive probing | `BudgetLedger`: one unit per research query, charged after the grant, attestation and snapshot-record checks and before the plaintext slot, key release and execution, so a plan-gate refusal or any failure after the charge costs it; no refunds; monotonic per grant | Built, tested | `research_api.rs`: `budget_exhausts_and_steward_top_up_restores_access`, `rejected_queries_still_consume_budget`, `refused_attestation_charges_no_budget`, `a_snapshot_the_key_cannot_open_charges_no_budget`, `cannot_reset_budget_spend_by_regranting`, `a_budget_ledger_outage_is_502_never_404_or_429` (a charge the ledger cannot make runs nothing); `query_api.rs`: `a_research_query_refused_for_a_slot_is_charged`, `research_queries_refused_by_a_size_limit_are_charged`, `research_queries_that_fail_after_the_charge_are_charged`; `platform-tenancy`: `in_memory_ledger_passes_the_conformance_checks`, `vault_budget_ledger_passes_the_conformance_checks`, `two_instances_over_one_bucket_pass_the_conformance_checks` (256 charges from two ledgers over one bucket spend exactly the limit) |
 | Querying without a grant, or after revocation | `GrantRegistry` check before any decryption (403); a registry outage there is 502 and runs nothing | Built, tested | `research_api.rs`: `ungranted_research_query_is_forbidden`, `revoked_grant_blocks_further_queries`, `queries_outside_the_granted_dataset_are_forbidden`, `a_grant_registry_outage_is_502_never_403_or_404`; `catalog_api.rs`: `denial_records_outcome_and_leaves_no_access`; `research_api.rs`: `a_revoke_on_another_instance_between_an_approval_and_its_reactivation_stands`; `platform-tenancy`: `in_memory_grant_registry_passes_the_conformance_checks`, `vault_grant_registry_passes_the_conformance_checks` (a re-activation never undoes a revoke it did not see) |
-| Discovering unpublished datasets or other grants | No-oracle responses: revoked, unknown, and foreign look identical | Built, tested | `research_api.rs`: `nonexistent_or_revoked_dataset_gets_the_same_refusal_as_an_ungranted_one`, `unknown_and_foreign_grant_ids_get_the_same_404`, `budget_is_visible_to_parties_only_and_steward_controls_top_up`; `catalog_api.rs`: `catalog_scoping_and_input_bounds`, `publishing_a_dataset_the_steward_does_not_hold_is_404`, `unpublish_is_the_stewards_alone_and_removes_the_listing`; `platform-tenancy`: `in_memory_grant_registry_passes_the_conformance_checks`, `in_memory_catalog_passes_the_conformance_checks` (every backend: not yours and unknown give the same answer) |
+| Discovering unpublished datasets or other grants | No-oracle responses: revoked, unknown, and foreign look identical | Built, tested | `research_api.rs`: `nonexistent_or_revoked_dataset_gets_the_same_refusal_as_an_ungranted_one`, `unknown_and_foreign_grant_ids_get_the_same_404`, `budget_is_visible_to_parties_only_and_steward_controls_top_up`; `catalog_api.rs`: `catalog_scoping_and_input_bounds`, `publishing_a_dataset_the_steward_does_not_hold_is_404`, `unpublish_is_the_stewards_alone_and_removes_the_listing`; `platform-tenancy`: `in_memory_grant_registry_passes_the_conformance_checks`, `in_memory_catalog_passes_the_conformance_checks`, `vault_grant_registry_passes_the_conformance_checks`, `vault_catalog_passes_the_conformance_checks` (every backend: not yours and unknown give the same answer) |
 | Differencing overlapping aggregates | Budget bounds it; perturbation `DisclosurePolicy` seam exists | **Residual risk** — see below | None: a residual, not a control. `bypass.rs`: `suppressed_rows_answers_one_bit_per_query_about_cohorts_below_k` pins what it leaves open |
 
 ### A2. Curious or compromised operator
@@ -103,7 +103,7 @@ could then decrypt; policy changes and break-glass access are audited
 | Replay a researcher's sealed query to spend their budget | Each request nonce is recorded per key set just before the charge; the same envelope again gets the stored response uncharged, another envelope under the nonce is refused | Built, tested (`sealed_research_query.rs`) |
 | Read results at the API edge | Results sealed inside the enclave to the recipient key in the researcher's sealed request, which must equal the researcher's enrolled key, and signed with the attested result-signing key (ADR 0010). This holds only with create-once enrollment (P33), so an operator cannot overwrite the enrolled key, and TLS inside the VM (P67), so no operator sees bearer tokens where TLS ends: an operator with both a researcher's token and write access to their enrollment can send its own request under its own recipient key and read the result | Seal, signature and recipient-key check built and tested (`platform_api::sealed`, `sealed_result_api.rs`); the recipient check refuses with 503 in a release build until P33, so only `dev` builds on the simulated TEE accept sealed results; until P67, sealed results do not hold against an operator who sees bearer tokens; **not yet wired into the sealed research route** (P55) — results currently leave as JSON over TLS |
 | Swap or replay ciphertext between objects | HPKE `info` / AES-GCM AAD bind tenant, object, role, and chunk | Built, tested |
-| Rewrite the registry: reset, raise or roll back a grant's budget, un-revoke or forge a grant, rewrite requests, listings or tenant status | Durable registries are plaintext, unsigned records in the vault bucket (ADR 0016), so none; bucket IAM limits who can write, the API audits only its own changes, and Cloud Storage's Data Access audit logs, where enabled, record each object write (P64, P77). No row leaves: queries still pass the grant check, plan gate and suppression inside the enclave | **Residual risk** for tenant status, grants and budgets, whose records are durable; listings and requests are in enclave memory until P62 makes the catalog durable, and production refuses to start meanwhile — see below |
+| Rewrite the registry: reset, raise or roll back a grant's budget, un-revoke or forge a grant, rewrite requests, listings or tenant status | Durable registries are plaintext, unsigned records in the vault bucket (ADR 0016), so none; bucket IAM limits who can write, the API audits only its own changes, and Cloud Storage's Data Access audit logs, where enabled, record each object write (P64, P77). No row leaves: queries still pass the grant check, plan gate and suppression inside the enclave | **Residual risk** — see below |
 
 ### A3. External attacker
 
@@ -268,10 +268,9 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   The operator also reads the durable registries' records in the bucket
   (ADR 0016): each tenant's subscription, customer, plan, status and
   connector toggles, who holds grants on whose datasets and how often each
-  was revoked, and each grant's limit and spend and, through the bucket's
-  noncurrent versions, when each charge was made. Once P62 makes the
-  catalog durable too, that includes access requests with the
-  researcher's note.
+  was revoked, each grant's limit and spend and, through the bucket's
+  noncurrent versions, when each charge was made, and listings and access
+  requests with the researcher's note.
 * **The served client and its checker.** The checks run in code the
   server delivers, so an operator who changes the served bundle can skip
   them. `enclave-check` lets anyone check a deployment from outside; it
@@ -300,13 +299,11 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   signing key bound to attestation.
 * **Unauthenticated registry records.** Durable registries are plaintext
   JSON records in the vault bucket, changed only through conditional
-  writes but neither signed nor encrypted (ADR 0016); the tenant and grant
-  registries and the budget ledger are, and the catalog becomes one in
-  P62. Whoever can write the bucket can rewrite a tenant's status or
-  connector toggles, reset or raise a grant's budget, put back an older
-  version of its entry, un-revoke a grant or forge one, and, once the
-  catalog lands, rewrite access requests and listings, with no audit event
-  from the API. The budget then no longer bounds differencing for that
+  writes but neither signed nor encrypted (ADR 0016). Whoever can write
+  the bucket can rewrite a tenant's status or connector toggles, reset or
+  raise a grant's budget, put back an older version of its entry,
+  un-revoke a grant or forge one, and rewrite access requests and
+  listings, with no audit event from the API. The budget then no longer bounds differencing for that
   grant, and a forged grant lets a researcher run aggregate queries the
   steward never allowed; rows never leave, since every query still passes
   the gates in the enclave. The operator can also read the records (see

@@ -32,13 +32,15 @@ use platform_storage::{ObjectVersion, StorageError, TenantPaths, VaultPath, Vaul
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{BudgetError, TenancyError};
+use crate::{BudgetError, CatalogError, TenancyError};
 
 mod budget;
+mod catalog;
 mod grants;
 mod tenants;
 
 pub use budget::VaultBudgetLedger;
+pub use catalog::VaultCatalogRegistry;
 pub use grants::VaultGrantRegistry;
 pub use tenants::VaultTenantRegistry;
 
@@ -53,7 +55,7 @@ const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;
 /// unavailable. Each means another write to the record landed, so only a
 /// record written that often for the whole call reaches it, and the route's
 /// time limit ends the call first.
-const MAX_UPDATE_ATTEMPTS: usize = 1_000;
+pub(crate) const MAX_UPDATE_ATTEMPTS: usize = 1_000;
 
 /// Reads a listing makes at once.
 const READ_CONCURRENCY: usize = 16;
@@ -73,6 +75,12 @@ impl From<Unavailable> for TenancyError {
 impl From<Unavailable> for BudgetError {
     fn from(_: Unavailable) -> Self {
         BudgetError::Unavailable
+    }
+}
+
+impl From<Unavailable> for CatalogError {
+    fn from(_: Unavailable) -> Self {
+        CatalogError::Unavailable
     }
 }
 
@@ -188,6 +196,11 @@ impl RegistryStore {
     /// The budget ledger.
     pub fn budgets(&self) -> VaultBudgetLedger {
         VaultBudgetLedger::new(self.clone())
+    }
+
+    /// The catalog: listings and access requests.
+    pub fn catalog(&self) -> VaultCatalogRegistry {
+        VaultCatalogRegistry::new(self.clone())
     }
 
     /// The record at `path` and the version it was read at; `None` if there
@@ -341,6 +354,26 @@ impl RegistryStore {
         }
     }
 
+    /// One update-if-unchanged write of `record` over the object read at
+    /// `version`: `true` if written, `false` if another write landed first.
+    /// For a caller whose decision needs reads `update`'s step cannot make.
+    pub(crate) async fn replace<T: Serialize>(
+        &self,
+        path: &VaultPath,
+        record: &T,
+        version: &ObjectVersion,
+    ) -> Result<bool, Unavailable> {
+        match self
+            .vault
+            .put_if_unchanged(path, encode(path, record)?, version)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(StorageError::PreconditionFailed) => Ok(false),
+            Err(err) => Err(failed(path, &err)),
+        }
+    }
+
     /// The path of every object under `prefix`.
     pub(crate) async fn list(&self, prefix: &VaultPath) -> Result<Vec<VaultPath>, Unavailable> {
         self.vault
@@ -351,7 +384,7 @@ impl RegistryStore {
 }
 
 /// An update that kept losing to other writes.
-fn gave_up(path: &VaultPath) -> Unavailable {
+pub(crate) fn gave_up(path: &VaultPath) -> Unavailable {
     failed(
         path,
         &format_args!("{MAX_UPDATE_ATTEMPTS} failed preconditions in a row"),
@@ -494,6 +527,12 @@ pub(crate) mod testing {
         /// Let writes through again.
         pub(crate) fn recover(&self) {
             self.allowed.store(usize::MAX, Ordering::SeqCst);
+        }
+
+        /// From now on, the next `writes` writes succeed and then every
+        /// write fails.
+        pub(crate) fn fail_after(&self, writes: usize) {
+            self.allowed.store(writes, Ordering::SeqCst);
         }
     }
 

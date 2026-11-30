@@ -17,6 +17,11 @@
 //! control/registry/grant-keys/{steward_id}/{researcher_id}/{slug}.json
 //! control/registry/grants-of/{tenant_id}/{grant_id}
 //! control/registry/budgets/{grant_id}.json
+//! control/registry/listings/{listing_id}.json
+//! control/registry/listing-keys/{steward_id}/{slug}.json
+//! control/registry/requests/{request_id}.json
+//! control/registry/requests-of/{tenant_id}/{request_id}
+//! control/registry/pending/{listing_id}/{researcher_id}.json
 //! ```
 //!
 //! `{slug}` names a research dataset: a connector's, or one a steward
@@ -307,6 +312,70 @@ impl TenantPaths {
     /// One grant's budget entry.
     pub fn registry_budget(grant: RecordId) -> VaultPath {
         VaultPath(format!("control/registry/budgets/{grant}.json"))
+    }
+
+    /// Every catalog listing (listing the catalog).
+    pub fn registry_listings() -> VaultPath {
+        VaultPath("control/registry/listings".to_owned())
+    }
+
+    /// One catalog listing, with its data dictionary.
+    pub fn registry_listing(listing: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/listings/{listing}.json"))
+    }
+
+    /// The listing a [`registry_listing`](Self::registry_listing) path names;
+    /// `None` for any other path.
+    pub fn registry_listing_of(path: &VaultPath) -> Option<RecordId> {
+        path.as_str()
+            .strip_prefix("control/registry/listings/")?
+            .strip_suffix(".json")?
+            .parse()
+            .ok()
+    }
+
+    /// The uniqueness key of a steward's listing of one dataset: it holds
+    /// that listing's id.
+    pub fn registry_listing_key(steward: TenantId, dataset: &ConnectorSlug) -> VaultPath {
+        VaultPath(format!(
+            "control/registry/listing-keys/{steward}/{dataset}.json"
+        ))
+    }
+
+    /// One access request.
+    pub fn registry_request(request: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/requests/{request}.json"))
+    }
+
+    /// Every request marker of one tenant (listing its requests).
+    pub fn registry_request_markers(tenant: TenantId) -> VaultPath {
+        VaultPath(format!("control/registry/requests-of/{tenant}"))
+    }
+
+    /// Marks `tenant` as a party to `request`, as steward or researcher. The
+    /// object holds nothing; its path is the mark.
+    pub fn registry_request_marker(tenant: TenantId, request: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/requests-of/{tenant}/{request}"))
+    }
+
+    /// The request a
+    /// [`registry_request_marker`](Self::registry_request_marker) path of
+    /// `tenant` names; `None` for any other path.
+    pub fn registry_request_marker_of(tenant: TenantId, path: &VaultPath) -> Option<RecordId> {
+        let prefix = Self::registry_request_markers(tenant);
+        path.as_str()
+            .strip_prefix(prefix.as_str())?
+            .strip_prefix('/')?
+            .parse()
+            .ok()
+    }
+
+    /// The pending key of one researcher on one listing: it holds the id of
+    /// the researcher's pending request, or of the last one, now resolved.
+    pub fn registry_pending(listing: RecordId, researcher: TenantId) -> VaultPath {
+        VaultPath(format!(
+            "control/registry/pending/{listing}/{researcher}.json"
+        ))
     }
 
     /// Prefix that holds nothing. Readiness lists it to check the store is
@@ -1244,6 +1313,73 @@ mod tests {
         ] {
             assert_eq!(
                 TenantPaths::registry_grant_marker_of(tenant_a(), &VaultPath(raw.clone())),
+                None,
+                "{raw}"
+            );
+        }
+
+        let listing: RecordId = "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d".parse().expect("id");
+        let catalog_paths = [
+            (
+                TenantPaths::registry_listing(listing),
+                "control/registry/listings/1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d.json",
+            ),
+            (
+                TenantPaths::registry_listing_key(tenant_a(), &slug),
+                "control/registry/listing-keys/6f2c8a2e-1111-4222-8333-444455556666/health.json",
+            ),
+            (
+                TenantPaths::registry_request(grant),
+                "control/registry/requests/8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6.json",
+            ),
+            (
+                TenantPaths::registry_request_marker(tenant_b(), grant),
+                "control/registry/requests-of/0d9e7c66-2222-4333-8444-555566667777/\
+                 8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6",
+            ),
+            (
+                TenantPaths::registry_pending(listing, tenant_b()),
+                "control/registry/pending/1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d/\
+                 0d9e7c66-2222-4333-8444-555566667777.json",
+            ),
+        ];
+        for (path, expected) in &catalog_paths {
+            assert_eq!(path.as_str(), *expected);
+            assert!(
+                !path
+                    .as_str()
+                    .starts_with(TenantPaths::all_tenants().as_str())
+            );
+        }
+        let listing_path = TenantPaths::registry_listing(listing);
+        assert!(
+            listing_path
+                .as_str()
+                .starts_with(&format!("{}/", TenantPaths::registry_listings()))
+        );
+        assert_eq!(
+            TenantPaths::registry_listing_of(&listing_path),
+            Some(listing)
+        );
+        let request_marker = TenantPaths::registry_request_marker(tenant_b(), grant);
+        assert_eq!(
+            TenantPaths::registry_request_marker_of(tenant_b(), &request_marker),
+            Some(grant)
+        );
+        assert_eq!(
+            TenantPaths::registry_request_marker_of(tenant_a(), &request_marker),
+            None
+        );
+        for raw in [
+            format!(
+                "control/registry/listings/{}.json",
+                listing.to_string().to_uppercase()
+            ),
+            format!("control/registry/listings/{listing}"),
+            format!("control/registry/requests/{listing}.json"),
+        ] {
+            assert_eq!(
+                TenantPaths::registry_listing_of(&VaultPath(raw.clone())),
                 None,
                 "{raw}"
             );

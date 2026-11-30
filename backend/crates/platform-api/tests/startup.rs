@@ -91,16 +91,19 @@ async fn development_mode_boots_with_dev_paths() {
     );
 }
 
-/// The catalog is still in memory, so production refuses before it builds a
-/// vault or reaches the bucket.
+/// The registries live in the bucket, so production, which refuses to run
+/// without one, never runs them in memory.
 #[tokio::test]
 async fn production_refuses_in_memory_registries() {
-    let err = refused(&[("STORAGE_BUCKET", "b")]).await;
-    assert!(err.contains("in-memory registries"), "{err}");
+    let err = refused(&[]).await;
+    assert!(
+        err.contains("STORAGE_BUCKET") && err.contains("registries"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
-async fn development_keeps_grants_and_budgets_in_the_vaults_registry_store() {
+async fn development_keeps_the_research_stores_in_the_vaults_registry_store() {
     let state = wiring::build_state(config(&[("APP_ENV", "development")]))
         .await
         .expect("development boots");
@@ -125,6 +128,16 @@ async fn development_keeps_grants_and_budgets_in_the_vaults_registry_store() {
     ] {
         assert!(state.vault.get(&path).await.is_ok(), "{path} in the vault");
     }
+    // The catalog's index of listings is in the vault too.
+    assert!(
+        state
+            .vault
+            .list(&TenantPaths::registry_listings())
+            .await
+            .expect("list")
+            .is_empty(),
+        "nothing published yet"
+    );
 }
 
 #[tokio::test]

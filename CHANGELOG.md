@@ -8,6 +8,17 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* A durable catalog (P62, #179; ADR 0016). `VaultCatalogRegistry` keeps
+  listings, with their data dictionaries, and access requests in the
+  registry store: a listing key per steward and dataset, a marker per
+  request party, and a pending key per researcher and listing that names
+  their pending request and moves, by an update, to the next request once
+  that one is resolved. It passes the conformance suite on one instance
+  and on two over one bucket, reads back after a restart, and refuses
+  unreadable or self-contradicting records (an approval without its
+  budget or generation, a pending key naming another researcher's
+  request). `platform-api` now keeps every research store there.
+
 * Durable grants and budgets (P62, #179; ADR 0016). `VaultGrantRegistry`
   keeps each grant as a record with a uniqueness key and a marker per
   party, and `VaultBudgetLedger` each budget as one entry that every
@@ -880,11 +891,11 @@ uses [Semantic Versioning](https://semver.org/).
   steward top-ups no longer take; `GrantRegistry` gains `find`, `get` and
   `reactivate_if`, and `CatalogRegistry` gains `get_request` and resolves
   with a `Resolution`.
-* Production mode refuses to start while a registry is in memory (P62,
-  #179): today the catalog always is, so `platform-api` refuses, with a
-  `service.start` "denied" event, until P62 makes it durable. Provisioning no longer writes the
-  `control/tenants/{tenant}.json` marker, which nothing read; the tenant
-  record in the registry store replaces it.
+* The registries live in the vault bucket (P62, #179), so production,
+  which refuses to start without `STORAGE_BUCKET`, never runs them in
+  memory; that refusal now names the registries. Provisioning no longer
+  writes the `control/tenants/{tenant}.json` marker, which nothing read;
+  the tenant record in the registry store replaces it.
 * The research budget's charge order is settled (P54, #173): one unit is
   charged after the grant, attestation and snapshot-record checks and
   before the plaintext slot, key release, decryption and planning, with no

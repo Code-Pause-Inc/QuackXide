@@ -27,9 +27,9 @@ use platform_crypto::{EnvelopeSuite, TenantKeypair};
 use platform_enclave::{AttestationProvider, DevAttestation};
 use platform_storage::{ObjectStoreVault, VaultStore};
 use platform_tenancy::{
-    BudgetError, BudgetLedger, BudgetState, CatalogRegistry, DatasetGrant, GrantOutcome,
-    GrantRegistry, InMemoryBudgetLedger, InMemoryCatalogRegistry, InMemoryGrantRegistry, Opened,
-    Reactivation, RegistryStore, TenancyError, ToppedUp,
+    BudgetError, BudgetLedger, BudgetState, DatasetGrant, GrantOutcome, GrantRegistry,
+    InMemoryBudgetLedger, InMemoryGrantRegistry, Opened, Reactivation, RegistryStore, TenancyError,
+    ToppedUp,
 };
 use quackxide_engine::{EngineSettings, QueryLimits};
 
@@ -1753,17 +1753,18 @@ async fn of_two_simultaneous_grants_only_one_is_made() {
 
 // ── The durable stores: partial failures, and two instances at once ──
 
-/// The steward's app over the durable research stores: grants and budgets
-/// in the registry store in `bucket`, beside `catalog`.
-async fn durable_app(
-    steward: TenantId,
-    bucket: Arc<dyn VaultStore>,
-    catalog: Arc<dyn CatalogRegistry>,
-) -> Router {
+/// The steward's app over the research stores in the registry store in
+/// `bucket`, as the binary builds them.
+async fn durable_app(steward: TenantId, bucket: Arc<dyn VaultStore>) -> Router {
+    durable_app_with(steward, common::durable_stores(bucket).await).await
+}
+
+/// The steward's app over `stores`.
+async fn durable_app_with(steward: TenantId, stores: ResearchStores) -> Router {
     research_app_with_stores(
         steward,
         TenantKeypair::generate(EnvelopeSuite::CURRENT),
-        common::durable_stores(bucket, catalog).await,
+        stores,
     )
     .await
 }
@@ -1792,12 +1793,7 @@ async fn on_the_durable_stores_a_direct_grant_converges_after_its_budget_write_f
     let steward = TenantId::generate();
     let researcher = TenantId::generate();
     let faults = Arc::new(RegistryFaults::default());
-    let app = durable_app(
-        steward,
-        faults.clone(),
-        Arc::new(InMemoryCatalogRegistry::default()),
-    )
-    .await;
+    let app = durable_app(steward, faults.clone()).await;
     let stoken = token_for(steward);
     let body = grant_body(researcher, 28);
 
@@ -1829,12 +1825,7 @@ async fn on_the_durable_stores_a_re_grant_converges_after_a_partial_failure() {
     let capture = platform_telemetry::capture::AuditCapture::install();
     let steward = TenantId::generate();
     let faults = Arc::new(RegistryFaults::default());
-    let app = durable_app(
-        steward,
-        faults.clone(),
-        Arc::new(InMemoryCatalogRegistry::default()),
-    )
-    .await;
+    let app = durable_app(steward, faults.clone()).await;
     let stoken = token_for(steward);
 
     // A funded grant, revoked.
@@ -1888,12 +1879,7 @@ async fn on_the_durable_stores_a_re_grant_converges_after_a_partial_failure() {
 async fn on_the_durable_stores_an_approval_converges_after_a_partial_failure() {
     let steward = TenantId::generate();
     let faults = Arc::new(RegistryFaults::default());
-    let app = durable_app(
-        steward,
-        faults.clone(),
-        Arc::new(InMemoryCatalogRegistry::default()),
-    )
-    .await;
+    let app = durable_app(steward, faults.clone()).await;
     let stoken = token_for(steward);
 
     let first = TenantId::generate();
@@ -1940,14 +1926,13 @@ async fn on_the_durable_stores_an_approval_converges_after_a_partial_failure() {
     }
 }
 
-/// Two instances over one registry store, each with its own locks: the
-/// steward's apps behind one load balancer.
+/// Two instances over one registry store, each with its own stores and
+/// locks: the steward's apps behind one load balancer.
 async fn two_instances(steward: TenantId) -> (Router, Router) {
     let bucket: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
-    let catalog: Arc<dyn CatalogRegistry> = Arc::new(InMemoryCatalogRegistry::default());
     (
-        durable_app(steward, bucket.clone(), catalog.clone()).await,
-        durable_app(steward, bucket, catalog).await,
+        durable_app(steward, bucket.clone()).await,
+        durable_app(steward, bucket).await,
     )
 }
 
@@ -2064,15 +2049,22 @@ async fn a_revoke_on_another_instance_between_an_approval_and_its_reactivation_s
     let steward = TenantId::generate();
     let researcher = TenantId::generate();
     let bucket: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
-    let other_instance = RegistryStore::open(bucket.clone())
+    let this_instance = RegistryStore::open(bucket.clone())
+        .await
+        .expect("open the registry store");
+    let other_instance = RegistryStore::open(bucket)
         .await
         .expect("open the registry store");
     let hook = Arc::new(RevokeAfterDecision {
-        inner: Arc::new(InMemoryCatalogRegistry::default()),
+        inner: Arc::new(this_instance.catalog()),
         revoker: Arc::new(other_instance.grants()),
         armed: AtomicBool::new(false),
     });
-    let app = durable_app(steward, bucket, hook.clone()).await;
+    let stores = ResearchStores {
+        catalog: hook.clone(),
+        ..ResearchStores::in_registry_store(&this_instance)
+    };
+    let app = durable_app_with(steward, stores).await;
     let stoken = token_for(steward);
     let (status, grant) = post(&app, "/api/v1/grants", &stoken, &grant_body(researcher, 28)).await;
     assert_eq!(status, StatusCode::OK, "grant: {grant}");

@@ -423,7 +423,10 @@ impl PlatformConfig {
             );
         }
         if self.storage.bucket.is_none() {
-            reasons.push("STORAGE_BUCKET is unset: the in-memory vault is development-only".into());
+            reasons.push(
+                "STORAGE_BUCKET is unset: the in-memory vault, and the registries it would hold, are development-only"
+                    .into(),
+            );
         }
         if self.enclave.sim_attestation_url.is_some() {
             reasons.push("SIM_ATTESTATION_URL is set: the simulated attestation provider is development-only".into());
@@ -928,6 +931,9 @@ mod tests {
         let err = refusal(&[], Service::PlatformApi).expect("refused");
         assert_eq!(err.reasons.len(), 1, "{err}");
         assert!(err.to_string().contains("STORAGE_BUCKET"), "{err}");
+        // The registries live in the bucket, so this is also the refusal of
+        // in-memory registries (ADR 0016).
+        assert!(err.to_string().contains("registries"), "{err}");
     }
 
     #[test]

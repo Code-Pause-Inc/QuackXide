@@ -62,6 +62,15 @@ impl ResearchStores {
             catalog: Arc::new(platform_tenancy::InMemoryCatalogRegistry::default()),
         }
     }
+
+    /// The durable stores, in the registry store (ADR 0016).
+    pub fn in_registry_store(store: &platform_tenancy::RegistryStore) -> Self {
+        Self {
+            grants: Arc::new(store.grants()),
+            budgets: Arc::new(store.budgets()),
+            catalog: Arc::new(store.catalog()),
+        }
+    }
 }
 
 /// Research access: catalog, access requests, grants and per-grant budgets,

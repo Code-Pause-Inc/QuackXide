@@ -826,20 +826,13 @@ impl VaultStore for RegistryFaults {
     }
 }
 
-/// Research stores of one instance over the registry store in `bucket`:
-/// the durable grant registry and budget ledger, beside `catalog`.
-pub async fn durable_stores(
-    bucket: Arc<dyn VaultStore>,
-    catalog: Arc<dyn CatalogRegistry>,
-) -> ResearchStores {
+/// The research stores of one instance over the registry store in
+/// `bucket`, as the binary builds them.
+pub async fn durable_stores(bucket: Arc<dyn VaultStore>) -> ResearchStores {
     let store = RegistryStore::open(bucket)
         .await
         .expect("open the registry store");
-    ResearchStores {
-        grants: Arc::new(store.grants()),
-        budgets: Arc::new(store.budgets()),
-        catalog,
-    }
+    ResearchStores::in_registry_store(&store)
 }
 
 /// A catalog whose next approval, once recorded, is followed at once by a

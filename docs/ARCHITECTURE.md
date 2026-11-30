@@ -792,10 +792,9 @@ live in `research::ResearchService` (`AppState::research`), which
 `RESEARCH_DEFAULT_QUERY_BUDGET`, so their
 routes answer without key release; with no research service they refuse
 with 503. The query service holds the same `Arc`, so a research query
-checks and charges the grant those routes created. Grants and budgets are
-durable, in the registry store (ADR 0016); listings and requests are in
-memory and lost on restart until P62 makes the catalog durable. The
-service also holds the app's vault,
+checks and charges the grant those routes created. Listings, access
+requests, grants and budgets are durable, in the registry store (ADR
+0016). The service also holds the app's vault,
 which it reads only to check that a steward holds a dataset before
 publishing it.
 
@@ -833,7 +832,9 @@ tops up a grant that already exists (spend is kept), and a retry adds
 nothing. The budget write creates the entry if there is none, so a failure
 leaves no placeholder entry. A
 pending request whose listing has been unpublished can be denied but not
-approved (404, `denied` event). The approval is recorded first, with its
+approved (404, `denied` event); an approval reads the listing before it
+records the decision, so a withdrawal that lands in between does not stop
+it, as one just after would not. The approval is recorded first, with its
 query budget and the revocation generation it was decided at, so a failure
 partway leaves an approved request, never a grant behind a pending or
 denied one. A new grant is then unusable until funded; a revoked grant the
@@ -911,7 +912,7 @@ browser ──redirect──▶ Auth0 Universal Login (OIDC code + PKCE)
 | platform-storage | `TenantPaths` (sole `VaultPath` factory), `VaultStore` trait, the plaintext `SnapshotRecord` | Raw-string storage paths |
 | platform-enclave | `AttestationProvider` seam, Confidential Space token verifier, the evidence-bundle wire types and `verify_bundle` (builds for wasm32, because `enclave-check-wasm` links it), fail-closed dev stub; token simulator behind the dev-only `simulated` feature | "Trust me" attestation bypasses |
 | platform-connectors | Connector catalog with each mapper's columns, OAuth2 grants, NDJSON bounds, Parquet-out, dataset snapshots (commit, prune, "holds"), the upload body parser and writer | Plaintext persistence |
-| platform-tenancy | Tenant/grant/budget/catalog registries (traits + in-memory), the registry store in the vault and its durable tenant, grant and budget backends (ADR 0016), listings' data dictionaries, the backend conformance checks (test-only) | Disclosure decisions |
+| platform-tenancy | Tenant/grant/budget/catalog registries (traits + in-memory), the registry store in the vault and its durable backends (ADR 0016), listings' data dictionaries, the backend conformance checks (test-only) | Disclosure decisions |
 | platform-billing | MoR (Paddle) webhook signature verification, replay guard, status-change ordering by `occurred_at` | Webhook secrets in Debug output |
 | quackxide-engine | `QueryScope` RAII, declared-shape check, plan gate, p% rule, disclosure policies, SQL table names | Customer-facing naming |
 | platform-api | HTTP edge, routing, JWT tenant middleware | Business logic |
@@ -921,12 +922,15 @@ Registries in `platform-tenancy` are traits with in-memory
 implementations. [ADR 0016](adr/0016-registry-store.md) stores them durably
 as versioned JSON records in the vault bucket under `control/registry/`,
 changed only by create-only and update-if-unchanged writes
-(`VaultStore::put_if_absent`, `put_if_unchanged`), with no deletes. The
-tenant registry, the grant registry and the budget ledger are built there
-(`platform_tenancy::store`: `VaultTenantRegistry`, `VaultGrantRegistry`,
-`VaultBudgetLedger`); the catalog is in memory until P62 moves it. A
-charge is one update of the grant's budget entry, so concurrent charges
-from any number of instances never pass the limit or lose a charge. Ids
+(`VaultStore::put_if_absent`, `put_if_unchanged`), with no deletes; the
+binary builds all four there (`platform_tenancy::store`:
+`VaultTenantRegistry`, `VaultGrantRegistry`, `VaultBudgetLedger`,
+`VaultCatalogRegistry`). A charge is one update of the grant's budget
+entry, so concurrent charges from any number of instances never pass the
+limit or lose a charge. A researcher's pending key on a listing names
+their pending request; a request after that one is resolved moves the key
+by an update, so racing requests make one and resolved history never
+blocks a fresh one. Ids
 from a caller (a grant id in a route or a sealed request) are parsed as
 canonical record ids before any path is built; anything else names no
 record. A durable backend keeps nothing in memory, so
@@ -1190,10 +1194,9 @@ listed and a `service.start` "denied" audit event naming keys only, when:
 * for `connector-worker`, the demo tenant is configured or the jobs are the
   embedded fixtures (today, always).
 
-Later plan items add their refusals to the same function. After it,
-`platform-api` also refuses production while a registry would be in memory,
-with a `service.start` "denied" event of its own (ADR 0016): the catalog is
-in memory until P62 makes it durable, so for now it always refuses. Until the production key provider,
+Later plan items add their refusals to the same function. The registries
+live in the bucket (ADR 0016), so production, which needs it, never runs
+them in memory. Until the production key provider,
 verification keys, durable registries and identity stores land,
 production mode cannot boot, and local runs, CI and the simulated TEE set
 `APP_ENV=development`.

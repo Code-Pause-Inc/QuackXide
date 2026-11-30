@@ -4,8 +4,8 @@
 //! This is operational metadata, distinct from the ciphertext vault's data.
 //! Each registry is a trait with an in-memory implementation, and `store`
 //! holds the durable backends, versioned records in the vault bucket (ADR
-//! 0016): [`VaultTenantRegistry`], [`VaultGrantRegistry`] and
-//! [`VaultBudgetLedger`] so far.
+//! 0016): [`VaultTenantRegistry`], [`VaultGrantRegistry`],
+//! [`VaultBudgetLedger`] and [`VaultCatalogRegistry`].
 //!
 //! Every call either answers from the store or fails with its error type's
 //! `Unavailable` variant: the store failed, could not be reached, or holds
@@ -41,7 +41,8 @@ pub use catalog::{
 };
 pub use grants::{DatasetGrant, GrantOutcome, GrantRegistry, InMemoryGrantRegistry, Reactivation};
 pub use store::{
-    OpenError, RegistryStore, VaultBudgetLedger, VaultGrantRegistry, VaultTenantRegistry,
+    OpenError, RegistryStore, VaultBudgetLedger, VaultCatalogRegistry, VaultGrantRegistry,
+    VaultTenantRegistry,
 };
 
 #[derive(Debug, thiserror::Error)]
