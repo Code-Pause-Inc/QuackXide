@@ -249,9 +249,10 @@ locally across isolated networks (`public_net` and `internal: true`
   test refusals.
 * **`key-release-service`** — the stand-in for Cloud KMS (`bin/key-release`,
   ADR 0004): it checks the single-use challenge nonce and the token
-  (signature, issuer, audience, expiry, TDX hardware, Confidential Space,
-  debug disabled, `STABLE`, allowed image digest) before wrapping a tenant's
-  private key via HPKE (`key-release-v1`) for a single query.
+  (signature, issuer, audience, expiry, TDX hardware, Secure Boot,
+  Confidential Space, debug disabled, `STABLE`, allowed image digest)
+  before wrapping a tenant's private key via HPKE (`key-release-v1`) for a
+  single query.
 * **`seal-upload`** — plays the steward's browser (`bin/seal-upload`,
   ADR 0012), run on demand and never by `up` (profile `tools`): it seals a
   synthetic cohort and its snapshot manifest to the steward's public key

@@ -63,6 +63,7 @@ export function claimsFor(
     exp: nowSecs + LIFETIME_SECS,
     eat_nonce: [b64url(challenge), vector.binding_nonce],
     hwmodel: "GCP_INTEL_TDX",
+    secboot: true,
     swname: "CONFIDENTIAL_SPACE",
     dbgstat: "disabled-since-boot",
     submods: {

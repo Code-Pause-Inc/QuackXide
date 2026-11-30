@@ -131,8 +131,8 @@ digest bound into the token the browser verifies (below).
 **Only an attested workload can decapsulate.** KMS decapsulation is
 granted only to a workload identity federation principal whose attestation
 token has `swname == CONFIDENTIAL_SPACE`, `dbgstat ==
-disabled-since-boot`, `hwmodel == GCP_INTEL_TDX`, the `STABLE` support
-attribute and an image digest on the allowed list
+disabled-since-boot`, `hwmodel == GCP_INTEL_TDX`, `secboot == true`, the
+`STABLE` support attribute and an image digest on the allowed list
 ([granting access](https://docs.cloud.google.com/confidential-computing/confidential-space/docs/create-grant-access-confidential-resources)).
 The KMS key, the identity pool and that policy live in a key project that
 only the maintainer administers, separate from the deployment project;

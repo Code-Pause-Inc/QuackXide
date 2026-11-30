@@ -72,6 +72,8 @@ pub enum TokenError {
     Hardware,
     #[error("attestation token software not allowed")]
     Software,
+    #[error("attestation token reports Secure Boot off")]
+    SecureBoot,
     #[error("attestation token reports a debug image")]
     Debug,
     #[error("attestation token image is not a stable production image")]
@@ -151,6 +153,7 @@ struct Claims {
     iat: u64,
     exp: u64,
     hwmodel: String,
+    secboot: bool,
     swname: String,
     dbgstat: String,
     eat_nonce: Nonces,
@@ -294,6 +297,9 @@ impl TokenVerifier {
         };
         if claims.hwmodel != HWMODEL_TDX {
             return Err(TokenError::Hardware);
+        }
+        if !claims.secboot {
+            return Err(TokenError::SecureBoot);
         }
         if claims.swname != SWNAME {
             return Err(TokenError::Software);
@@ -846,13 +852,29 @@ mod tests {
 
     #[test]
     fn missing_policy_claims_are_refused() {
-        for claim in ["hwmodel", "submods", "eat_nonce"] {
+        for claim in ["hwmodel", "secboot", "submods", "eat_nonce"] {
             assert_eq!(
                 err(&claims_without(claim)),
                 TokenError::Malformed,
                 "{claim}"
             );
         }
+    }
+
+    #[test]
+    fn secure_boot_off_is_refused() {
+        let token = claims_with(|c| {
+            c.insert("secboot".into(), false.into());
+        });
+        assert_eq!(err(&token), TokenError::SecureBoot);
+    }
+
+    #[test]
+    fn secure_boot_as_a_string_is_refused() {
+        let token = claims_with(|c| {
+            c.insert("secboot".into(), "true".into());
+        });
+        assert_eq!(err(&token), TokenError::Malformed);
     }
 
     #[test]

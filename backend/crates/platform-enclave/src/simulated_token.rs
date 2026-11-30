@@ -47,6 +47,7 @@ pub const SIMULATED_IMAGE_DIGEST: &str =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimulatedClaims {
     pub hwmodel: String,
+    pub secboot: bool,
     pub swname: String,
     pub dbgstat: String,
     pub support_attributes: Vec<String>,
@@ -60,6 +61,7 @@ impl Default for SimulatedClaims {
     fn default() -> Self {
         Self {
             hwmodel: "GCP_INTEL_TDX".into(),
+            secboot: true,
             swname: "CONFIDENTIAL_SPACE".into(),
             dbgstat: "disabled-since-boot".into(),
             support_attributes: vec!["STABLE".into()],
@@ -198,6 +200,7 @@ impl TokenSigner {
             "exp": issued_at + lifetime.as_secs(),
             "eat_nonce": eat_nonce,
             "hwmodel": self.claims.hwmodel,
+            "secboot": self.claims.secboot,
             "swname": self.claims.swname,
             "dbgstat": self.claims.dbgstat,
             "submods": {
