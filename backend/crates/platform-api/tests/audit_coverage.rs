@@ -33,8 +33,8 @@ use platform_tenancy::InMemoryTenantRegistry;
 use quackxide_engine::{EngineSettings, QueryLimits};
 
 use common::{
-    app_state, assert_event, bearer, call, dev_attestation, grant_body, json_header, post, send,
-    synced_vault,
+    RegistryOutage, app_state, assert_event, bearer, call, dev_attestation, grant_body,
+    json_header, post, send, synced_vault,
 };
 
 const SECRET: &str = "audit-itest-secret";
@@ -1557,6 +1557,67 @@ async fn research_grants_and_budgets_are_audited() {
         steward,
         &format!("revoked grant={grant_id}"),
     );
+}
+
+/// A research query whose charge the ledger cannot make, because its store
+/// is down: one `research.budget` "failed" record that names the outage,
+/// nothing that reads as exhaustion or a missing entry, and no
+/// `engine.query` record, since the query never got past its charge.
+#[tokio::test]
+async fn a_charge_the_ledger_cannot_make_is_audited() {
+    let capture = AuditCapture::install();
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let stores = ResearchStores {
+        budgets: Arc::new(RegistryOutage),
+        ..ResearchStores::in_memory()
+    };
+    let app = common::research_app_with_stores(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        stores,
+    )
+    .await;
+    // The grant is made; its budget never is.
+    let (status, _) = post(
+        &app,
+        "/api/v1/grants",
+        &token_for(steward),
+        &grant_body(researcher, 5),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+    let sql = "SELECT condition, COUNT(*) AS n FROM health GROUP BY condition";
+    let body = format!(r#"{{"steward_tenant":"{steward}","connector":"health","sql":"{sql}"}}"#);
+    let (status, answer) = post(
+        &app,
+        "/api/v1/research/query",
+        &token_for(researcher),
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
+    assert_tenant_event(
+        &capture,
+        "research.budget",
+        "failed",
+        researcher,
+        &format!("charge failed steward={steward} connector=health reason=ledger_unavailable"),
+    );
+    let budget_events: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| e.audit_kind == "research.budget")
+        .collect();
+    assert_eq!(budget_events.len(), 1, "{budget_events:?}");
+    assert!(
+        !budget_events[0].detail.contains("exhausted")
+            && !budget_events[0].detail.contains("no ledger entry"),
+        "an outage reads as exhaustion: {budget_events:?}"
+    );
+    assert_eq!(count_kind(&capture, "engine.query"), 0);
 }
 
 #[tokio::test]

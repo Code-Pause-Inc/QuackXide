@@ -276,12 +276,11 @@ pub async fn toggle_connector(
     serde_json::to_value(&record).map_err(|_| ApiError::Backend)
 }
 
-/// Only a missing tenant is a 404; any other registry failure is a backend
-/// error, never reported as absence.
+/// Only a missing tenant is a 404; a registry outage is a backend error
+/// (502), never reported as absence.
 fn registry_error(err: TenancyError) -> ApiError {
-    if matches!(err, TenancyError::NotFound) {
-        ApiError::NotFound
-    } else {
-        ApiError::Backend
+    match err {
+        TenancyError::NotFound => ApiError::NotFound,
+        TenancyError::Unavailable => ApiError::Backend,
     }
 }

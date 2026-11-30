@@ -936,22 +936,39 @@ impl ConnectorQueryService {
             let budget = match research.charge(&grant.grant_id, RESEARCH_QUERY_COST).await {
                 Ok(state) => state,
                 Err(err) => {
-                    let detail = match &err {
-                        BudgetError::Exhausted(state) => format!(
-                            "exhausted steward={steward} connector={connector} limit={} spent={}",
-                            state.limit, state.spent
+                    let (outcome, detail, refusal) = match &err {
+                        BudgetError::Exhausted(state) => (
+                            "denied",
+                            format!(
+                                "exhausted steward={steward} connector={connector} limit={} \
+                                 spent={}",
+                                state.limit, state.spent
+                            ),
+                            ApiError::BudgetExhausted,
                         ),
-                        BudgetError::UnknownGrant => {
-                            format!("no ledger entry steward={steward} connector={connector}")
-                        }
+                        BudgetError::UnknownGrant => (
+                            "denied",
+                            format!("no ledger entry steward={steward} connector={connector}"),
+                            ApiError::BudgetExhausted,
+                        ),
+                        // The ledger did not answer, so the unit may have
+                        // been spent: a backend failure, never exhaustion.
+                        BudgetError::Unavailable => (
+                            "failed",
+                            format!(
+                                "charge failed steward={steward} connector={connector} \
+                                 reason=ledger_unavailable"
+                            ),
+                            ApiError::Backend,
+                        ),
                     };
                     security_audit_event(
                         AuditKind::ResearchBudget,
                         Some(researcher),
-                        "denied",
+                        outcome,
                         &detail,
                     );
-                    return Err(ApiError::BudgetExhausted);
+                    return Err(refusal);
                 }
             };
 
@@ -1041,7 +1058,9 @@ impl ConnectorQueryService {
         });
         if let Some(guard) = guard {
             // A refused charge spent nothing: the nonce is dropped, so an
-            // exhausted grant cannot grow the store (ADR 0010).
+            // exhausted grant cannot grow the store (ADR 0010). A charge the
+            // ledger could not make may have spent the unit, so its 502 is
+            // stored like any failure after the charge.
             if matches!(outcome, Err(ApiError::BudgetExhausted)) {
                 guard.forget();
                 return outcome;

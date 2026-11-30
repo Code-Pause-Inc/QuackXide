@@ -8,6 +8,27 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* ADR 0016 (P61, #178) chooses the durable registry store: versioned
+  JSON records in the vault's GCS bucket under `control/registry/`,
+  changed only by create-only and update-if-unchanged writes, tested on
+  the in-memory `object_store` on every runner, with schema versions and
+  forward-only migrations at startup, `u64` values as exact JSON
+  integers, backups through Object Versioning, and what an operator who
+  can write the bucket can do recorded as a residual risk.
+* Registry outages are reported, never mistaken for answers (P61, #178):
+  `TenancyError`, `BudgetError` and `CatalogError` have an `Unavailable`
+  variant, which the API answers with 502, never 404, 403 or 429. A
+  research query whose charge the ledger cannot make gets 502 and a
+  `research.budget` "failed" event, not 429 and "no ledger entry".
+* Conformance suites for every registry trait (P61, #178), in
+  `platform_tenancy::conformance`: `tenant_registry_conformance`,
+  `grant_registry_conformance`, `catalog_registry_conformance` and the
+  extended `budget_ledger_conformance`. They hold the registries' unit
+  tests, check what the traits promise but nothing tested (idempotent
+  creates that make one record however many race, steward-only actions
+  whose refusal says nothing about existence, spend that never falls,
+  limits that saturate and never fall), and every `InMemory*` type runs
+  them.
 * A concurrency check every budget ledger must pass (P54, #173):
   `platform_tenancy::conformance::budget_ledger_conformance`, behind the
   test-only `test-support` feature, releases 256 one-unit charges at once
