@@ -1367,6 +1367,8 @@ async fn put_enrollment(
     };
     let stored = serde_json::to_vec(&record).map_err(|_| ApiError::Backend)?;
     let path = TenantPaths::tenant_enrollment(tenant);
+    // An upload in flight finishes against the key it read first.
+    let _turn = datasets::lock_steward(tenant).await;
     match state.vault.put_if_absent(&path, stored.into()).await {
         Ok(()) => {
             security_audit_event(
@@ -1394,11 +1396,13 @@ async fn put_enrollment(
                 // never in production, which refuses `HPK1` keys outright.
                 //
                 // Known race, development only: this reads the record and
-                // then writes it unconditionally, because `VaultStore` has
-                // no compare-and-swap write. Two devices migrating at once
-                // both succeed and the last write wins. Production cannot
-                // reach this branch. A conditional write (if-generation-match)
-                // would close it if the migration outlives P36.
+                // then writes it unconditionally. In one process the
+                // tenant's lock orders two devices migrating at once (the
+                // second finds the first's key and gets 409); on two
+                // instances both succeed and the last write wins.
+                // Production cannot reach this branch. A conditional write
+                // (`VaultStore::put_if_unchanged`) would close it if the
+                // migration outlives P36.
                 Ok(current)
                     if current.suite == platform_crypto::EnvelopeSuite::Hpk1.name()
                         && key.suite() == platform_crypto::EnvelopeSuite::Hpk2

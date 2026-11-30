@@ -259,6 +259,10 @@ pub enum UploadCommitError {
     /// from the current snapshot's, which no key could then open both of.
     #[error("upload suite differs from the dataset's current snapshot")]
     SuiteMismatch,
+    /// The upload's suite differs from the enrolled key's, which could not
+    /// open it.
+    #[error("upload suite differs from the enrolled key's")]
+    EnrolledSuiteMismatch,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -273,6 +277,7 @@ impl UploadCommitError {
             UploadCommitError::SchemaMismatch => "schema_mismatch",
             UploadCommitError::RecordUnreadable => "record_unreadable",
             UploadCommitError::SuiteMismatch => "snapshot_suite_mismatch",
+            UploadCommitError::EnrolledSuiteMismatch => "enrolled_suite_mismatch",
             UploadCommitError::Storage(_) => "storage",
         }
     }
@@ -293,9 +298,12 @@ pub struct UploadReport {
 /// new snapshot does not list is pruned, including an object that an earlier
 /// attempt at the same version left. The first upload creates the dataset.
 /// A later one must carry a newer version and the schema already recorded.
-/// With no key `enrolled` for the tenant it must also use the suite already
-/// recorded; an enrolled key's suite is checked by the caller, and may
-/// differ from the previous snapshot's (a re-enrollment in another suite).
+/// With a key `enrolled` for the tenant (its suite), the upload must be in
+/// that suite, which may differ from the previous snapshot's (a
+/// re-enrollment in another suite); with none, it must use the suite already
+/// recorded. The caller reads the enrollment and serializes the call with
+/// the tenant's other uploads and enrollment changes, so the checks and the
+/// commit see one state.
 /// A version keeps the first record stored for it and commits once, so an
 /// upload is stale if another write committed its version first, or stored
 /// a record for it that differs from the upload's. A retry of an attempt
@@ -307,7 +315,7 @@ pub async fn commit_upload(
     tenant: TenantId,
     dataset: &ConnectorSlug,
     upload: UploadBody,
-    enrolled: bool,
+    enrolled: Option<EnvelopeSuite>,
     now: SystemTime,
 ) -> Result<UploadReport, UploadCommitError> {
     if dataset.kind() != DatasetKind::Upload {
@@ -319,6 +327,11 @@ pub async fn commit_upload(
         manifest,
         object,
     } = upload;
+    // Only the enrolled key could open the snapshot, so an upload in another
+    // suite would make the dataset unreadable once it commits.
+    if enrolled.is_some_and(|enrolled| enrolled != suite) {
+        return Err(UploadCommitError::EnrolledSuiteMismatch);
+    }
     let now = now
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
@@ -345,7 +358,7 @@ pub async fn commit_upload(
         if recorded != header.schema {
             return Err(UploadCommitError::SchemaMismatch);
         }
-        if !enrolled && record.suite != suite.id() {
+        if enrolled.is_none() && record.suite != suite.id() {
             return Err(UploadCommitError::SuiteMismatch);
         }
     }
@@ -509,7 +522,7 @@ mod tests {
                 self.tenant,
                 &self.dataset,
                 parsed,
-                false,
+                None,
                 SystemTime::now(),
             )
             .await
@@ -1108,6 +1121,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_upload_in_another_suite_than_the_enrolled_key_stores_nothing() {
+        let vault = ObjectStoreVault::new_in_memory();
+        let fixture = Fixture::new();
+        let body = fixture.body(&version_at(0), cohort_schema(), b"rows");
+        let parsed = parse_upload_body(body.clone().into(), MAX).expect("parse");
+        let err = commit_upload(
+            &vault,
+            fixture.tenant,
+            &fixture.dataset,
+            parsed,
+            Some(EnvelopeSuite::Hpk2),
+            SystemTime::now(),
+        )
+        .await
+        .expect_err("an HPK1 upload with an HPK2 key enrolled");
+        assert!(
+            matches!(err, UploadCommitError::EnrolledSuiteMismatch),
+            "{err:?}"
+        );
+        assert_eq!(err.reason(), "enrolled_suite_mismatch");
+        assert!(stored(&vault, fixture.tenant).await.is_empty());
+
+        // In the enrolled key's suite it is stored, with nothing to compare
+        // the suite to.
+        let parsed = parse_upload_body(body.into(), MAX).expect("parse");
+        let report = commit_upload(
+            &vault,
+            fixture.tenant,
+            &fixture.dataset,
+            parsed,
+            Some(EnvelopeSuite::Hpk1),
+            SystemTime::now(),
+        )
+        .await
+        .expect("an upload in the enrolled key's suite");
+        assert_eq!(report.suite, EnvelopeSuite::Hpk1);
+    }
+
+    #[tokio::test]
     async fn only_the_upload_namespace_accepts_uploads() {
         let vault = ObjectStoreVault::new_in_memory();
         let fixture = Fixture::new();
@@ -1119,7 +1171,7 @@ mod tests {
             fixture.tenant,
             &connector,
             parsed,
-            false,
+            None,
             SystemTime::now(),
         )
         .await

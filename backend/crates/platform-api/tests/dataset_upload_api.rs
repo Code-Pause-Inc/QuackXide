@@ -994,6 +994,145 @@ async fn re_enrolling_in_another_suite_lets_the_next_upload_replace_the_snapshot
     assert_eq!(body["suite"], "HPK2");
 }
 
+// ── A steward's uploads take turns ──
+
+/// An in-memory vault whose next manifest write, once armed, signals
+/// `started` and then waits, so a test runs another request while an upload
+/// is between its checks and its commit.
+struct SlowManifest {
+    inner: ObjectStoreVault,
+    armed: std::sync::atomic::AtomicBool,
+    started: tokio::sync::Notify,
+}
+
+impl SlowManifest {
+    fn new() -> Self {
+        Self {
+            inner: ObjectStoreVault::new_in_memory(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            started: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl VaultStore for SlowManifest {
+    async fn put(&self, path: &VaultPath, ciphertext: Bytes) -> Result<(), StorageError> {
+        self.inner.put(path, ciphertext).await
+    }
+    async fn put_if_absent(&self, path: &VaultPath, ciphertext: Bytes) -> Result<(), StorageError> {
+        if path.as_str().contains("/manifests/") && self.armed.swap(false, SeqCst) {
+            self.started.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        self.inner.put_if_absent(path, ciphertext).await
+    }
+    async fn get(&self, path: &VaultPath) -> Result<Bytes, StorageError> {
+        self.inner.get(path).await
+    }
+    async fn delete(&self, path: &VaultPath) -> Result<(), StorageError> {
+        self.inner.delete(path).await
+    }
+    async fn list(&self, prefix: &VaultPath) -> Result<Vec<VaultPath>, StorageError> {
+        self.inner.list(prefix).await
+    }
+    async fn list_entries(&self, prefix: &VaultPath) -> Result<Vec<VaultEntry>, StorageError> {
+        self.inner.list_entries(prefix).await
+    }
+    async fn usage(&self, prefix: &VaultPath) -> Result<StorageUsage, StorageError> {
+        self.inner.usage(prefix).await
+    }
+}
+
+/// Two first uploads to one dataset, declaring different schemas: the
+/// second arrives while the first has passed its checks and not yet
+/// committed. It waits its turn and is then checked against the first's
+/// record, so it is refused, rather than both passing the checks against no
+/// snapshot and the newer winning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uploads_to_one_dataset_take_turns() {
+    let vault = Arc::new(SlowManifest::new());
+    let (app, steward) = app_over(vault.clone());
+    let first = cohorts_upload(steward.tenant, &steward.key, DATASET, None);
+    let renamed = sealed_upload(
+        steward.tenant,
+        &steward.key,
+        DATASET,
+        next_version(Some(&first.version)),
+        &common::cohorts_parquet(),
+        declared(&[
+            ("diagnosis", ColumnType::String),
+            ("age", ColumnType::Int64),
+        ]),
+        7,
+    );
+
+    vault.armed.store(true, SeqCst);
+    let (first_app, token) = (app.clone(), steward.token.clone());
+    let first_upload =
+        tokio::spawn(
+            async move { put_upload(&first_app, Some(&token), DATASET, first.body).await },
+        );
+    vault.started.notified().await;
+    let (second_app, token) = (app.clone(), steward.token.clone());
+    let second_upload =
+        tokio::spawn(
+            async move { put_upload(&second_app, Some(&token), DATASET, renamed.body).await },
+        );
+
+    let (status, body) = first_upload.await.expect("first upload");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = second_upload.await.expect("second upload");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"],
+        "declared schema does not match the dataset's recorded schema"
+    );
+    assert_eq!(
+        snapshot_paths(&*vault, steward.tenant).await,
+        (1, 1, 1),
+        "only the first upload was stored"
+    );
+}
+
+/// An enrollment that arrives while an upload is between its checks and
+/// its commit waits for the upload, so the upload commits against the
+/// enrollment it read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enrollment_waits_for_an_upload_in_flight() {
+    let vault = Arc::new(SlowManifest::new());
+    let (app, steward) = app_over(vault.clone());
+    let upload = cohorts_upload(steward.tenant, &steward.key, DATASET, None);
+    let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    vault.armed.store(true, SeqCst);
+    let (upload_app, token, done) = (app.clone(), steward.token.clone(), finished.clone());
+    let uploading = tokio::spawn(async move {
+        let answer = put_upload(&upload_app, Some(&token), DATASET, upload.body).await;
+        (answer, done.fetch_add(1, SeqCst))
+    });
+    vault.started.notified().await;
+    let (enroll_app, token, done, key) = (
+        app.clone(),
+        steward.token.clone(),
+        finished.clone(),
+        steward.key.clone(),
+    );
+    let enrolling = tokio::spawn(async move {
+        let status = common::enroll_key(&enroll_app, &token, &key).await;
+        (status, done.fetch_add(1, SeqCst))
+    });
+
+    let ((upload_status, upload_body), upload_order) = uploading.await.expect("upload");
+    let (enroll_status, enroll_order) = enrolling.await.expect("enroll");
+    assert_eq!(upload_status, StatusCode::OK, "{upload_body}");
+    assert_eq!(enroll_status, StatusCode::NO_CONTENT);
+    assert!(
+        upload_order < enroll_order,
+        "the enrollment landed while the upload was committing"
+    );
+}
+
 // ── The dataset listing ──
 
 /// What a tenant that holds no dataset is sent, with the default
@@ -1531,7 +1670,7 @@ impl RacingVault {
                     self.steward,
                     &slug(),
                     body,
-                    false,
+                    None,
                     std::time::SystemTime::now(),
                 )
                 .await

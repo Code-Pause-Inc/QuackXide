@@ -535,6 +535,14 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+* A steward's uploads take turns (P62, #179): an upload holds a lock per
+  steward from reading the enrolled key to its commit, and enrollment
+  takes it too, so two uploads to one dataset can no longer both pass the
+  schema and suite checks against the same snapshot, and an enrollment
+  that lands mid-upload is no longer missed. `commit_upload` now takes the
+  enrolled key's suite, not just whether one is enrolled, and refuses an
+  upload in another suite itself (`enrolled_suite_mismatch`). The turns
+  are taken in one process.
 * `POST /admin/webhooks/mor` answers a body over its 256 KiB limit with
   413, not 400.
 * `README.md` and `docs/ARCHITECTURE.md` no longer describe live

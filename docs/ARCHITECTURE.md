@@ -237,11 +237,12 @@ header: version, obj, row cap,
   before reading past it, bounds the header, and requires both envelopes
   to be complete frames of one suite it reads (`HPK1` or `HPK2`). The route
   then refuses an upload whose suite the deployment does not accept
-  (`HPK1` in production, 422) or that differs from the suite of the
-  tenant's enrolled key (422), since neither could ever open; each is also
-  a `crypto.suite_refused` event. With no enrolled key to name the suite,
-  `commit_upload` refuses (422) an upload whose suite differs from the
-  current snapshot's, the same way; with one, a previous snapshot in
+  (`HPK1` in production, 422), and `commit_upload` one that differs from
+  the suite of the tenant's enrolled key (422), since neither could ever
+  open; each is also a `crypto.suite_refused` event. With no enrolled key
+  to name the suite, `commit_upload` refuses (422) an upload whose suite
+  differs from the current snapshot's, the same way; with one, a previous
+  snapshot in
   another suite does not block it, so re-enrolling in `HPK2` (P36) lets the
   next upload replace an `HPK1` snapshot. In development an `HPK1` upload opens only under the test
   key providers (`DevKeyProvider`, `MultiTenantDevKeyProvider`):
@@ -259,6 +260,15 @@ header: version, obj, row cap,
   the same record goes through. The first upload creates the dataset, a
   re-upload replaces it, and an upload that stops before its manifest
   changes nothing a query reads.
+* **One upload at a time.** A steward's uploads take turns, with each
+  other and with changes to its enrolled key (`datasets::lock_steward`,
+  one of 64 locks striped by tenant): an upload holds its turn from
+  reading the enrollment to its commit, and an enrollment while it writes
+  the key. So the checks above and the commit see one state: two uploads
+  to one dataset can never both pass them against the same snapshot, and
+  an enrollment never changes between an upload's check of its suite and
+  the commit. The turns are taken in one process; several instances would
+  need a conditional write per dataset.
 * **Record.** Each snapshot's plaintext record holds its suite and, for an
   upload, the declared row cap and schema (column names and type
   families), so the API can describe a dataset without key release. A
