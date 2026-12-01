@@ -31,6 +31,36 @@ impl BudgetState {
     }
 }
 
+/// What [`BudgetLedger::open`] did, as its own write found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    /// The entry after the call.
+    pub state: BudgetState,
+    /// Whether this call inserted the entry; `false` for one that existed,
+    /// which is returned unchanged.
+    pub inserted: bool,
+}
+
+/// What a top-up did, as its own write found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToppedUp {
+    /// The standing after the top-up.
+    pub state: BudgetState,
+    /// The limit just before this call's write; `None` when the call
+    /// created the entry.
+    pub prior_limit: Option<u64>,
+}
+
+impl ToppedUp {
+    /// The units this call added to the limit: none for a key already
+    /// applied or a limit already at `u64::MAX`.
+    pub fn added(&self) -> u64 {
+        self.state
+            .limit
+            .saturating_sub(self.prior_limit.unwrap_or(0))
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BudgetError {
     /// No ledger entry for the grant; callers treat this like exhaustion.
@@ -54,11 +84,13 @@ pub trait BudgetLedger: Send + Sync {
     /// re-granting (which reuses the grant id) never resets spend; only
     /// [`top_up`] and [`top_up_once`] raise the allocation. An existing
     /// entry is returned as it stands, and of concurrent opens the first
-    /// sets the limit.
+    /// sets the limit. Says whether this call inserted the entry, so a
+    /// caller acts on what the write found, never on an earlier read: of
+    /// concurrent opens exactly one inserts.
     ///
     /// [`top_up`]: BudgetLedger::top_up
     /// [`top_up_once`]: BudgetLedger::top_up_once
-    async fn open(&self, grant_id: &str, limit: u64) -> Result<BudgetState, TenancyError>;
+    async fn open(&self, grant_id: &str, limit: u64) -> Result<Opened, TenancyError>;
 
     /// Atomically consume `cost` units. Refuses without partial spend when
     /// the entry is missing or remaining < cost. Concurrent charges never
@@ -67,15 +99,19 @@ pub trait BudgetLedger: Send + Sync {
 
     /// Raise the lifetime allocation (steward top-up). Saturating: cannot
     /// overflow, cannot lower. Concurrent top-ups are each applied once.
-    async fn top_up(&self, grant_id: &str, additional: u64) -> Result<BudgetState, BudgetError>;
+    /// Returns the limit just before this call's write too, so the raise it
+    /// reports ([`ToppedUp::added`]) is exactly its own, whatever else
+    /// changes the entry at the same time.
+    async fn top_up(&self, grant_id: &str, additional: u64) -> Result<ToppedUp, BudgetError>;
 
     /// [`top_up`] at most once per `key` (an access request id): a repeat
     /// with the same key returns the standing unchanged, so a retried
     /// approval cannot add its budget twice. With no entry yet, it creates
-    /// one whose limit is `additional`, so a failed call leaves no
-    /// placeholder entry behind. The key check, the insert or top-up and
-    /// recording the key must be one atomic step, and a durable backend must
-    /// persist the applied keys with the allocation.
+    /// one whose limit is `additional` (and reports no prior limit), so a
+    /// failed call leaves no placeholder entry behind and "has an entry"
+    /// means "funded". The key check, the insert or top-up and recording the
+    /// key must be one atomic step, and a durable backend must persist the
+    /// applied keys with the allocation.
     ///
     /// [`top_up`]: BudgetLedger::top_up
     async fn top_up_once(
@@ -83,7 +119,7 @@ pub trait BudgetLedger: Send + Sync {
         grant_id: &str,
         key: &str,
         additional: u64,
-    ) -> Result<BudgetState, BudgetError>;
+    ) -> Result<ToppedUp, BudgetError>;
 
     /// Current standing, if an entry exists.
     async fn state(&self, grant_id: &str) -> Result<Option<BudgetState>, TenancyError>;
@@ -123,12 +159,16 @@ impl InMemoryBudgetLedger {
 
 #[async_trait]
 impl BudgetLedger for InMemoryBudgetLedger {
-    async fn open(&self, grant_id: &str, limit: u64) -> Result<BudgetState, TenancyError> {
+    async fn open(&self, grant_id: &str, limit: u64) -> Result<Opened, TenancyError> {
         let mut ledger = self.lock();
+        let inserted = !ledger.contains_key(grant_id);
         let entry = ledger
             .entry(grant_id.to_owned())
             .or_insert_with(|| Entry::new(grant_id, limit));
-        Ok(entry.state.clone())
+        Ok(Opened {
+            state: entry.state.clone(),
+            inserted,
+        })
     }
 
     async fn charge(&self, grant_id: &str, cost: u64) -> Result<BudgetState, BudgetError> {
@@ -144,14 +184,18 @@ impl BudgetLedger for InMemoryBudgetLedger {
         Ok(entry.clone())
     }
 
-    async fn top_up(&self, grant_id: &str, additional: u64) -> Result<BudgetState, BudgetError> {
+    async fn top_up(&self, grant_id: &str, additional: u64) -> Result<ToppedUp, BudgetError> {
         let mut ledger = self.lock();
         let entry = &mut ledger
             .get_mut(grant_id)
             .ok_or(BudgetError::UnknownGrant)?
             .state;
+        let prior_limit = entry.limit;
         entry.limit = entry.limit.saturating_add(additional);
-        Ok(entry.clone())
+        Ok(ToppedUp {
+            state: entry.clone(),
+            prior_limit: Some(prior_limit),
+        })
     }
 
     async fn top_up_once(
@@ -159,15 +203,26 @@ impl BudgetLedger for InMemoryBudgetLedger {
         grant_id: &str,
         key: &str,
         additional: u64,
-    ) -> Result<BudgetState, BudgetError> {
+    ) -> Result<ToppedUp, BudgetError> {
         let mut ledger = self.lock();
-        let entry = ledger
-            .entry(grant_id.to_owned())
-            .or_insert_with(|| Entry::new(grant_id, 0));
+        let Some(entry) = ledger.get_mut(grant_id) else {
+            let mut entry = Entry::new(grant_id, additional);
+            entry.applied.insert(key.to_owned());
+            let state = entry.state.clone();
+            ledger.insert(grant_id.to_owned(), entry);
+            return Ok(ToppedUp {
+                state,
+                prior_limit: None,
+            });
+        };
+        let prior_limit = entry.state.limit;
         if entry.applied.insert(key.to_owned()) {
             entry.state.limit = entry.state.limit.saturating_add(additional);
         }
-        Ok(entry.state.clone())
+        Ok(ToppedUp {
+            state: entry.state.clone(),
+            prior_limit: Some(prior_limit),
+        })
     }
 
     async fn state(&self, grant_id: &str) -> Result<Option<BudgetState>, TenancyError> {

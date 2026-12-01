@@ -1,9 +1,11 @@
 //! Control-plane registries: tenants, dataset grants, query budgets, and the
 //! research catalog.
 //!
-//! This is operational metadata, distinct from the ciphertext vault. Each
-//! registry is a trait with an in-memory implementation; a durable backend
-//! implements the same trait over the store ADR 0016 chooses.
+//! This is operational metadata, distinct from the ciphertext vault's data.
+//! Each registry is a trait with an in-memory implementation, and `store`
+//! holds the durable backends, versioned records in the vault bucket (ADR
+//! 0016): [`VaultTenantRegistry`], [`VaultGrantRegistry`],
+//! [`VaultBudgetLedger`] and [`VaultCatalogRegistry`].
 //!
 //! Every call either answers from the store or fails with its error type's
 //! `Unavailable` variant: the store failed, could not be reached, or holds
@@ -31,12 +33,17 @@ pub mod catalog;
 #[cfg(feature = "test-support")]
 pub mod conformance;
 pub mod grants;
-pub use budget::{BudgetError, BudgetLedger, BudgetState, InMemoryBudgetLedger};
+pub mod store;
+pub use budget::{BudgetError, BudgetLedger, BudgetState, InMemoryBudgetLedger, Opened, ToppedUp};
 pub use catalog::{
     AccessRequest, CatalogError, CatalogRegistry, DataDictionary, DatasetListing, DictionaryColumn,
-    InMemoryCatalogRegistry, ListingDetails, RequestStatus,
+    InMemoryCatalogRegistry, ListingDetails, RequestStatus, Resolution,
 };
-pub use grants::{DatasetGrant, GrantOutcome, GrantRegistry, InMemoryGrantRegistry};
+pub use grants::{DatasetGrant, GrantOutcome, GrantRegistry, InMemoryGrantRegistry, Reactivation};
+pub use store::{
+    OpenError, RegistryStore, VaultBudgetLedger, VaultCatalogRegistry, VaultGrantRegistry,
+    VaultTenantRegistry,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TenancyError {
@@ -93,9 +100,32 @@ pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-/// Random opaque id for registry records.
+/// [`TenantRegistry::set_status`]'s rule, shared by every backend: what a
+/// status event does to `record`, with the changed record when it applies.
+pub(crate) fn apply_status(
+    mut record: TenantRecord,
+    status: TenantStatus,
+    occurred_at: DateTime<Utc>,
+) -> StatusOutcome {
+    if record.status == TenantStatus::Canceled {
+        return StatusOutcome::Canceled(record);
+    }
+    let stale = status != TenantStatus::Canceled
+        && record.status_changed_at.is_some_and(|last| {
+            occurred_at < last || (occurred_at == last && status == TenantStatus::Active)
+        });
+    if stale {
+        return StatusOutcome::Stale(record);
+    }
+    record.status = status;
+    record.status_changed_at = Some(occurred_at);
+    record.updated_at_iso = now_iso();
+    StatusOutcome::Applied(record)
+}
+
+/// Random opaque id for registry records, in canonical form.
 pub(crate) fn new_id() -> String {
-    TenantId::generate().to_string()
+    platform_core::RecordId::generate().to_string()
 }
 
 /// Checked for every backend by `conformance::tenant_registry_conformance`.
@@ -240,20 +270,11 @@ impl TenantRegistry for InMemoryTenantRegistry {
             return Ok(None);
         };
         let record = inner.by_tenant.get_mut(&tenant).expect("indexed record");
-        if record.status == TenantStatus::Canceled {
-            return Ok(Some(StatusOutcome::Canceled(record.clone())));
+        let outcome = apply_status(record.clone(), status, occurred_at);
+        if let StatusOutcome::Applied(applied) = &outcome {
+            *record = applied.clone();
         }
-        let stale = status != TenantStatus::Canceled
-            && record.status_changed_at.is_some_and(|last| {
-                occurred_at < last || (occurred_at == last && status == TenantStatus::Active)
-            });
-        if stale {
-            return Ok(Some(StatusOutcome::Stale(record.clone())));
-        }
-        record.status = status;
-        record.status_changed_at = Some(occurred_at);
-        record.updated_at_iso = now_iso();
-        Ok(Some(StatusOutcome::Applied(record.clone())))
+        Ok(Some(outcome))
     }
 
     async fn set_connector(

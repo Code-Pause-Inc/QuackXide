@@ -52,8 +52,10 @@ impl Readiness {
     }
 }
 
-/// Names of the checks that fail. Registry and verification-key checks are
-/// added as durable registries (P62) and key sources (P28) land.
+/// Names of the checks that fail. The registries live in the vault's bucket
+/// (ADR 0016), which the storage check reaches, and startup refused a
+/// registry store it could not open; a verification-key check is added as
+/// key sources (P28) land.
 async fn failed_checks(state: &AppState) -> Vec<&'static str> {
     let (storage, attestation) = tokio::join!(
         within_timeout(async {

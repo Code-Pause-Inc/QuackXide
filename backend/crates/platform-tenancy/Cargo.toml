@@ -1,6 +1,6 @@
 [package]
 name = "platform-tenancy"
-description = "Tenant registry: provisioning state, subscription mapping, connector toggles."
+description = "Control-plane registries (tenants, grants, budgets, catalog) and their durable backends in the vault."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,10 +13,16 @@ workspace = true
 
 [dependencies]
 platform-core.workspace = true
+platform-storage.workspace = true
 async-trait.workspace = true
+bytes.workspace = true
 chrono.workspace = true
+futures.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 tokio = { workspace = true, optional = true }
 
 [features]

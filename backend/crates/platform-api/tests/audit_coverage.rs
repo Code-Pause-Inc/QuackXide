@@ -1159,6 +1159,77 @@ async fn a_manifest_missing_chunks_is_audited_as_denied() {
 
 /// Asserts a `research.catalog` event with this outcome and exactly this
 /// detail was captured. `contains()` compares only kind and outcome.
+/// A first approval that a revoke overtook after its decision, as one on
+/// another instance can, is refused, audited with the revoke's reason, and
+/// leaves the grant revoked.
+#[tokio::test]
+async fn an_approval_overtaken_by_a_revoke_is_audited() {
+    let capture = AuditCapture::install();
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let grants = Arc::new(platform_tenancy::InMemoryGrantRegistry::default());
+    let hook = Arc::new(common::RevokeAfterDecision {
+        inner: Arc::new(platform_tenancy::InMemoryCatalogRegistry::default()),
+        revoker: grants.clone(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let stores = ResearchStores {
+        grants,
+        catalog: hook.clone(),
+        ..ResearchStores::in_memory()
+    };
+    let app = common::research_app_with_stores(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        stores,
+    )
+    .await;
+    let stoken = token_for(steward);
+    let (status, grant) = post(&app, "/api/v1/grants", &stoken, &grant_body(researcher, 28)).await;
+    assert_eq!(status, StatusCode::OK, "grant: {grant}");
+    let grant_id = grant["grant_id"].as_str().expect("grant id");
+    let (status, listing) = post(
+        &app,
+        "/api/v1/catalog",
+        &stoken,
+        r#"{"connector":"health","title":"Cohorts","license_fee_cents":0,"compute_rate_cents":0}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish: {listing}");
+    let listing_id = listing["listing_id"].as_str().expect("listing id");
+    let (status, request) = post(
+        &app,
+        &format!("/api/v1/catalog/{listing_id}/request"),
+        &token_for(researcher),
+        "{}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "request: {request}");
+    let request_id = request["request_id"].as_str().expect("request id");
+
+    hook.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let approve = format!("/api/v1/research/requests/{request_id}/approve");
+    let (status, _) = post(&app, &approve, &stoken, "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_catalog_event(
+        &capture,
+        "denied",
+        &format!("approve refused request={request_id} grant={grant_id} reason=revoked_since"),
+    );
+    assert!(
+        !capture
+            .events()
+            .iter()
+            .any(|e| e.audit_kind == "research.catalog"
+                && e.outcome == "ok"
+                && e.detail
+                    .starts_with(&format!("approved request={request_id}"))),
+        "the overtaken approval is not audited as made: {:?}",
+        capture.events()
+    );
+}
+
 fn assert_catalog_event(capture: &AuditCapture, outcome: &str, detail: &str) {
     let events = capture.events();
     assert!(
@@ -1967,6 +2038,60 @@ async fn production_mode_refusal_is_audited_without_values() {
     assert!(!capture.contains("service.start", "ok"), "{events:?}");
     assert!(
         !format!("{events:?}").contains("audit-refusal-secret"),
+        "{events:?}"
+    );
+}
+
+/// Startup refuses a registry store it cannot keep (ADR 0016), each
+/// refusal audited as `service.start` "denied": one newer than the binary,
+/// naming both versions, and one that is unreachable, naming no backend
+/// detail.
+#[tokio::test]
+async fn registry_store_refusals_are_audited() {
+    let capture = AuditCapture::install();
+    let newer: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+    newer
+        .put(
+            &TenantPaths::registry_schema(),
+            Bytes::from_static(br#"{"schema":3}"#),
+        )
+        .await
+        .expect("seed");
+    assert!(
+        platform_api::wiring::open_registry_store(newer)
+            .await
+            .is_err()
+    );
+
+    let down = Arc::new(common::FlakyVault::new(
+        common::Faults {
+            get: true,
+            put: true,
+            ..common::Faults::default()
+        },
+        common::misconfigured,
+    ));
+    assert!(
+        platform_api::wiring::open_registry_store(down)
+            .await
+            .is_err()
+    );
+
+    let events = capture.events();
+    let denied: Vec<&str> = events
+        .iter()
+        .filter(|e| e.audit_kind == "service.start" && e.outcome == "denied")
+        .map(|e| e.detail.as_str())
+        .collect();
+    assert_eq!(denied.len(), 2, "{events:?}");
+    assert!(
+        denied[0].contains("version 3") && denied[0].contains("version 1"),
+        "{denied:?}"
+    );
+    assert_eq!(denied[1], "registry store unreachable", "{denied:?}");
+    assert!(!capture.contains("service.start", "ok"), "{events:?}");
+    assert!(
+        !format!("{events:?}").contains("simulated permission denied"),
         "{events:?}"
     );
 }

@@ -26,8 +26,15 @@ pub struct DatasetGrant {
     /// connector's or an upload's (`upload_…`, ADR 0012).
     pub connector: String,
     pub revoked: bool,
-    /// When the grant was last revoked. Kept on re-activation, so an
-    /// approval retry can tell a revoke that came after its approval.
+    /// How many times the grant has been revoked. Every revoke raises it, a
+    /// revoke of a revoked grant included, and nothing lowers it, so it
+    /// orders revokes without comparing clocks. An approval records it when
+    /// the steward decides: a first approval re-activates only a grant still
+    /// at that generation ([`GrantRegistry::reactivate_if`]), and a retry is
+    /// refused once the grant has moved past it. Kept out of API responses.
+    #[serde(skip_serializing)]
+    pub revocation_generation: u64,
+    /// When the grant was last revoked; kept on re-activation.
     pub revoked_at_iso: Option<String>,
     pub created_at_iso: String,
     pub updated_at_iso: String,
@@ -43,19 +50,32 @@ pub enum GrantOutcome {
     Revoked(DatasetGrant),
 }
 
+/// Result of [`GrantRegistry::reactivate_if`]. Every variant carries the
+/// grant as it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reactivation {
+    /// This call re-activated the grant: it was revoked, at the expected
+    /// generation.
+    Reactivated(DatasetGrant),
+    /// Not changed: active at the expected generation, because another call
+    /// re-activated it first.
+    Active(DatasetGrant),
+    /// Not changed: at another generation, so revoked again since the
+    /// caller read it.
+    Changed(DatasetGrant),
+}
+
 /// Checked for every backend by `conformance::grant_registry_conformance`.
 #[async_trait]
 pub trait GrantRegistry: Send + Sync {
     /// Create (or re-activate) a grant. Idempotent per
     /// (steward, researcher, connector): repeating returns the existing
-    /// grant, un-revoking it if needed, and concurrent creates make one
-    /// grant. Call it only on a new decision by
-    /// the steward (a direct grant or a first approval), and only after
-    /// [`create_unless_revoked`] found the grant revoked, so the caller knows
-    /// it re-activates one. An approval retry calls only
-    /// [`create_unless_revoked`].
+    /// grant, un-revoking it if needed and keeping its revocation
+    /// generation, and concurrent creates make one grant. The grant paths
+    /// re-activate with [`reactivate_if`] instead, which cannot undo a revoke
+    /// it has not seen.
     ///
-    /// [`create_unless_revoked`]: GrantRegistry::create_unless_revoked
+    /// [`reactivate_if`]: GrantRegistry::reactivate_if
     async fn create(
         &self,
         steward: TenantId,
@@ -80,6 +100,33 @@ pub trait GrantRegistry: Send + Sync {
         connector: &str,
     ) -> Result<GrantOutcome, TenancyError>;
 
+    /// Re-activate grant `grant_id` of `steward` only if its revocation
+    /// generation is still `expected`, the one the caller read when it
+    /// decided: a revoke that lands in between, on any instance, raises the
+    /// generation, so it is never undone ([`Reactivation::Changed`]). The
+    /// check and the change are one atomic step. An unknown id and a grant
+    /// of another steward both give `None`.
+    async fn reactivate_if(
+        &self,
+        steward: TenantId,
+        grant_id: &str,
+        expected: u64,
+    ) -> Result<Option<Reactivation>, TenancyError>;
+
+    /// The grant of exactly this steward, researcher and dataset, revoked or
+    /// not.
+    async fn find(
+        &self,
+        steward: TenantId,
+        researcher: TenantId,
+        connector: &str,
+    ) -> Result<Option<DatasetGrant>, TenancyError>;
+
+    /// The grant `grant_id`, revoked or not, whoever its parties are. The
+    /// caller checks that the tenant asking is one, and answers anyone else
+    /// as it answers an unknown id.
+    async fn get(&self, grant_id: &str) -> Result<Option<DatasetGrant>, TenancyError>;
+
     /// Active grant lookup used on every research query: the grant of
     /// exactly this steward, researcher and dataset, if it is not revoked.
     async fn find_active(
@@ -91,13 +138,10 @@ pub trait GrantRegistry: Send + Sync {
 
     /// Revoke by id; only the grant's steward may revoke. An unknown id and
     /// a grant of another steward both give `None`, so the answer is no
-    /// existence oracle. Sets
-    /// `revoked_at_iso`, which `create` keeps on re-activation. Revoking a
-    /// revoked grant records the new time; a backend must not keep the
-    /// first, or an approval recorded between the two revokes passes the
-    /// retry check. A durable backend must persist it: approval retries
-    /// refuse based on it, and a lost value lets a stale retry add budget to
-    /// a newer grant.
+    /// existence oracle. Raises the revocation generation by one and sets
+    /// `revoked_at_iso`, which re-activation keeps. Revoking a revoked grant
+    /// raises the generation again: a backend must not skip it, or an
+    /// approval recorded between the two revokes passes the retry check.
     async fn revoke(
         &self,
         steward: TenantId,
@@ -131,6 +175,7 @@ impl DatasetGrant {
             researcher_tenant: researcher,
             connector: connector.to_owned(),
             revoked: false,
+            revocation_generation: 0,
             revoked_at_iso: None,
             created_at_iso: now.clone(),
             updated_at_iso: now,
@@ -194,6 +239,46 @@ impl GrantRegistry for InMemoryGrantRegistry {
         Ok(GrantOutcome::Active(grant))
     }
 
+    async fn reactivate_if(
+        &self,
+        steward: TenantId,
+        grant_id: &str,
+        expected: u64,
+    ) -> Result<Option<Reactivation>, TenancyError> {
+        // One lock covers the check and the change.
+        match self.lock().get_mut(grant_id) {
+            Some(grant) if grant.steward_tenant == steward => {
+                Ok(Some(if grant.revocation_generation != expected {
+                    Reactivation::Changed(grant.clone())
+                } else if !grant.revoked {
+                    Reactivation::Active(grant.clone())
+                } else {
+                    grant.revoked = false;
+                    grant.updated_at_iso = now_iso();
+                    Reactivation::Reactivated(grant.clone())
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn find(
+        &self,
+        steward: TenantId,
+        researcher: TenantId,
+        connector: &str,
+    ) -> Result<Option<DatasetGrant>, TenancyError> {
+        Ok(self
+            .lock()
+            .values()
+            .find(|g| g.covers(steward, researcher, connector))
+            .cloned())
+    }
+
+    async fn get(&self, grant_id: &str) -> Result<Option<DatasetGrant>, TenancyError> {
+        Ok(self.lock().get(grant_id).cloned())
+    }
+
     async fn find_active(
         &self,
         researcher: TenantId,
@@ -216,6 +301,7 @@ impl GrantRegistry for InMemoryGrantRegistry {
             Some(grant) if grant.steward_tenant == steward => {
                 let now = now_iso();
                 grant.revoked = true;
+                grant.revocation_generation += 1;
                 grant.revoked_at_iso = Some(now.clone());
                 grant.updated_at_iso = now;
                 Ok(Some(grant.clone()))

@@ -8,7 +8,7 @@ use platform_core::{ColumnType, TenantId};
 use super::{RACERS, fresh_id, race, require_multi_thread};
 use crate::{
     AccessRequest, CatalogError, CatalogRegistry, DataDictionary, DatasetListing, DictionaryColumn,
-    ListingDetails, RequestStatus,
+    ListingDetails, RequestStatus, Resolution,
 };
 
 /// The [`CatalogRegistry`] checks.
@@ -24,9 +24,24 @@ pub async fn catalog_registry_conformance(catalog: Arc<dyn CatalogRegistry>) {
     concurrent_requests_by_one_researcher_make_one_request(&catalog).await;
     only_the_steward_resolves_and_others_learn_nothing(&*catalog).await;
     a_denial_is_terminal(&*catalog).await;
-    an_approval_records_its_budget(&*catalog).await;
+    an_approval_records_its_budget_and_generation(&*catalog).await;
+    get_request_finds_a_request_in_any_status(&*catalog).await;
     a_request_on_a_withdrawn_listing_can_be_denied_not_approved(&*catalog).await;
     requests_are_visible_to_their_two_parties_only(&*catalog).await;
+}
+
+/// An approval at revocation generation 0, with the listing's budget
+/// unless `budget_override` names one.
+fn approve(budget_override: Option<u64>) -> Resolution {
+    Resolution::Approve {
+        budget_override,
+        revocation_generation: 0,
+    }
+}
+
+/// Approving and denying, for the checks that try both.
+fn both_resolutions() -> [Resolution; 2] {
+    [approve(None), Resolution::Deny]
 }
 
 fn details(title: &str) -> ListingDetails {
@@ -325,17 +340,17 @@ async fn a_pending_request_is_returned_unchanged_until_resolved(catalog: &dyn Ca
     );
 
     let approved = catalog
-        .resolve(steward, &pending.request_id, true, None)
+        .resolve(steward, &pending.request_id, approve(None))
         .await
         .expect("approve")
         .expect("the steward's pending request");
     assert_eq!(approved.status, RequestStatus::Approved);
     // Resolved requests are never resolved again, either way; an approval
     // retry finds the Approved request in the steward's list.
-    for approve in [true, false] {
+    for resolution in both_resolutions() {
         assert_eq!(
             catalog
-                .resolve(steward, &pending.request_id, approve, None)
+                .resolve(steward, &pending.request_id, resolution)
                 .await
                 .expect("resolve again"),
             None
@@ -390,10 +405,10 @@ async fn only_the_steward_resolves_and_others_learn_nothing(catalog: &dyn Catalo
         (steward, fresh_id()),
         (steward, "not-a-request-id".to_owned()),
     ] {
-        for approve in [true, false] {
+        for resolution in both_resolutions() {
             assert_eq!(
                 catalog
-                    .resolve(who, &id, approve, None)
+                    .resolve(who, &id, resolution)
                     .await
                     .expect("resolve"),
                 None,
@@ -415,16 +430,20 @@ async fn a_denial_is_terminal(catalog: &dyn CatalogRegistry) {
     let pending = request(catalog, &listing, researcher, "").await;
 
     let denied = catalog
-        .resolve(steward, &pending.request_id, false, Some(10))
+        .resolve(steward, &pending.request_id, Resolution::Deny)
         .await
         .expect("deny")
         .expect("the steward's pending request");
     assert_eq!(denied.status, RequestStatus::Denied);
-    assert_eq!(denied.approved_budget, None, "a denial records no budget");
-    for approve in [true, false] {
+    assert_eq!(
+        (denied.approved_budget, denied.approved_generation),
+        (None, None),
+        "a denial records no budget and no generation"
+    );
+    for resolution in both_resolutions() {
         assert_eq!(
             catalog
-                .resolve(steward, &pending.request_id, approve, None)
+                .resolve(steward, &pending.request_id, resolution)
                 .await
                 .expect("resolve again"),
             None,
@@ -434,27 +453,45 @@ async fn a_denial_is_terminal(catalog: &dyn CatalogRegistry) {
     assert_eq!(requests_of(catalog, researcher).await, vec![denied]);
 }
 
-async fn an_approval_records_its_budget(catalog: &dyn CatalogRegistry) {
+async fn an_approval_records_its_budget_and_generation(catalog: &dyn CatalogRegistry) {
     let steward = TenantId::generate();
     let listing = published(catalog, steward).await;
 
-    // The steward's override wins over the listing's 25.
+    // The steward's override wins over the listing's 25, and the
+    // generation the decision saw is recorded with it.
     let first = request(catalog, &listing, TenantId::generate(), "").await;
+    assert_eq!(
+        first.approved_generation, None,
+        "a pending request has none"
+    );
     let approved = catalog
-        .resolve(steward, &first.request_id, true, Some(10))
+        .resolve(
+            steward,
+            &first.request_id,
+            Resolution::Approve {
+                budget_override: Some(10),
+                revocation_generation: 3,
+            },
+        )
         .await
         .expect("approve")
         .expect("the steward's pending request");
-    assert_eq!(approved.approved_budget, Some(10));
+    assert_eq!(
+        (approved.approved_budget, approved.approved_generation),
+        (Some(10), Some(3))
+    );
 
     // Without an override, the listing's included budget is recorded.
     let second = request(catalog, &listing, TenantId::generate(), "").await;
     let approved = catalog
-        .resolve(steward, &second.request_id, true, None)
+        .resolve(steward, &second.request_id, approve(None))
         .await
         .expect("approve")
         .expect("the steward's pending request");
-    assert_eq!(approved.approved_budget, Some(25));
+    assert_eq!(
+        (approved.approved_budget, approved.approved_generation),
+        (Some(25), Some(0))
+    );
     assert!(
         requests_of(catalog, steward)
             .await
@@ -479,7 +516,7 @@ async fn a_request_on_a_withdrawn_listing_can_be_denied_not_approved(
 
     assert_eq!(
         catalog
-            .resolve(steward, &pending.request_id, true, None)
+            .resolve(steward, &pending.request_id, approve(None))
             .await
             .expect("approve"),
         None,
@@ -491,11 +528,43 @@ async fn a_request_on_a_withdrawn_listing_can_be_denied_not_approved(
         "it stays pending"
     );
     let denied = catalog
-        .resolve(steward, &pending.request_id, false, None)
+        .resolve(steward, &pending.request_id, Resolution::Deny)
         .await
         .expect("deny")
         .expect("the steward's pending request");
     assert_eq!(denied.status, RequestStatus::Denied);
+}
+
+async fn get_request_finds_a_request_in_any_status(catalog: &dyn CatalogRegistry) {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let listing = published(catalog, steward).await;
+    let pending = request(catalog, &listing, researcher, "a note").await;
+    assert_eq!(
+        catalog.get_request(&pending.request_id).await.expect("get"),
+        Some(pending.clone())
+    );
+    let approved = catalog
+        .resolve(steward, &pending.request_id, approve(Some(7)))
+        .await
+        .expect("approve")
+        .expect("the steward's pending request");
+    assert_eq!(
+        catalog.get_request(&pending.request_id).await.expect("get"),
+        Some(approved),
+        "an approved request, with its budget and generation"
+    );
+    for id in [
+        fresh_id(),
+        "not-a-request-id".to_owned(),
+        pending.request_id.to_uppercase(),
+    ] {
+        assert_eq!(
+            catalog.get_request(&id).await.expect("get"),
+            None,
+            "{id} names no request"
+        );
+    }
 }
 
 async fn requests_are_visible_to_their_two_parties_only(catalog: &dyn CatalogRegistry) {

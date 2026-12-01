@@ -13,18 +13,18 @@ use platform_api::{AppState, build_app};
 use platform_config::PlatformConfig;
 use platform_core::TenantId;
 use platform_storage::{ObjectStoreVault, VaultStore};
-use platform_tenancy::{InMemoryTenantRegistry, TenantRegistry};
+use platform_tenancy::{RegistryStore, TenantRegistry};
 
 use common::{Faults, RegistryOutage, bearer, config_with_mor_secret, json_header, send_json};
 
 const SECRET: &str = "jwt-secret";
 const PADDLE_SECRET: &str = "pdl_ntfset_webhook_secret";
 
-fn build(with_billing: bool) -> (Router, Arc<dyn TenantRegistry>) {
-    build_with_vault(with_billing, Arc::new(ObjectStoreVault::new_in_memory()))
+async fn build(with_billing: bool) -> (Router, Arc<dyn TenantRegistry>) {
+    build_with_vault(with_billing, Arc::new(ObjectStoreVault::new_in_memory())).await
 }
 
-fn build_with_vault(
+async fn build_with_vault(
     with_billing: bool,
     vault: Arc<dyn VaultStore>,
 ) -> (Router, Arc<dyn TenantRegistry>) {
@@ -33,7 +33,7 @@ fn build_with_vault(
     } else {
         common::default_config()
     };
-    build_with_config(config, vault)
+    build_with_config(config, vault).await
 }
 
 /// Billing configured and the connector toggle route switched on.
@@ -46,18 +46,24 @@ fn toggles_config() -> PlatformConfig {
     .expect("config")
 }
 
-fn build_with_toggles() -> (Router, Arc<dyn TenantRegistry>) {
+async fn build_with_toggles() -> (Router, Arc<dyn TenantRegistry>) {
     build_with_config(
         toggles_config(),
         Arc::new(ObjectStoreVault::new_in_memory()),
     )
+    .await
 }
 
-fn build_with_config(
+/// The app with the binary's tenant registry: durable, in `vault`'s
+/// registry store.
+async fn build_with_config(
     config: PlatformConfig,
     vault: Arc<dyn VaultStore>,
 ) -> (Router, Arc<dyn TenantRegistry>) {
-    let registry = Arc::new(InMemoryTenantRegistry::new(default_connector_slugs()));
+    let store = RegistryStore::open(vault.clone())
+        .await
+        .expect("open the registry store");
+    let registry = Arc::new(store.tenants(default_connector_slugs()));
     build_with_registry(config, vault, registry)
 }
 
@@ -87,7 +93,7 @@ const SUBSCRIPTION_CREATED: &str = r#"{"event_id":"evt_1","event_type":"subscrip
 
 #[tokio::test]
 async fn valid_webhook_provisions_a_tenant() {
-    let (app, registry) = build(true);
+    let (app, registry) = build(true).await;
     let body = SUBSCRIPTION_CREATED.as_bytes().to_vec();
     let sig = paddle_signature(&body);
 
@@ -117,7 +123,7 @@ async fn valid_webhook_provisions_a_tenant() {
 /// malformed, and provisions nothing.
 #[tokio::test]
 async fn an_oversized_webhook_is_413_and_provisions_nothing() {
-    let (app, registry) = build(true);
+    let (app, registry) = build(true).await;
     let body = vec![b' '; platform_api::admin::MAX_WEBHOOK_BYTES + 1];
     let sig = paddle_signature(&body);
     let (status, json) = send_json(
@@ -135,7 +141,7 @@ async fn an_oversized_webhook_is_413_and_provisions_nothing() {
 
 #[tokio::test]
 async fn webhook_with_bad_signature_is_401_and_provisions_nothing() {
-    let (app, registry) = build(true);
+    let (app, registry) = build(true).await;
     let body = SUBSCRIPTION_CREATED.as_bytes().to_vec();
 
     let (status, _) = send_json(
@@ -152,7 +158,7 @@ async fn webhook_with_bad_signature_is_401_and_provisions_nothing() {
 
 #[tokio::test]
 async fn webhook_without_signature_is_401() {
-    let (app, _) = build(true);
+    let (app, _) = build(true).await;
     let (status, _) = send_json(
         &app,
         "POST",
@@ -166,7 +172,7 @@ async fn webhook_without_signature_is_401() {
 
 #[tokio::test]
 async fn webhook_without_configured_secret_fails_closed_503() {
-    let (app, _) = build(false);
+    let (app, _) = build(false).await;
     let body = SUBSCRIPTION_CREATED.as_bytes().to_vec();
     let sig = paddle_signature(&body); // signature is valid, but no secret configured
     let (status, json) = send_json(
@@ -183,7 +189,7 @@ async fn webhook_without_configured_secret_fails_closed_503() {
 
 #[tokio::test]
 async fn cancellation_webhook_suspends_the_tenant() {
-    let (app, registry) = build(true);
+    let (app, registry) = build(true).await;
 
     let create = SUBSCRIPTION_CREATED.as_bytes().to_vec();
     send_json(
@@ -254,7 +260,7 @@ async fn status_of(registry: &Arc<dyn TenantRegistry>) -> serde_json::Value {
 
 #[tokio::test]
 async fn resumed_webhook_reactivates_a_paused_tenant() {
-    let (app, registry) = build(true);
+    let (app, registry) = build(true).await;
     assert_eq!(provision_via_webhook(&app).await, StatusCode::OK);
 
     let (status, _) = send_status_event(&app, "subscription.paused", "2026-08-01T00:00:00Z").await;
@@ -270,7 +276,7 @@ async fn resumed_webhook_reactivates_a_paused_tenant() {
 
 #[tokio::test]
 async fn late_webhooks_cannot_undo_a_newer_status_change() {
-    let (app, registry) = build(true);
+    let (app, registry) = build(true).await;
     assert_eq!(provision_via_webhook(&app).await, StatusCode::OK);
     send_status_event(&app, "subscription.paused", "2026-08-02T00:00:00Z").await;
 
@@ -296,7 +302,7 @@ async fn late_webhooks_cannot_undo_a_newer_status_change() {
 
 #[tokio::test]
 async fn newer_resume_or_pause_leaves_a_canceled_tenant_canceled() {
-    let (app, registry) = build(true);
+    let (app, registry) = build(true).await;
     assert_eq!(provision_via_webhook(&app).await, StatusCode::OK);
     send_status_event(&app, "subscription.canceled", "2026-08-01T00:00:00Z").await;
 
@@ -309,7 +315,7 @@ async fn newer_resume_or_pause_leaves_a_canceled_tenant_canceled() {
 
 #[tokio::test]
 async fn webhook_without_a_valid_occurred_at_is_400_and_changes_nothing() {
-    let (app, registry) = build(true);
+    let (app, registry) = build(true).await;
     assert_eq!(provision_via_webhook(&app).await, StatusCode::OK);
 
     for occurred_at in ["", "yesterday", "2026-08-01"] {
@@ -321,7 +327,7 @@ async fn webhook_without_a_valid_occurred_at_is_400_and_changes_nothing() {
 
 #[tokio::test]
 async fn admin_endpoints_require_admin_claim() {
-    let (app, _) = build(true);
+    let (app, _) = build(true).await;
     let regular = common::token_for(SECRET, TenantId::generate());
 
     // No token → 401.
@@ -342,7 +348,7 @@ async fn admin_endpoints_require_admin_claim() {
 
 #[tokio::test]
 async fn admin_can_list_tenants_and_toggle_connectors() {
-    let (app, registry) = build_with_toggles();
+    let (app, registry) = build_with_toggles().await;
     let admin_token = common::admin_token(SECRET);
 
     // Provision one tenant via webhook.
@@ -401,12 +407,8 @@ async fn admin_can_list_tenants_and_toggle_connectors() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
-fn flaky(fail_put: bool, fail_usage: bool) -> Arc<dyn VaultStore> {
-    common::flaky_vault(Faults {
-        put: fail_put,
-        usage: fail_usage,
-        ..Faults::default()
-    })
+fn flaky(faults: Faults) -> Arc<dyn VaultStore> {
+    common::flaky_vault(faults)
 }
 
 async fn provision_via_webhook(app: &Router) -> StatusCode {
@@ -428,7 +430,14 @@ fn admin_auth() -> (&'static str, String) {
 
 #[tokio::test]
 async fn failed_usage_lookup_is_an_error_not_zero() {
-    let (app, _) = build_with_vault(true, flaky(false, true));
+    let (app, _) = build_with_vault(
+        true,
+        flaky(Faults {
+            usage: true,
+            ..Faults::default()
+        }),
+    )
+    .await;
     assert_eq!(provision_via_webhook(&app).await, StatusCode::OK);
 
     let (status, json) =
@@ -438,21 +447,8 @@ async fn failed_usage_lookup_is_an_error_not_zero() {
 }
 
 #[tokio::test]
-async fn marker_write_failure_does_not_undo_provisioning() {
-    let (app, registry) = build_with_vault(true, flaky(true, false));
-    assert_eq!(provision_via_webhook(&app).await, StatusCode::OK);
-    assert!(
-        registry
-            .get_by_subscription("sub_abc")
-            .await
-            .expect("ok")
-            .is_some()
-    );
-}
-
-#[tokio::test]
 async fn connector_toggles_are_off_by_default_and_change_nothing() {
-    let (app, _) = build(true);
+    let (app, _) = build(true).await;
     assert_eq!(provision_via_webhook(&app).await, StatusCode::OK);
     let (_, json) = send_json(&app, "GET", "/admin/tenants", &[admin_auth()], Vec::new()).await;
     let tenant = json["tenants"][0]["tenant_id"]
@@ -510,9 +506,99 @@ async fn a_tenant_registry_outage_is_502_never_404() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "json: {json}");
 }
 
+/// Tenants live in the registry store (ADR 0016), so an instance started
+/// later over the same bucket, after a restart, finds what an earlier one
+/// provisioned, with its status, and a webhook retry provisions nothing new.
+#[tokio::test]
+async fn provisioned_tenants_survive_a_restart() {
+    let bucket: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+    let tenant_id = {
+        let (app, _) = build_with_vault(true, bucket.clone()).await;
+        let body = SUBSCRIPTION_CREATED.as_bytes().to_vec();
+        let (status, json) = send_json(
+            &app,
+            "POST",
+            "/admin/webhooks/mor",
+            &[("Paddle-Signature", paddle_signature(&body))],
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "json: {json}");
+        let (status, _) =
+            send_status_event(&app, "subscription.paused", "2026-08-01T00:00:00Z").await;
+        assert_eq!(status, StatusCode::OK);
+        json["tenant_id"].clone()
+    };
+
+    let (restarted, registry) = build_with_vault(true, bucket).await;
+    assert_eq!(status_of(&registry).await, "suspended");
+    let (status, json) = send_json(
+        &restarted,
+        "GET",
+        "/admin/tenants",
+        &[admin_auth()],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "json: {json}");
+    let tenants = json["tenants"].as_array().expect("tenants");
+    assert_eq!(tenants.len(), 1, "json: {json}");
+    assert_eq!(tenants[0]["tenant_id"], tenant_id);
+    assert_eq!(tenants[0]["status"], "suspended");
+
+    // A late event is still stale against the stored change, and the
+    // webhook's retry finds the same tenant.
+    send_status_event(&restarted, "subscription.resumed", "2026-07-31T00:00:00Z").await;
+    assert_eq!(status_of(&registry).await, "suspended");
+    let body = SUBSCRIPTION_CREATED.as_bytes().to_vec();
+    let (status, json) = send_json(
+        &restarted,
+        "POST",
+        "/admin/webhooks/mor",
+        &[("Paddle-Signature", paddle_signature(&body))],
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "json: {json}");
+    assert_eq!(json["tenant_id"], tenant_id);
+}
+
+/// The registry store's bucket refusing writes: provisioning answers 502
+/// and records nothing, and reads still answer.
+#[tokio::test]
+async fn a_registry_store_that_refuses_writes_answers_502() {
+    let vault = Arc::new(common::FlakyVault::new(
+        Faults {
+            put: true,
+            ..Faults::default()
+        },
+        common::outage,
+    ));
+    // The store was made before the outage began.
+    vault
+        .seed(
+            &platform_storage::TenantPaths::registry_schema(),
+            bytes::Bytes::from_static(br#"{"schema":1}"#),
+        )
+        .await;
+    let (app, registry) = build_with_vault(true, vault).await;
+    assert_eq!(provision_via_webhook(&app).await, StatusCode::BAD_GATEWAY);
+    assert!(
+        registry
+            .get_by_subscription("sub_abc")
+            .await
+            .expect("reads answer")
+            .is_none()
+    );
+    let (status, json) =
+        send_json(&app, "GET", "/admin/tenants", &[admin_auth()], Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "json: {json}");
+    assert_eq!(json["tenants"], serde_json::json!([]));
+}
+
 #[tokio::test]
 async fn toggling_connector_for_unknown_tenant_is_404() {
-    let (app, _) = build_with_toggles();
+    let (app, _) = build_with_toggles().await;
     let (status, _) = send_json(
         &app,
         "POST",

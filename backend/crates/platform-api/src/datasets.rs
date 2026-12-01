@@ -19,7 +19,15 @@
 //! upload refusal is audited as `data.access` `denied`, a storage failure
 //! as `failed`; the stored object and the commit are audited by the writer.
 //! A listing is audited `ok`, or `denied` over its cap.
+//!
+//! A steward's uploads take turns, with each other and with changes to the
+//! steward's enrolled key ([`lock_steward`]): an upload's checks (the
+//! enrolled key's suite, the current snapshot's schema and suite) and its
+//! commit see one state, so two uploads to one dataset can never both pass
+//! the checks against the same snapshot. The turns are taken in this
+//! process; several instances would need a conditional write per dataset.
 
+use std::sync::LazyLock;
 use std::time::SystemTime;
 
 use axum::extract::rejection::BytesRejection;
@@ -43,6 +51,23 @@ use crate::extract::{Json, Path};
 use crate::{
     ApiError, AppState, AuthedTenant, LIST_READ_CONCURRENCY, MAX_LISTED_OBJECTS, enrolled_key,
 };
+
+/// Locks a steward's uploads and enrollment changes take, striped by tenant
+/// ([`lock_steward`]).
+static STEWARD_LOCKS: LazyLock<Box<[tokio::sync::Mutex<()>]>> =
+    LazyLock::new(|| (0..64).map(|_| tokio::sync::Mutex::new(())).collect());
+
+/// The lock that serializes, in this process, `steward`'s upload commits
+/// with each other and with changes to its enrolled key. An upload holds it
+/// from reading the enrollment until its commit, and enrollment while it
+/// writes the key.
+pub(crate) async fn lock_steward(steward: TenantId) -> tokio::sync::MutexGuard<'static, ()> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    steward.hash(&mut hasher);
+    let stripe = (hasher.finish() % STEWARD_LOCKS.len() as u64) as usize;
+    STEWARD_LOCKS[stripe].lock().await
+}
 
 /// The request body limit for uploads: the dataset size limit
 /// (`DATASET_MAX_MIB`) plus the most a body holds besides its object.
@@ -137,46 +162,45 @@ pub(crate) async fn put_dataset(
         audit_refusal(steward, dataset.as_str(), "denied", "suite_refused");
         return Err(ApiError::MalformedUpload("upload suite not accepted"));
     }
+    // From the enrollment read to the commit, the steward's other uploads
+    // and enrollment changes wait, so the checks and the commit see one
+    // state.
+    let _turn = lock_steward(steward).await;
     // Neither does an upload in another suite than the enrolled key's open:
     // every query would fail, and the commit would prune the snapshot that
-    // does. Without an enrollment, `commit_upload` compares with the current
-    // snapshot's suite instead. In
+    // does. `commit_upload` refuses it, and without an enrollment compares
+    // with the current snapshot's suite instead. In
     // development an HPK1 upload also needs a test key provider
     // (`DevKeyProvider`, `MultiTenantDevKeyProvider`) to open: development
     // key release (`key_release.rs`, `stand_in.rs`) is HPK2-only.
     let enrolled = enrolled_suite(&state, steward).await.inspect_err(|_| {
         audit_refusal(steward, dataset.as_str(), "failed", "enrollment_unreadable");
     })?;
-    if enrolled.is_some_and(|suite| suite != upload.suite) {
-        security_audit_event(
-            AuditKind::SuiteRefused,
-            Some(steward),
-            "denied",
-            "refused an upload sealed in a suite other than the enrolled key's",
-        );
-        audit_refusal(
-            steward,
-            dataset.as_str(),
-            "denied",
-            "enrolled_suite_mismatch",
-        );
-        return Err(ApiError::MalformedUpload(
-            "upload suite does not match the enrolled key",
-        ));
-    }
 
     let report = upload::commit_upload(
         &*state.vault,
         steward,
         &dataset,
         upload,
-        enrolled.is_some(),
+        enrolled,
         SystemTime::now(),
     )
     .await
     .map_err(|err| {
         let reason = err.reason();
         let (outcome, refusal) = match err {
+            UploadCommitError::EnrolledSuiteMismatch => {
+                security_audit_event(
+                    AuditKind::SuiteRefused,
+                    Some(steward),
+                    "denied",
+                    "refused an upload sealed in a suite other than the enrolled key's",
+                );
+                (
+                    "denied",
+                    ApiError::MalformedUpload("upload suite does not match the enrolled key"),
+                )
+            }
             UploadCommitError::NotUploadDataset => ("denied", ApiError::NotFound),
             UploadCommitError::VersionAhead => (
                 "denied",

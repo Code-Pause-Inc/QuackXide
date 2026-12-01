@@ -36,12 +36,14 @@ use platform_core::{
 use platform_crypto::{EnvelopeSuite, SuitePolicy, TenantKeypair, TenantPublicKey};
 use platform_enclave::{AttestationProvider, DevAttestation};
 use platform_storage::{
-    ObjectStoreVault, StorageError, StorageUsage, TenantPaths, VaultEntry, VaultPath, VaultStore,
+    ObjectStoreVault, ObjectVersion, StorageError, StorageUsage, TenantPaths, VaultEntry,
+    VaultPath, VaultStore, VersionedObject,
 };
 use platform_tenancy::{
     AccessRequest, BudgetError, BudgetLedger, BudgetState, CatalogError, CatalogRegistry,
-    DatasetGrant, DatasetListing, GrantOutcome, GrantRegistry, ListingDetails, StatusOutcome,
-    TenancyError, TenantRecord, TenantRegistry, TenantStatus,
+    DatasetGrant, DatasetListing, GrantOutcome, GrantRegistry, ListingDetails, Opened,
+    Reactivation, RegistryStore, Resolution, StatusOutcome, TenancyError, TenantRecord,
+    TenantRegistry, TenantStatus, ToppedUp,
 };
 use quackxide_engine::{EngineSettings, QueryLimits};
 use sha2::Sha256;
@@ -638,8 +640,9 @@ pub fn upload_research_app_with_config(
 
 // ── Fault injection ──
 
-/// Which vault operations a [`FlakyVault`] fails. `put` covers both `put`
-/// and `put_if_absent`.
+/// Which vault operations a [`FlakyVault`] fails. `put` covers `put`,
+/// `put_if_absent` and `put_if_unchanged`, and `get` covers `get` and
+/// `get_versioned`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Faults {
     pub put: bool,
@@ -706,9 +709,22 @@ impl VaultStore for FlakyVault {
         self.check(self.faults.put)?;
         self.inner.put_if_absent(path, ciphertext).await
     }
+    async fn put_if_unchanged(
+        &self,
+        path: &VaultPath,
+        bytes: Bytes,
+        version: &ObjectVersion,
+    ) -> Result<(), StorageError> {
+        self.check(self.faults.put)?;
+        self.inner.put_if_unchanged(path, bytes, version).await
+    }
     async fn get(&self, path: &VaultPath) -> Result<Bytes, StorageError> {
         self.check(self.faults.get)?;
         self.inner.get(path).await
+    }
+    async fn get_versioned(&self, path: &VaultPath) -> Result<VersionedObject, StorageError> {
+        self.check(self.faults.get)?;
+        self.inner.get_versioned(path).await
     }
     async fn delete(&self, path: &VaultPath) -> Result<(), StorageError> {
         self.check(self.faults.delete)?;
@@ -725,6 +741,170 @@ impl VaultStore for FlakyVault {
     async fn usage(&self, prefix: &VaultPath) -> Result<StorageUsage, StorageError> {
         self.check(self.faults.usage)?;
         self.inner.usage(prefix).await
+    }
+}
+
+/// An in-memory vault for the registry store whose writes under one path
+/// prefix fail, as an outage, a chosen number of times: a partial failure
+/// partway through a grant path, on the durable stores.
+pub struct RegistryFaults {
+    inner: ObjectStoreVault,
+    fault: std::sync::Mutex<Option<(&'static str, usize)>>,
+}
+
+impl Default for RegistryFaults {
+    fn default() -> Self {
+        Self {
+            inner: ObjectStoreVault::new_in_memory(),
+            fault: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+/// Where the grant registry keeps grant records.
+pub const GRANT_RECORDS: &str = "control/registry/grants/";
+/// Where the budget ledger keeps entries.
+pub const BUDGET_ENTRIES: &str = "control/registry/budgets/";
+
+impl RegistryFaults {
+    /// Fail the next `count` writes to paths under `prefix`, such as
+    /// [`BUDGET_ENTRIES`].
+    pub fn fail_writes(&self, prefix: &'static str, count: usize) {
+        *self.fault.lock().expect("fault") = Some((prefix, count));
+    }
+
+    fn check(&self, path: &VaultPath) -> Result<(), StorageError> {
+        let mut fault = self.fault.lock().expect("fault");
+        if let Some((prefix, left)) = fault.as_mut()
+            && *left > 0
+            && path.as_str().starts_with(*prefix)
+        {
+            *left -= 1;
+            return Err(outage());
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl VaultStore for RegistryFaults {
+    async fn put(&self, path: &VaultPath, bytes: Bytes) -> Result<(), StorageError> {
+        self.check(path)?;
+        self.inner.put(path, bytes).await
+    }
+    async fn put_if_absent(&self, path: &VaultPath, bytes: Bytes) -> Result<(), StorageError> {
+        self.check(path)?;
+        self.inner.put_if_absent(path, bytes).await
+    }
+    async fn put_if_unchanged(
+        &self,
+        path: &VaultPath,
+        bytes: Bytes,
+        version: &ObjectVersion,
+    ) -> Result<(), StorageError> {
+        self.check(path)?;
+        self.inner.put_if_unchanged(path, bytes, version).await
+    }
+    async fn get(&self, path: &VaultPath) -> Result<Bytes, StorageError> {
+        self.inner.get(path).await
+    }
+    async fn get_versioned(&self, path: &VaultPath) -> Result<VersionedObject, StorageError> {
+        self.inner.get_versioned(path).await
+    }
+    async fn delete(&self, path: &VaultPath) -> Result<(), StorageError> {
+        self.check(path)?;
+        self.inner.delete(path).await
+    }
+    async fn list(&self, prefix: &VaultPath) -> Result<Vec<VaultPath>, StorageError> {
+        self.inner.list(prefix).await
+    }
+    async fn list_entries(&self, prefix: &VaultPath) -> Result<Vec<VaultEntry>, StorageError> {
+        self.inner.list_entries(prefix).await
+    }
+    async fn usage(&self, prefix: &VaultPath) -> Result<StorageUsage, StorageError> {
+        self.inner.usage(prefix).await
+    }
+}
+
+/// The research stores of one instance over the registry store in
+/// `bucket`, as the binary builds them.
+pub async fn durable_stores(bucket: Arc<dyn VaultStore>) -> ResearchStores {
+    let store = RegistryStore::open(bucket)
+        .await
+        .expect("open the registry store");
+    ResearchStores::in_registry_store(&store)
+}
+
+/// A catalog whose next approval, once recorded, is followed at once by a
+/// revoke of the approved researcher's grant through `revoker`, another
+/// instance's grant registry: a revoke that lands between an approval's
+/// decision and its re-activation. The rest is `inner`.
+pub struct RevokeAfterDecision {
+    pub inner: Arc<dyn CatalogRegistry>,
+    pub revoker: Arc<dyn GrantRegistry>,
+    pub armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl CatalogRegistry for RevokeAfterDecision {
+    async fn publish(
+        &self,
+        steward: TenantId,
+        connector: &str,
+        details: ListingDetails,
+    ) -> Result<DatasetListing, TenancyError> {
+        self.inner.publish(steward, connector, details).await
+    }
+    async fn unpublish(
+        &self,
+        steward: TenantId,
+        listing_id: &str,
+    ) -> Result<Option<DatasetListing>, TenancyError> {
+        self.inner.unpublish(steward, listing_id).await
+    }
+    async fn list_published(&self) -> Result<Vec<DatasetListing>, TenancyError> {
+        self.inner.list_published().await
+    }
+    async fn get_listing(&self, listing_id: &str) -> Result<Option<DatasetListing>, TenancyError> {
+        self.inner.get_listing(listing_id).await
+    }
+    async fn request_access(
+        &self,
+        listing_id: &str,
+        researcher: TenantId,
+        note: &str,
+    ) -> Result<AccessRequest, CatalogError> {
+        self.inner
+            .request_access(listing_id, researcher, note)
+            .await
+    }
+    async fn list_requests_for(
+        &self,
+        tenant: TenantId,
+    ) -> Result<Vec<AccessRequest>, TenancyError> {
+        self.inner.list_requests_for(tenant).await
+    }
+    async fn get_request(&self, request_id: &str) -> Result<Option<AccessRequest>, TenancyError> {
+        self.inner.get_request(request_id).await
+    }
+    async fn resolve(
+        &self,
+        steward: TenantId,
+        request_id: &str,
+        resolution: Resolution,
+    ) -> Result<Option<AccessRequest>, TenancyError> {
+        let resolved = self.inner.resolve(steward, request_id, resolution).await?;
+        if let Some(request) = &resolved
+            && matches!(resolution, Resolution::Approve { .. })
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            && let Some(grant) = self
+                .revoker
+                .find(steward, request.researcher_tenant, &request.connector)
+                .await?
+        {
+            self.revoker.revoke(steward, &grant.grant_id).await?;
+        }
+        Ok(resolved)
     }
 }
 
@@ -792,6 +972,25 @@ impl GrantRegistry for RegistryOutage {
     ) -> Result<GrantOutcome, TenancyError> {
         Err(TenancyError::Unavailable)
     }
+    async fn reactivate_if(
+        &self,
+        _: TenantId,
+        _: &str,
+        _: u64,
+    ) -> Result<Option<Reactivation>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn find(
+        &self,
+        _: TenantId,
+        _: TenantId,
+        _: &str,
+    ) -> Result<Option<DatasetGrant>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn get(&self, _: &str) -> Result<Option<DatasetGrant>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
     async fn find_active(
         &self,
         _: TenantId,
@@ -810,16 +1009,16 @@ impl GrantRegistry for RegistryOutage {
 
 #[async_trait]
 impl BudgetLedger for RegistryOutage {
-    async fn open(&self, _: &str, _: u64) -> Result<BudgetState, TenancyError> {
+    async fn open(&self, _: &str, _: u64) -> Result<Opened, TenancyError> {
         Err(TenancyError::Unavailable)
     }
     async fn charge(&self, _: &str, _: u64) -> Result<BudgetState, BudgetError> {
         Err(BudgetError::Unavailable)
     }
-    async fn top_up(&self, _: &str, _: u64) -> Result<BudgetState, BudgetError> {
+    async fn top_up(&self, _: &str, _: u64) -> Result<ToppedUp, BudgetError> {
         Err(BudgetError::Unavailable)
     }
-    async fn top_up_once(&self, _: &str, _: &str, _: u64) -> Result<BudgetState, BudgetError> {
+    async fn top_up_once(&self, _: &str, _: &str, _: u64) -> Result<ToppedUp, BudgetError> {
         Err(BudgetError::Unavailable)
     }
     async fn state(&self, _: &str) -> Result<Option<BudgetState>, TenancyError> {
@@ -861,12 +1060,14 @@ impl CatalogRegistry for RegistryOutage {
     async fn list_requests_for(&self, _: TenantId) -> Result<Vec<AccessRequest>, TenancyError> {
         Err(TenancyError::Unavailable)
     }
+    async fn get_request(&self, _: &str) -> Result<Option<AccessRequest>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
     async fn resolve(
         &self,
         _: TenantId,
         _: &str,
-        _: bool,
-        _: Option<u64>,
+        _: Resolution,
     ) -> Result<Option<AccessRequest>, TenancyError> {
         Err(TenancyError::Unavailable)
     }
