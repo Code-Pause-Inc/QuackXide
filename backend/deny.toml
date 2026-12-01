@@ -16,32 +16,18 @@ ignore = [
     # ADR 0001 retires RS256 for platform tokens, ADR 0006 decides its
     # removal and P37 builds it.
     { id = "RUSTSEC-2023-0071", reason = "production only verifies RS256 with public keys; RSA signing only in the dev-only attestation simulator, never shipped; platform RS256 retired by ADR 0001, removal per ADR 0006" },
-    # quick-xml DoS (fixed in >= 0.41.0): parsed only from the operator's
-    # object-store XML responses (via object_store 0.13, pinned by DataFusion
-    # 55 to quick-xml 0.39). Revisit when object_store moves to quick-xml 0.41+.
-    { id = "RUSTSEC-2026-0194", reason = "object-store XML only; object_store 0.13 pins quick-xml 0.39 (< 0.41.0)" },
-    { id = "RUSTSEC-2026-0195", reason = "object-store XML only; object_store 0.13 pins quick-xml 0.39 (< 0.41.0)" },
-    # zstd and zstd-safe (fixed in zstd >= 0.14.3, zstd-safe >= 8.2.0):
-    # arrow, parquet and DataFusion 55 pin zstd 0.13. arrow-ipc and parquet
-    # use the bulk API and async-compression drives zstd-safe directly, never
-    # the `with_context` stream constructors (0391); zstd and zstd-safe build
-    # with only `std`, without `seekable` (0398) or `legacy` (0403). Revisit
-    # when arrow and parquet move to zstd 0.14.
-    { id = "RUSTSEC-2026-0391", reason = "no zstd with_context streams; DataFusion 55 pins zstd 0.13" },
-    { id = "RUSTSEC-2026-0398", reason = "zstd-safe seekable feature not enabled; DataFusion 55 pins zstd 0.13" },
-    { id = "RUSTSEC-2026-0403", reason = "zstd legacy feature not enabled; DataFusion 55 pins zstd 0.13" },
     # chrono, chrono-tz and humantime (unmaintained, all versions, no fixed
     # release): a maintenance notice, not a vulnerability. arrow, parquet,
-    # DataFusion 55 and object_store 0.13 depend on chrono; chrono-tz comes
+    # DataFusion 56 and object_store 0.14 depend on chrono; chrono-tz comes
     # in through arrow-array and DataFusion, humantime through object_store;
     # platform-api, -billing, -connectors, -storage and -tenancy use chrono
     # for timestamps. A vulnerability in any of them would be a new advisory
     # and still fail this check. Revisit when arrow, DataFusion and
     # object_store move off chrono (the advisory suggests jiff or time); the
     # workspace crates can move with them.
-    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained, no vulnerability; object_store 0.13 depends on it" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; arrow, DataFusion 55 and object_store 0.13 depend on it" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no vulnerability; arrow-array 59 and DataFusion 55 depend on it" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained, no vulnerability; object_store 0.14 depends on it" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; arrow, DataFusion 56 and object_store 0.14 depend on it" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no vulnerability; arrow-array 60 and DataFusion 56 depend on it" },
 ]
 
 [licenses]
@@ -67,6 +53,13 @@ allow = [
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+# The backend keeps one crypto provider, ring (ADR 0005, ADR 0017).
+# object_store's `gcp` feature and reqwest 0.13's `rustls` feature bring
+# AWS-LC instead.
+deny = [
+    { crate = "aws-lc-rs", reason = "a second crypto provider beside ring (ADR 0005, ADR 0017)", use-instead = "ring" },
+    { crate = "aws-lc-sys", reason = "a second crypto provider beside ring (ADR 0005, ADR 0017)", use-instead = "ring" },
+]
 
 [sources]
 unknown-registry = "deny"

@@ -18,7 +18,13 @@ async-trait.workspace = true
 chrono.workspace = true
 bytes.workspace = true
 futures.workspace = true
-object_store.workspace = true
+# GCS over object_store's reqwest 0.13 transport, signing with ring. Its `gcp`
+# feature would add aws-lc-rs, a second crypto provider; the backend keeps
+# one (ADR 0005, ADR 0017). The `reqwest` feature compiles only with a TLS
+# feature on reqwest, which `object-store-tls` supplies, so both stay here.
+object_store = { workspace = true, features = ["gcp-base", "reqwest", "ring"] }
+object-store-tls.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

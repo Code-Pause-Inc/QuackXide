@@ -584,6 +584,15 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+* DataFusion 56, `arrow` and `parquet` 60 and `object_store` 0.14 (P69,
+  ADR 0017), in `backend/Cargo.lock` and `backend/fuzz/Cargo.lock`.
+  `quick-xml` 0.41 and `zstd` 0.14 fix RUSTSEC-2026-0194 and -0195 and
+  RUSTSEC-2026-0391, -0398 and -0403, so `backend/deny.toml` no longer
+  ignores them. The GCS client keeps ring, the backend's one crypto
+  provider (`object_store`'s `gcp` feature would add aws-lc-rs, which
+  `backend/deny.toml` now bans), and trusts only the system's CA
+  certificates. The disclosure gate and its tests are unchanged;
+  `timezone`, the one new default function, is refused in gated queries.
 * Configuration can no longer turn cohort suppression off (P54, #173).
   `RESEARCH_MIN_COHORT_SIZE` has a compiled floor,
   `platform_config::MIN_COHORT_FLOOR`: 11 in release builds and 2 in `dev`
