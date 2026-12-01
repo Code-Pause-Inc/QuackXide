@@ -343,7 +343,8 @@ production release (details in `docs/PROJECT_SCOPE.md`):
   simulated TEE's stand-in (`KeyReleaseRelyingParty`, `AttestedKeyProvider`,
   `bin/key-release`), with once-per-query key sessions and zeroize-on-drop,
   is implemented and built only with the `dev` feature.
-* **Durability** — registries are in-memory behind traits.
+* **Durability** — registries are in-memory behind traits. Their durable
+  store, versioned records in the vault bucket (ADR 0016), remains.
 * **Encrypted results** — results leave as JSON over TLS. The enclave's
   seal to the researcher's enrolled key, its signature and the recipient-key
   check are built (`platform_api::sealed`, ADR 0010) but not yet wired into

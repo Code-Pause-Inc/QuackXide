@@ -38,6 +38,11 @@ use platform_enclave::{AttestationProvider, DevAttestation};
 use platform_storage::{
     ObjectStoreVault, StorageError, StorageUsage, TenantPaths, VaultEntry, VaultPath, VaultStore,
 };
+use platform_tenancy::{
+    AccessRequest, BudgetError, BudgetLedger, BudgetState, CatalogError, CatalogRegistry,
+    DatasetGrant, DatasetListing, GrantOutcome, GrantRegistry, ListingDetails, StatusOutcome,
+    TenancyError, TenantRecord, TenantRegistry, TenantStatus,
+};
 use quackxide_engine::{EngineSettings, QueryLimits};
 use sha2::Sha256;
 use tower::ServiceExt;
@@ -338,6 +343,37 @@ pub async fn research_app_for(
         require_attestation,
     );
 
+    build_app(AppState {
+        research: Some(research),
+        query: Some(Arc::new(service)),
+        ..app_state(secret, vault)
+    })
+}
+
+/// An app where `steward` has a sealed `health` dataset, on the simulated
+/// TEE, with `stores` in place of the in-memory research stores (k=5,
+/// default budget 100), so a test can make registry calls fail.
+pub async fn research_app_with_stores(
+    secret: &str,
+    steward: TenantId,
+    steward_keypair: TenantKeypair,
+    stores: ResearchStores,
+) -> Router {
+    let connector = ConnectorSlug::new("health").expect("slug");
+    let cohorts = cohorts_parquet();
+    let mut stack = DevResearchStack::new();
+    stack
+        .commit_snapshot(steward, steward_keypair, &connector, "cohorts", &cohorts)
+        .await
+        .expect("commit");
+    let vault = stack.vault();
+    let settings = EngineSettings {
+        zk: ZkMode::Disabled, // research mode forces ZK on regardless
+        max_concurrent_queries: 4,
+        limits: QueryLimits::default(),
+    };
+    let research = Arc::new(ResearchService::new(stores, vault.clone(), 5, 100));
+    let service = stack.query_service(settings, research.clone());
     build_app(AppState {
         research: Some(research),
         query: Some(Arc::new(service)),
@@ -689,6 +725,150 @@ impl VaultStore for FlakyVault {
     async fn usage(&self, prefix: &VaultPath) -> Result<StorageUsage, StorageError> {
         self.check(self.faults.usage)?;
         self.inner.usage(prefix).await
+    }
+}
+
+/// A registry store that is down: every call of every registry trait fails
+/// with its error type's `Unavailable` variant, as a durable backend's
+/// calls do when its store cannot be reached (ADR 0016).
+pub struct RegistryOutage;
+
+/// [`RegistryOutage`] as each research store.
+pub fn research_outage() -> ResearchStores {
+    ResearchStores {
+        grants: Arc::new(RegistryOutage),
+        budgets: Arc::new(RegistryOutage),
+        catalog: Arc::new(RegistryOutage),
+    }
+}
+
+#[async_trait]
+impl TenantRegistry for RegistryOutage {
+    async fn provision(&self, _: &str, _: &str, _: &str) -> Result<TenantRecord, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn get(&self, _: TenantId) -> Result<Option<TenantRecord>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn get_by_subscription(&self, _: &str) -> Result<Option<TenantRecord>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn list(&self) -> Result<Vec<TenantRecord>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn set_status(
+        &self,
+        _: &str,
+        _: TenantStatus,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<StatusOutcome>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn set_connector(
+        &self,
+        _: TenantId,
+        _: &str,
+        _: bool,
+    ) -> Result<TenantRecord, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+}
+
+#[async_trait]
+impl GrantRegistry for RegistryOutage {
+    async fn create(
+        &self,
+        _: TenantId,
+        _: TenantId,
+        _: &str,
+    ) -> Result<DatasetGrant, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn create_unless_revoked(
+        &self,
+        _: TenantId,
+        _: TenantId,
+        _: &str,
+    ) -> Result<GrantOutcome, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn find_active(
+        &self,
+        _: TenantId,
+        _: TenantId,
+        _: &str,
+    ) -> Result<Option<DatasetGrant>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn revoke(&self, _: TenantId, _: &str) -> Result<Option<DatasetGrant>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn list_for(&self, _: TenantId) -> Result<Vec<DatasetGrant>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+}
+
+#[async_trait]
+impl BudgetLedger for RegistryOutage {
+    async fn open(&self, _: &str, _: u64) -> Result<BudgetState, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn charge(&self, _: &str, _: u64) -> Result<BudgetState, BudgetError> {
+        Err(BudgetError::Unavailable)
+    }
+    async fn top_up(&self, _: &str, _: u64) -> Result<BudgetState, BudgetError> {
+        Err(BudgetError::Unavailable)
+    }
+    async fn top_up_once(&self, _: &str, _: &str, _: u64) -> Result<BudgetState, BudgetError> {
+        Err(BudgetError::Unavailable)
+    }
+    async fn state(&self, _: &str) -> Result<Option<BudgetState>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+}
+
+#[async_trait]
+impl CatalogRegistry for RegistryOutage {
+    async fn publish(
+        &self,
+        _: TenantId,
+        _: &str,
+        _: ListingDetails,
+    ) -> Result<DatasetListing, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn unpublish(
+        &self,
+        _: TenantId,
+        _: &str,
+    ) -> Result<Option<DatasetListing>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn list_published(&self) -> Result<Vec<DatasetListing>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn get_listing(&self, _: &str) -> Result<Option<DatasetListing>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn request_access(
+        &self,
+        _: &str,
+        _: TenantId,
+        _: &str,
+    ) -> Result<AccessRequest, CatalogError> {
+        Err(CatalogError::Unavailable)
+    }
+    async fn list_requests_for(&self, _: TenantId) -> Result<Vec<AccessRequest>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn resolve(
+        &self,
+        _: TenantId,
+        _: &str,
+        _: bool,
+        _: Option<u64>,
+    ) -> Result<Option<AccessRequest>, TenancyError> {
+        Err(TenancyError::Unavailable)
     }
 }
 

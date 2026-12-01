@@ -1,0 +1,361 @@
+//! [`GrantRegistry`] checks.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, FixedOffset};
+use platform_core::TenantId;
+
+use super::{RACERS, fresh_id, race, require_multi_thread};
+use crate::{DatasetGrant, GrantOutcome, GrantRegistry};
+
+/// The [`GrantRegistry`] checks.
+pub async fn grant_registry_conformance(registry: Arc<dyn GrantRegistry>) {
+    require_multi_thread("grant registry");
+    a_grant_covers_one_steward_researcher_and_dataset(&*registry).await;
+    create_is_idempotent_and_a_re_grant_un_revokes(&*registry).await;
+    create_unless_revoked_creates_once(&*registry).await;
+    create_unless_revoked_never_un_revokes(&*registry).await;
+    concurrent_creates_of_one_grant_make_one_grant(&registry).await;
+    only_the_steward_revokes_and_others_learn_nothing(&*registry).await;
+    a_revoke_records_its_time_and_a_re_grant_keeps_it(&*registry).await;
+    revoking_a_revoked_grant_records_the_later_time(&*registry).await;
+    list_for_shows_both_parties_and_no_one_else(&*registry).await;
+}
+
+/// A steward and a researcher new to the registry.
+fn parties() -> (TenantId, TenantId) {
+    (TenantId::generate(), TenantId::generate())
+}
+
+fn time(iso: Option<&str>) -> DateTime<FixedOffset> {
+    let iso = iso.expect("a revoke records its time");
+    DateTime::parse_from_rfc3339(iso).expect("an RFC 3339 time")
+}
+
+async fn listed(registry: &dyn GrantRegistry, tenant: TenantId) -> Vec<DatasetGrant> {
+    registry.list_for(tenant).await.expect("list")
+}
+
+async fn a_grant_covers_one_steward_researcher_and_dataset(registry: &dyn GrantRegistry) {
+    let (steward, researcher) = parties();
+    let grant = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("create");
+    assert_eq!(
+        (grant.steward_tenant, grant.researcher_tenant),
+        (steward, researcher)
+    );
+    assert_eq!(grant.connector, "health");
+    assert!(!grant.revoked, "a new grant is active");
+    assert_eq!(grant.revoked_at_iso, None);
+
+    let find = |researcher, steward, dataset| registry.find_active(researcher, steward, dataset);
+    assert_eq!(
+        find(researcher, steward, "health").await.expect("find"),
+        Some(grant.clone())
+    );
+    // The steward is not thereby a researcher; nor does the grant cover
+    // another dataset, another steward's dataset of the same slug, or
+    // another researcher.
+    for (who, whose, dataset) in [
+        (steward, researcher, "health"),
+        (researcher, steward, "odoo"),
+        (researcher, TenantId::generate(), "health"),
+        (TenantId::generate(), steward, "health"),
+    ] {
+        assert_eq!(
+            find(who, whose, dataset).await.expect("find"),
+            None,
+            "a grant covers only its own steward, researcher and dataset"
+        );
+    }
+
+    registry
+        .revoke(steward, &grant.grant_id)
+        .await
+        .expect("revoke")
+        .expect("the steward's grant");
+    assert_eq!(
+        find(researcher, steward, "health").await.expect("find"),
+        None,
+        "a revoked grant is not active"
+    );
+}
+
+async fn create_is_idempotent_and_a_re_grant_un_revokes(registry: &dyn GrantRegistry) {
+    let (steward, researcher) = parties();
+    let first = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("create");
+    let again = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("create again");
+    assert_eq!(
+        again, first,
+        "creating an active grant returns it unchanged"
+    );
+
+    registry
+        .revoke(steward, &first.grant_id)
+        .await
+        .expect("revoke")
+        .expect("the steward's grant");
+    let regranted = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("re-grant");
+    assert_eq!(regranted.grant_id, first.grant_id, "the same grant");
+    assert!(!regranted.revoked, "a re-grant un-revokes");
+    assert_eq!(
+        registry
+            .find_active(researcher, steward, "health")
+            .await
+            .expect("find")
+            .map(|g| g.grant_id),
+        Some(first.grant_id)
+    );
+    assert_eq!(listed(registry, steward).await.len(), 1, "no second grant");
+}
+
+async fn create_unless_revoked_creates_once(registry: &dyn GrantRegistry) {
+    let (steward, researcher) = parties();
+    let GrantOutcome::Active(first) = registry
+        .create_unless_revoked(steward, researcher, "health")
+        .await
+        .expect("create")
+    else {
+        panic!("no grant existed, so none can be revoked");
+    };
+    assert!(!first.revoked);
+    assert_eq!(
+        registry
+            .find_active(researcher, steward, "health")
+            .await
+            .expect("find"),
+        Some(first.clone())
+    );
+
+    let GrantOutcome::Active(again) = registry
+        .create_unless_revoked(steward, researcher, "health")
+        .await
+        .expect("create again")
+    else {
+        panic!("an active grant was reported revoked");
+    };
+    assert_eq!(again, first, "an active grant comes back unchanged");
+    assert_eq!(listed(registry, steward).await.len(), 1, "nothing is added");
+}
+
+async fn create_unless_revoked_never_un_revokes(registry: &dyn GrantRegistry) {
+    let (steward, researcher) = parties();
+    let grant = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("create");
+    let revoked = registry
+        .revoke(steward, &grant.grant_id)
+        .await
+        .expect("revoke")
+        .expect("the steward's grant");
+
+    let GrantOutcome::Revoked(found) = registry
+        .create_unless_revoked(steward, researcher, "health")
+        .await
+        .expect("create unless revoked")
+    else {
+        panic!("a revoked grant was re-activated");
+    };
+    assert_eq!(found, revoked, "the revoked grant comes back unchanged");
+    assert_eq!(
+        registry
+            .find_active(researcher, steward, "health")
+            .await
+            .expect("find"),
+        None
+    );
+    assert_eq!(
+        listed(registry, steward).await.len(),
+        1,
+        "no fresh grant beside the revoked one"
+    );
+
+    // An explicit re-grant still re-activates the same grant.
+    let regranted = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("re-grant");
+    assert_eq!(regranted.grant_id, grant.grant_id);
+    assert!(!regranted.revoked);
+}
+
+async fn concurrent_creates_of_one_grant_make_one_grant(registry: &Arc<dyn GrantRegistry>) {
+    let (steward, researcher) = parties();
+    // Half create, half create_unless_revoked: both insert if absent.
+    let created = race(RACERS, |i| {
+        let registry = Arc::clone(registry);
+        async move {
+            if i % 2 == 0 {
+                registry.create(steward, researcher, "health").await
+            } else {
+                match registry
+                    .create_unless_revoked(steward, researcher, "health")
+                    .await?
+                {
+                    GrantOutcome::Active(grant) => Ok(grant),
+                    GrantOutcome::Revoked(grant) => panic!("never revoked: {grant:?}"),
+                }
+            }
+        }
+    })
+    .await;
+    let ids: HashSet<String> = created
+        .into_iter()
+        .map(|g| g.expect("racing create").grant_id)
+        .collect();
+    assert_eq!(ids.len(), 1, "every racing create returns one grant");
+    let grant_id = ids.into_iter().next().expect("one id");
+    assert_eq!(listed(&**registry, steward).await.len(), 1, "one grant");
+
+    registry
+        .revoke(steward, &grant_id)
+        .await
+        .expect("revoke")
+        .expect("the steward's grant");
+    let checked = race(RACERS, |_| {
+        let registry = Arc::clone(registry);
+        async move {
+            registry
+                .create_unless_revoked(steward, researcher, "health")
+                .await
+        }
+    })
+    .await;
+    for outcome in checked {
+        match outcome.expect("racing check") {
+            GrantOutcome::Revoked(grant) => assert_eq!(grant.grant_id, grant_id),
+            GrantOutcome::Active(grant) => panic!("a racing check un-revoked {grant:?}"),
+        }
+    }
+    assert_eq!(
+        registry
+            .find_active(researcher, steward, "health")
+            .await
+            .expect("find"),
+        None,
+        "the grant stays revoked"
+    );
+    assert_eq!(
+        listed(&**registry, steward).await.len(),
+        1,
+        "still one grant"
+    );
+}
+
+async fn only_the_steward_revokes_and_others_learn_nothing(registry: &dyn GrantRegistry) {
+    let (steward, researcher) = parties();
+    let grant = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("create");
+
+    // The grant's researcher, another tenant, and any id that names no
+    // grant: the same `None`, and the grant is untouched.
+    for (who, id) in [
+        (researcher, grant.grant_id.clone()),
+        (TenantId::generate(), grant.grant_id.clone()),
+        (steward, fresh_id()),
+        (steward, "not-a-grant-id".to_owned()),
+    ] {
+        assert_eq!(
+            registry.revoke(who, &id).await.expect("revoke"),
+            None,
+            "not yours and unknown look the same"
+        );
+    }
+    assert_eq!(
+        registry
+            .find_active(researcher, steward, "health")
+            .await
+            .expect("find"),
+        Some(grant),
+        "the grant is still active and unchanged"
+    );
+}
+
+async fn a_revoke_records_its_time_and_a_re_grant_keeps_it(registry: &dyn GrantRegistry) {
+    let (steward, researcher) = parties();
+    let grant = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("create");
+    let revoked = registry
+        .revoke(steward, &grant.grant_id)
+        .await
+        .expect("revoke")
+        .expect("the steward's grant");
+    assert!(revoked.revoked);
+    let revoked_at = time(revoked.revoked_at_iso.as_deref());
+
+    let regranted = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("re-grant");
+    assert!(!regranted.revoked);
+    assert_eq!(
+        time(regranted.revoked_at_iso.as_deref()),
+        revoked_at,
+        "re-activation keeps the revoke time"
+    );
+}
+
+async fn revoking_a_revoked_grant_records_the_later_time(registry: &dyn GrantRegistry) {
+    let (steward, researcher) = parties();
+    let grant = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("create");
+    let first = registry
+        .revoke(steward, &grant.grant_id)
+        .await
+        .expect("revoke")
+        .expect("the steward's grant");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let second = registry
+        .revoke(steward, &grant.grant_id)
+        .await
+        .expect("revoke again")
+        .expect("still the steward's grant");
+    assert!(second.revoked);
+    assert!(
+        time(second.revoked_at_iso.as_deref()) > time(first.revoked_at_iso.as_deref()),
+        "a second revoke records its own, later time"
+    );
+}
+
+async fn list_for_shows_both_parties_and_no_one_else(registry: &dyn GrantRegistry) {
+    let (steward, researcher) = parties();
+    let grant = registry
+        .create(steward, researcher, "health")
+        .await
+        .expect("create");
+    assert_eq!(listed(registry, steward).await, vec![grant.clone()]);
+    assert_eq!(listed(registry, researcher).await, vec![grant.clone()]);
+    assert!(listed(registry, TenantId::generate()).await.is_empty());
+
+    let revoked = registry
+        .revoke(steward, &grant.grant_id)
+        .await
+        .expect("revoke")
+        .expect("the steward's grant");
+    assert_eq!(
+        listed(registry, steward).await,
+        vec![revoked.clone()],
+        "a revoked grant stays its steward's"
+    );
+    assert_eq!(listed(registry, researcher).await, vec![revoked]);
+}

@@ -31,7 +31,7 @@ use platform_tenancy::{
 };
 use quackxide_engine::{EngineSettings, QueryLimits};
 
-use common::{assert_event, call, dev_attestation, grant_body, post};
+use common::{RegistryOutage, assert_event, call, dev_attestation, grant_body, post};
 
 const SECRET: &str = "research-itest-secret";
 
@@ -2032,11 +2032,102 @@ async fn cannot_reset_budget_spend_by_regranting() {
     assert_eq!(body["budget_remaining"], 100);
 }
 
+// ── Registry outages ──
+
+/// The grant and budget routes, as `(method, uri, body)`, for `grant_id`.
+fn grant_routes(grant_id: &str) -> [(&'static str, String, Option<&'static str>); 4] {
+    [
+        ("GET", "/api/v1/grants".to_owned(), None),
+        ("DELETE", format!("/api/v1/grants/{grant_id}"), None),
+        ("GET", format!("/api/v1/grants/{grant_id}/budget"), None),
+        (
+            "POST",
+            format!("/api/v1/grants/{grant_id}/budget"),
+            Some(r#"{"additional":5}"#),
+        ),
+    ]
+}
+
+/// A grant registry whose store is down: a grant, every grant and budget
+/// route, and the research query's grant check answer 502, never the 404 of
+/// an unknown grant or the 403 of a query without one, and no refusal is
+/// audited as if the grant were missing.
+#[tokio::test]
+async fn a_grant_registry_outage_is_502_never_403_or_404() {
+    let capture = platform_telemetry::capture::AuditCapture::install();
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let stores = ResearchStores {
+        grants: Arc::new(RegistryOutage),
+        ..ResearchStores::in_memory()
+    };
+    let app = research_app_with_stores(
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        stores,
+    )
+    .await;
+    let stoken = token_for(steward);
+
+    let (status, body) = post(&app, "/api/v1/grants", &stoken, &grant_body(researcher, 5)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "grant: {body}");
+    for (method, uri, body) in grant_routes(&TenantId::generate().to_string()) {
+        let (status, answer) = call(&app, method, &uri, &stoken, body).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{method} {uri}: {answer}");
+    }
+    let (status, body) = research_query(&app, researcher, steward).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "query: {body}");
+    let denials: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| e.outcome == "denied")
+        .collect();
+    assert!(
+        denials.is_empty(),
+        "an outage was audited as a refusal: {denials:?}"
+    );
+}
+
+/// A budget ledger whose store is down: a grant, reading and topping up its
+/// budget answer 502, never 404, and a research query whose charge the
+/// ledger cannot make answers 502, never the 429 of an exhausted grant
+/// (its audit record is checked in `audit_coverage.rs`).
+#[tokio::test]
+async fn a_budget_ledger_outage_is_502_never_404_or_429() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let stores = ResearchStores {
+        budgets: Arc::new(RegistryOutage),
+        ..ResearchStores::in_memory()
+    };
+    let app = research_app_with_stores(
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        stores,
+    )
+    .await;
+    let stoken = token_for(steward);
+
+    // The grant is made, and reading its budget fails.
+    let (status, body) = post(&app, "/api/v1/grants", &stoken, &grant_body(researcher, 5)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "grant: {body}");
+    let (status, grants) = call(&app, "GET", "/api/v1/grants", &stoken, None).await;
+    assert_eq!(status, StatusCode::OK, "{grants}");
+    let grant_id = grants["grants"][0]["grant_id"].as_str().expect("grant id");
+    for (method, uri, body) in grant_routes(grant_id).into_iter().skip(2) {
+        let (status, answer) = call(&app, method, &uri, &stoken, body).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{method} {uri}: {answer}");
+    }
+    let (status, body) = research_query(&app, researcher, steward).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "query: {body}");
+}
+
 // ── Approval after a partial failure ──
 
 /// The in-memory budget ledger with one-shot faults. Each switch, while
 /// armed (true), acts on the next call of its method and disarms itself:
-/// `fail_*` fails that call before it changes anything, and
+/// `fail_*` fails that call before it changes anything, as an outage of the
+/// ledger's store (`Unavailable`), and
 /// `yield_on_state` yields after the read, so a concurrent request runs
 /// while the reader holds a stale answer. A test arms a switch when it
 /// builds the ledger, or after its setup.
@@ -2064,7 +2155,7 @@ fn armed() -> AtomicBool {
 impl BudgetLedger for TestLedger {
     async fn open(&self, grant_id: &str, limit: u64) -> Result<BudgetState, TenancyError> {
         if fires(&self.fail_open) {
-            return Err(TenancyError::NotFound);
+            return Err(TenancyError::Unavailable);
         }
         self.inner.open(grant_id, limit).await
     }
@@ -2075,7 +2166,7 @@ impl BudgetLedger for TestLedger {
 
     async fn top_up(&self, grant_id: &str, additional: u64) -> Result<BudgetState, BudgetError> {
         if fires(&self.fail_top_up) {
-            return Err(BudgetError::UnknownGrant);
+            return Err(BudgetError::Unavailable);
         }
         self.inner.top_up(grant_id, additional).await
     }
@@ -2087,14 +2178,14 @@ impl BudgetLedger for TestLedger {
         additional: u64,
     ) -> Result<BudgetState, BudgetError> {
         if fires(&self.fail_top_up_once) {
-            return Err(BudgetError::UnknownGrant);
+            return Err(BudgetError::Unavailable);
         }
         self.inner.top_up_once(grant_id, key, additional).await
     }
 
     async fn state(&self, grant_id: &str) -> Result<Option<BudgetState>, TenancyError> {
         if fires(&self.fail_state) {
-            return Err(TenancyError::NotFound);
+            return Err(TenancyError::Unavailable);
         }
         let state = self.inner.state(grant_id).await;
         if fires(&self.yield_on_state) {
@@ -2106,8 +2197,8 @@ impl BudgetLedger for TestLedger {
 
 /// The in-memory grant registry with one-shot switches, as on
 /// [`TestLedger`]: `fail_create` and `fail_create_unless_revoked` fail that
-/// call before it changes anything (with `TenancyError::NotFound`, that
-/// enum's only variant; the API answers any registry error with 502), and
+/// call before it changes anything, as an outage of the registry's store
+/// (`TenancyError::Unavailable`, which the API answers with 502), and
 /// `yield_after_check` yields after `create_unless_revoked` answers, so a
 /// concurrent request runs before this one acts on that answer.
 #[derive(Default)]
@@ -2127,7 +2218,7 @@ impl GrantRegistry for TestRegistry {
         connector: &str,
     ) -> Result<DatasetGrant, TenancyError> {
         if fires(&self.fail_create) {
-            return Err(TenancyError::NotFound);
+            return Err(TenancyError::Unavailable);
         }
         self.inner.create(steward, researcher, connector).await
     }
@@ -2139,7 +2230,7 @@ impl GrantRegistry for TestRegistry {
         connector: &str,
     ) -> Result<GrantOutcome, TenancyError> {
         if fires(&self.fail_create_unless_revoked) {
-            return Err(TenancyError::NotFound);
+            return Err(TenancyError::Unavailable);
         }
         let outcome = self
             .inner
@@ -2243,26 +2334,7 @@ async fn research_app_with_stores(
     steward_keypair: TenantKeypair,
     stores: ResearchStores,
 ) -> Router {
-    let connector = ConnectorSlug::new("health").expect("slug");
-    let cohorts = common::cohorts_parquet();
-    let mut stack = DevResearchStack::new();
-    stack
-        .commit_snapshot(steward, steward_keypair, &connector, "cohorts", &cohorts)
-        .await
-        .expect("commit");
-    let vault = stack.vault();
-    let settings = EngineSettings {
-        zk: ZkMode::Disabled, // research mode forces ZK on regardless
-        max_concurrent_queries: 4,
-        limits: QueryLimits::default(),
-    };
-    let research = Arc::new(ResearchService::new(stores, vault.clone(), 5, 100));
-    let service = stack.query_service(settings, research.clone());
-    build_app(AppState {
-        research: Some(research),
-        query: Some(Arc::new(service)),
-        ..common::app_state(SECRET, vault)
-    })
+    common::research_app_with_stores(SECRET, steward, steward_keypair, stores).await
 }
 
 const PUBLISH_BODY: &str = r#"{

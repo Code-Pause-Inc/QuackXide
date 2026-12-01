@@ -40,24 +40,33 @@ pub enum BudgetError {
     /// callers can audit without a second read.
     #[error("query budget exhausted")]
     Exhausted(BudgetState),
+    /// The ledger's store failed, could not be reached, or holds an entry
+    /// the backend cannot read. Never exhaustion: a charge that fails this
+    /// way may have been applied, and a top-up too.
+    #[error("budget ledger unavailable")]
+    Unavailable,
 }
 
+/// Checked for every backend by `conformance::budget_ledger_conformance`.
 #[async_trait]
 pub trait BudgetLedger: Send + Sync {
     /// Open a grant's entry with an initial allocation. Insert-if-absent, so
     /// re-granting (which reuses the grant id) never resets spend; only
-    /// [`top_up`] and [`top_up_once`] raise the allocation.
+    /// [`top_up`] and [`top_up_once`] raise the allocation. An existing
+    /// entry is returned as it stands, and of concurrent opens the first
+    /// sets the limit.
     ///
     /// [`top_up`]: BudgetLedger::top_up
     /// [`top_up_once`]: BudgetLedger::top_up_once
     async fn open(&self, grant_id: &str, limit: u64) -> Result<BudgetState, TenancyError>;
 
     /// Atomically consume `cost` units. Refuses without partial spend when
-    /// the entry is missing or remaining < cost.
+    /// the entry is missing or remaining < cost. Concurrent charges never
+    /// spend past the limit and none is lost.
     async fn charge(&self, grant_id: &str, cost: u64) -> Result<BudgetState, BudgetError>;
 
     /// Raise the lifetime allocation (steward top-up). Saturating: cannot
-    /// overflow, cannot lower.
+    /// overflow, cannot lower. Concurrent top-ups are each applied once.
     async fn top_up(&self, grant_id: &str, additional: u64) -> Result<BudgetState, BudgetError>;
 
     /// [`top_up`] at most once per `key` (an access request id): a repeat
@@ -80,8 +89,8 @@ pub trait BudgetLedger: Send + Sync {
     async fn state(&self, grant_id: &str) -> Result<Option<BudgetState>, TenancyError>;
 }
 
-/// In-memory ledger. A durable backend must make `charge` an atomic
-/// conditional update, and its tests run `conformance::budget_ledger_conformance`.
+/// In-memory ledger; not durable across restarts. A durable backend must
+/// make `charge` an atomic conditional update.
 #[derive(Default)]
 pub struct InMemoryBudgetLedger {
     by_grant: Mutex<HashMap<String, Entry>>,
@@ -176,138 +185,5 @@ mod tests {
     async fn in_memory_ledger_passes_the_conformance_checks() {
         crate::conformance::budget_ledger_conformance(Arc::new(InMemoryBudgetLedger::default()))
             .await;
-    }
-
-    #[tokio::test]
-    async fn top_up_once_applies_each_key_once() {
-        let ledger = InMemoryBudgetLedger::default();
-        ledger.open("g1", 2).await.expect("open");
-        ledger.charge("g1", 2).await.expect("spend");
-
-        let after = ledger
-            .top_up_once("g1", "request-2", 3)
-            .await
-            .expect("top up");
-        assert_eq!((after.limit, after.spent, after.remaining()), (5, 2, 3));
-        // The same key again is a no-op; another key adds.
-        let again = ledger
-            .top_up_once("g1", "request-2", 3)
-            .await
-            .expect("again");
-        assert_eq!(again.limit, 5);
-        let other = ledger
-            .top_up_once("g1", "request-3", 1)
-            .await
-            .expect("other");
-        assert_eq!(other.limit, 6);
-    }
-
-    #[tokio::test]
-    async fn top_up_once_creates_a_missing_entry_once() {
-        let ledger = InMemoryBudgetLedger::default();
-        let made = ledger
-            .top_up_once("g1", "request-1", 4)
-            .await
-            .expect("create");
-        assert_eq!((made.limit, made.spent), (4, 0));
-        let again = ledger
-            .top_up_once("g1", "request-1", 4)
-            .await
-            .expect("again");
-        assert_eq!(again.limit, 4);
-        let other = ledger
-            .top_up_once("g1", "request-2", 1)
-            .await
-            .expect("other");
-        assert_eq!(other.limit, 5);
-    }
-
-    #[tokio::test]
-    async fn charge_decrements_until_exhausted() {
-        let ledger = InMemoryBudgetLedger::default();
-        ledger.open("g1", 2).await.expect("open");
-
-        let after = ledger.charge("g1", 1).await.expect("first charge");
-        assert_eq!(after.remaining(), 1);
-        let after = ledger.charge("g1", 1).await.expect("second charge");
-        assert_eq!(after.remaining(), 0);
-
-        let err = ledger.charge("g1", 1).await.expect_err("exhausted");
-        let BudgetError::Exhausted(state) = err else {
-            panic!("expected Exhausted");
-        };
-        assert_eq!(state.spent, 2, "refusal must not spend");
-    }
-
-    #[tokio::test]
-    async fn charge_never_partially_spends_past_the_limit() {
-        let ledger = InMemoryBudgetLedger::default();
-        ledger.open("g1", 3).await.expect("open");
-        assert!(ledger.charge("g1", 5).await.is_err());
-        assert_eq!(
-            ledger
-                .state("g1")
-                .await
-                .expect("state")
-                .expect("entry")
-                .spent,
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn unknown_grant_fails_closed() {
-        let ledger = InMemoryBudgetLedger::default();
-        assert!(matches!(
-            ledger.charge("nope", 1).await,
-            Err(BudgetError::UnknownGrant)
-        ));
-        assert!(matches!(
-            ledger.top_up("nope", 1).await,
-            Err(BudgetError::UnknownGrant)
-        ));
-        assert!(ledger.state("nope").await.expect("ok").is_none());
-    }
-
-    #[tokio::test]
-    async fn open_is_insert_if_absent_so_regrant_cannot_reset_spend() {
-        let ledger = InMemoryBudgetLedger::default();
-        ledger.open("g1", 5).await.expect("open");
-        ledger.charge("g1", 4).await.expect("charge");
-
-        let reopened = ledger.open("g1", 100).await.expect("reopen");
-        assert_eq!(reopened.limit, 5);
-        assert_eq!(reopened.spent, 4);
-    }
-
-    #[tokio::test]
-    async fn top_up_raises_limit_and_restores_access() {
-        let ledger = InMemoryBudgetLedger::default();
-        ledger.open("g1", 1).await.expect("open");
-        ledger.charge("g1", 1).await.expect("charge");
-        assert!(ledger.charge("g1", 1).await.is_err());
-
-        let topped = ledger.top_up("g1", 2).await.expect("top up");
-        assert_eq!(topped.limit, 3);
-        assert_eq!(topped.remaining(), 2);
-        assert!(ledger.charge("g1", 1).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn top_up_saturates_instead_of_overflowing() {
-        let ledger = InMemoryBudgetLedger::default();
-        ledger.open("g1", u64::MAX - 1).await.expect("open");
-        let topped = ledger.top_up("g1", 10).await.expect("top up");
-        assert_eq!(topped.limit, u64::MAX);
-    }
-
-    #[tokio::test]
-    async fn zero_limit_grant_is_born_exhausted() {
-        let ledger = InMemoryBudgetLedger::default();
-        ledger.open("g1", 0).await.expect("open");
-        assert!(matches!(
-            ledger.charge("g1", 1).await,
-            Err(BudgetError::Exhausted(_))
-        ));
     }
 }
