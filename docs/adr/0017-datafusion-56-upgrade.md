@@ -127,6 +127,12 @@ and `two_n_columns` remains the one `Unplannable` case.
 * `rustls-platform-verifier` 0.7 comes in with `reqwest` 0.13. The
   `jni` and `webpki-root-certs` crates it locks are for Android and wasm32,
   which the backend does not build.
+* The conditional writes ADR 0016's registry store relies on are the same in
+  `object_store` 0.14: GCS gets a create-only write as
+  `x-goog-if-generation-match: 0` and an update-if-unchanged write
+  (`PutMode::Update`) as the object's generation, and the in-memory store
+  enforces both. The simple upload (`PUT /{bucket}/{object}`) is also
+  unchanged, so `fake-gcs-server` still refuses it (#153).
 * The engine benchmarks (`docs/BENCHMARKS.md`) are within the 10 % rule on
   one machine (Apple M4, `scripts/bench-compare.sh`): `filter` is 3 to 4 %
   faster at every size, `count` 4.6 % faster at 10 000 rows and within
