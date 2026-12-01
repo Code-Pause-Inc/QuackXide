@@ -15,7 +15,7 @@ use platform_core::TenantId;
 use platform_storage::{ObjectStoreVault, VaultStore};
 use platform_tenancy::{InMemoryTenantRegistry, TenantRegistry};
 
-use common::{Faults, bearer, config_with_mor_secret, json_header, send_json};
+use common::{Faults, RegistryOutage, bearer, config_with_mor_secret, json_header, send_json};
 
 const SECRET: &str = "jwt-secret";
 const PADDLE_SECRET: &str = "pdl_ntfset_webhook_secret";
@@ -37,22 +37,35 @@ fn build_with_vault(
 }
 
 /// Billing configured and the connector toggle route switched on.
-fn build_with_toggles() -> (Router, Arc<dyn TenantRegistry>) {
-    let config = PlatformConfig::from_source(|k| match k {
+fn toggles_config() -> PlatformConfig {
+    PlatformConfig::from_source(|k| match k {
         "MOR_WEBHOOK_SECRET" => Some(PADDLE_SECRET.to_owned()),
         "FEATURE_ADMIN_CONNECTOR_TOGGLES" => Some("true".to_owned()),
         _ => None,
     })
-    .expect("config");
-    build_with_config(config, Arc::new(ObjectStoreVault::new_in_memory()))
+    .expect("config")
+}
+
+fn build_with_toggles() -> (Router, Arc<dyn TenantRegistry>) {
+    build_with_config(
+        toggles_config(),
+        Arc::new(ObjectStoreVault::new_in_memory()),
+    )
 }
 
 fn build_with_config(
     config: PlatformConfig,
     vault: Arc<dyn VaultStore>,
 ) -> (Router, Arc<dyn TenantRegistry>) {
-    let registry: Arc<dyn TenantRegistry> =
-        Arc::new(InMemoryTenantRegistry::new(default_connector_slugs()));
+    let registry = Arc::new(InMemoryTenantRegistry::new(default_connector_slugs()));
+    build_with_registry(config, vault, registry)
+}
+
+fn build_with_registry(
+    config: PlatformConfig,
+    vault: Arc<dyn VaultStore>,
+    registry: Arc<dyn TenantRegistry>,
+) -> (Router, Arc<dyn TenantRegistry>) {
     let provisioning = Some(Arc::new(ProvisioningService::new(
         registry.clone(),
         vault.clone(),
@@ -463,6 +476,38 @@ async fn connector_toggles_are_off_by_default_and_change_nothing() {
 
     let (_, json) = send_json(&app, "GET", "/admin/tenants", &[admin_auth()], Vec::new()).await;
     assert_eq!(json["tenants"][0]["connectors"]["quickbooks"], false);
+}
+
+/// A tenant registry whose store is down: provisioning, a status change,
+/// the tenant list and a connector toggle all answer 502, never a success
+/// and never the 404 of an unknown tenant.
+#[tokio::test]
+async fn a_tenant_registry_outage_is_502_never_404() {
+    let (app, _) = build_with_registry(
+        toggles_config(),
+        Arc::new(ObjectStoreVault::new_in_memory()),
+        Arc::new(RegistryOutage),
+    );
+    assert_eq!(provision_via_webhook(&app).await, StatusCode::BAD_GATEWAY);
+    let (status, json) =
+        send_status_event(&app, "subscription.paused", "2026-08-01T00:00:00Z").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "json: {json}");
+    let (status, json) =
+        send_json(&app, "GET", "/admin/tenants", &[admin_auth()], Vec::new()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "json: {json}");
+    assert!(json.get("tenants").is_none());
+    let (status, json) = send_json(
+        &app,
+        "POST",
+        &format!(
+            "/admin/tenants/{}/connectors/quickbooks",
+            TenantId::generate()
+        ),
+        &[admin_auth(), json_header()],
+        br#"{"enabled":true}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "json: {json}");
 }
 
 #[tokio::test]

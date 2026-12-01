@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::{TenancyError, new_id, now_iso};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DatasetGrant {
     pub grant_id: String,
     /// Data owner: the tenant whose key seals the dataset.
@@ -43,11 +43,13 @@ pub enum GrantOutcome {
     Revoked(DatasetGrant),
 }
 
+/// Checked for every backend by `conformance::grant_registry_conformance`.
 #[async_trait]
 pub trait GrantRegistry: Send + Sync {
     /// Create (or re-activate) a grant. Idempotent per
     /// (steward, researcher, connector): repeating returns the existing
-    /// grant, un-revoking it if needed. Call it only on a new decision by
+    /// grant, un-revoking it if needed, and concurrent creates make one
+    /// grant. Call it only on a new decision by
     /// the steward (a direct grant or a first approval), and only after
     /// [`create_unless_revoked`] found the grant revoked, so the caller knows
     /// it re-activates one. An approval retry calls only
@@ -78,7 +80,8 @@ pub trait GrantRegistry: Send + Sync {
         connector: &str,
     ) -> Result<GrantOutcome, TenancyError>;
 
-    /// Active grant lookup used on every research query.
+    /// Active grant lookup used on every research query: the grant of
+    /// exactly this steward, researcher and dataset, if it is not revoked.
     async fn find_active(
         &self,
         researcher: TenantId,
@@ -86,7 +89,9 @@ pub trait GrantRegistry: Send + Sync {
         connector: &str,
     ) -> Result<Option<DatasetGrant>, TenancyError>;
 
-    /// Revoke by id; only the grant's steward may revoke. Sets
+    /// Revoke by id; only the grant's steward may revoke. An unknown id and
+    /// a grant of another steward both give `None`, so the answer is no
+    /// existence oracle. Sets
     /// `revoked_at_iso`, which `create` keeps on re-activation. Revoking a
     /// revoked grant records the new time; a backend must not keep the
     /// first, or an approval recorded between the two revokes passes the
@@ -99,7 +104,8 @@ pub trait GrantRegistry: Send + Sync {
         grant_id: &str,
     ) -> Result<Option<DatasetGrant>, TenancyError>;
 
-    /// Every grant where the tenant is steward or researcher (console view).
+    /// Every grant where the tenant is steward or researcher, revoked ones
+    /// included (console view; the API's steward checks read it too).
     async fn list_for(&self, tenant: TenantId) -> Result<Vec<DatasetGrant>, TenancyError>;
 }
 
@@ -234,249 +240,13 @@ impl GrantRegistry for InMemoryGrantRegistry {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
-    #[tokio::test]
-    async fn revoke_time_survives_reactivation() {
-        let registry = InMemoryGrantRegistry::default();
-        let steward = TenantId::generate();
-        let researcher = TenantId::generate();
-        let grant = registry
-            .create(steward, researcher, "health")
-            .await
-            .unwrap();
-        assert_eq!(grant.revoked_at_iso, None);
-
-        let revoked = registry
-            .revoke(steward, &grant.grant_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let revoked_at = revoked.revoked_at_iso.expect("revoke records its time");
-        let again = registry
-            .create(steward, researcher, "health")
-            .await
-            .unwrap();
-        assert!(!again.revoked);
-        assert_eq!(again.revoked_at_iso.as_deref(), Some(revoked_at.as_str()));
-    }
-
-    #[tokio::test]
-    async fn revoking_a_revoked_grant_records_the_latest_time() {
-        let registry = InMemoryGrantRegistry::default();
-        let steward = TenantId::generate();
-        let grant = registry
-            .create(steward, TenantId::generate(), "health")
-            .await
-            .unwrap();
-        let first = registry.revoke(steward, &grant.grant_id).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        let second = registry.revoke(steward, &grant.grant_id).await.unwrap();
-        let (first, second) = (first.unwrap(), second.unwrap());
-        assert!(second.revoked);
-        assert!(second.revoked_at_iso > first.revoked_at_iso);
-    }
-
-    #[tokio::test]
-    async fn create_find_revoke_lifecycle() {
-        let registry = InMemoryGrantRegistry::default();
-        let steward = TenantId::generate();
-        let researcher = TenantId::generate();
-
-        let grant = registry
-            .create(steward, researcher, "quickbooks")
-            .await
-            .expect("create");
-        assert!(!grant.revoked);
-
-        let found = registry
-            .find_active(researcher, steward, "quickbooks")
-            .await
-            .expect("find")
-            .expect("active grant");
-        assert_eq!(found.grant_id, grant.grant_id);
-
-        // Direction matters: the steward is not thereby a researcher.
-        assert!(
-            registry
-                .find_active(steward, researcher, "quickbooks")
-                .await
-                .expect("find")
-                .is_none()
-        );
-        // Other connectors are not covered.
-        assert!(
-            registry
-                .find_active(researcher, steward, "odoo")
-                .await
-                .expect("find")
-                .is_none()
-        );
-
-        let revoked = registry
-            .revoke(steward, &grant.grant_id)
-            .await
-            .expect("revoke")
-            .expect("was mine");
-        assert!(revoked.revoked);
-        assert!(
-            registry
-                .find_active(researcher, steward, "quickbooks")
-                .await
-                .expect("find")
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn create_is_idempotent_and_reactivates() {
-        let registry = InMemoryGrantRegistry::default();
-        let steward = TenantId::generate();
-        let researcher = TenantId::generate();
-
-        let first = registry
-            .create(steward, researcher, "quickbooks")
-            .await
-            .expect("create");
-        registry
-            .revoke(steward, &first.grant_id)
-            .await
-            .expect("revoke");
-        let again = registry
-            .create(steward, researcher, "quickbooks")
-            .await
-            .expect("create again");
-        assert_eq!(
-            again.grant_id, first.grant_id,
-            "same identity, re-activated"
-        );
-        assert!(!again.revoked);
-    }
-
-    #[tokio::test]
-    async fn only_the_steward_can_revoke() {
-        let registry = InMemoryGrantRegistry::default();
-        let steward = TenantId::generate();
-        let researcher = TenantId::generate();
-        let grant = registry
-            .create(steward, researcher, "quickbooks")
-            .await
-            .expect("create");
-
-        // The researcher (or anyone else) cannot revoke — and learns nothing.
-        assert!(
-            registry
-                .revoke(researcher, &grant.grant_id)
-                .await
-                .expect("ok")
-                .is_none()
-        );
-        assert!(
-            registry
-                .find_active(researcher, steward, "quickbooks")
-                .await
-                .expect("find")
-                .is_some(),
-            "grant must still be active"
-        );
-    }
-
-    #[tokio::test]
-    async fn list_shows_both_directions() {
-        let registry = InMemoryGrantRegistry::default();
-        let steward = TenantId::generate();
-        let researcher = TenantId::generate();
-        registry
-            .create(steward, researcher, "quickbooks")
-            .await
-            .expect("create");
-
-        assert_eq!(registry.list_for(steward).await.expect("list").len(), 1);
-        assert_eq!(registry.list_for(researcher).await.expect("list").len(), 1);
-        assert!(
-            registry
-                .list_for(TenantId::generate())
-                .await
-                .expect("list")
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn create_unless_revoked_creates_then_is_idempotent() {
-        let registry = InMemoryGrantRegistry::default();
-        let steward = TenantId::generate();
-        let researcher = TenantId::generate();
-
-        // No grant yet: one is created, and it is active.
-        let GrantOutcome::Active(first) = registry
-            .create_unless_revoked(steward, researcher, "quickbooks")
-            .await
-            .expect("create")
-        else {
-            panic!("no grant existed, so none can be revoked");
-        };
-        assert!(!first.revoked);
-        let found = registry
-            .find_active(researcher, steward, "quickbooks")
-            .await
-            .expect("find")
-            .expect("active grant");
-        assert_eq!(found.grant_id, first.grant_id);
-
-        // An active grant: the same one comes back, and nothing is added.
-        let GrantOutcome::Active(again) = registry
-            .create_unless_revoked(steward, researcher, "quickbooks")
-            .await
-            .expect("create again")
-        else {
-            panic!("an active grant was reported revoked");
-        };
-        assert_eq!(again.grant_id, first.grant_id);
-        assert_eq!(registry.list_for(steward).await.expect("list").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn reactivation_by_create_unless_revoked_is_refused() {
-        let registry = InMemoryGrantRegistry::default();
-        let steward = TenantId::generate();
-        let researcher = TenantId::generate();
-        let grant = registry
-            .create(steward, researcher, "quickbooks")
-            .await
-            .expect("create");
-        registry
-            .revoke(steward, &grant.grant_id)
-            .await
-            .expect("revoke")
-            .expect("was mine");
-
-        // Refused: the revoked grant comes back and stays revoked.
-        let GrantOutcome::Revoked(revoked) = registry
-            .create_unless_revoked(steward, researcher, "quickbooks")
-            .await
-            .expect("create unless revoked")
-        else {
-            panic!("a revoked grant was re-activated");
-        };
-        assert_eq!(revoked.grant_id, grant.grant_id);
-        assert!(revoked.revoked);
-        assert!(
-            registry
-                .find_active(researcher, steward, "quickbooks")
-                .await
-                .expect("find")
-                .is_none()
-        );
-        // No fresh grant beside it either.
-        assert_eq!(registry.list_for(steward).await.expect("list").len(), 1);
-
-        // An explicit re-grant still re-activates the same grant.
-        let regranted = registry
-            .create(steward, researcher, "quickbooks")
-            .await
-            .expect("re-grant");
-        assert_eq!(regranted.grant_id, grant.grant_id);
-        assert!(!regranted.revoked);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn in_memory_grant_registry_passes_the_conformance_checks() {
+        crate::conformance::grant_registry_conformance(Arc::new(InMemoryGrantRegistry::default()))
+            .await;
     }
 }

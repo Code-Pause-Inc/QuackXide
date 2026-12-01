@@ -608,6 +608,8 @@ impl ResearchService {
                 CatalogError::SelfRequest => {
                     ApiError::BadRequest("cannot request access to your own dataset")
                 }
+                // An outage is never "not found".
+                CatalogError::Unavailable => ApiError::Backend,
             })?;
         security_audit_event(
             AuditKind::ResearchCatalog,

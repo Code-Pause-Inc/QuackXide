@@ -634,8 +634,10 @@ disconnects does not cancel it: its response is stored for an hour, and
 the same envelope sent again gets it with no new charge. A stored error
 replays unchanged, `Retry-After` included, so a client retries an error
 under a new nonce. A refused charge spends nothing, so its nonce is not
-kept. Development builds also take the plaintext body `{steward_tenant,
-connector, sql}`; a release build does not compile it.
+kept. A charge the budget ledger could not make may have spent the unit,
+so its 502 is stored like any failure after the charge. Development
+builds also take the plaintext body `{steward_tenant, connector, sql}`; a
+release build does not compile it.
 
 Four enforcement layers at one choke point, all in code:
 
@@ -706,7 +708,11 @@ Four enforcement layers at one choke point, all in code:
   declaration, a resource limit, a plan-gate refusal (422), and SQL that
   does not plan or fails while it runs (400, `query_invalid` and
   `query_failed`). Probing the plan gate therefore costs budget, and so does an
-  outage after the charge, which the steward can top up. Spend is
+  outage after the charge, which the steward can top up. A charge the
+  ledger cannot make because its store is down is neither: it returns 502
+  with a `research.budget` "failed" event, never the 429 of exhaustion,
+  and may have spent the unit. A registry outage at the grant check is a
+  502 too, never the 403. Spend is
   monotonic per grant id; re-granting cannot reset it. The `cost`
   parameter is the seam for a sensitivity-scaled or privacy-loss (ε)
   accountant.
@@ -769,7 +775,7 @@ budget, and funds it otherwise, so nothing is added twice or dropped. Every
 top-up that raises the limit emits a `research.budget` event. Direct grants, approvals, top-ups and revokes take
 one lock, because a grant and its budget live in two stores; that holds in one
 process, and several instances need conditional writes in the durable stores
-(P61, P62). Metering rides the `engine.query` event and doubles as the
+(ADR 0016, P62). Metering rides the `engine.query` event and doubles as the
 billing meter.
 
 Catalog, access requests, grants and budgets need no key material. They
@@ -781,8 +787,9 @@ routes answer without key release; with no research service they refuse
 with 503. The query service holds the same `Arc`, so a research query
 checks and charges the grant those routes created. The stores are in
 memory: grants, budgets, listings and requests are lost on restart (P62
-makes them durable). The service also holds the app's vault, which it
-reads only to check that a steward holds a dataset before publishing it.
+makes them durable, ADR 0016). The service also holds the app's vault,
+which it reads only to check that a steward holds a dataset before
+publishing it.
 
 **Catalog** (`platform_tenancy::CatalogRegistry`, frontend Research tab):
 publishing a listing — title, description, license fee, compute rate,
@@ -895,17 +902,26 @@ browser ──redirect──▶ Auth0 Universal Login (OIDC code + PKCE)
 | platform-storage | `TenantPaths` (sole `VaultPath` factory), `VaultStore` trait, the plaintext `SnapshotRecord` | Raw-string storage paths |
 | platform-enclave | `AttestationProvider` seam, Confidential Space token verifier, the evidence-bundle wire types and `verify_bundle` (builds for wasm32, because `enclave-check-wasm` links it), fail-closed dev stub; token simulator behind the dev-only `simulated` feature | "Trust me" attestation bypasses |
 | platform-connectors | Connector catalog with each mapper's columns, OAuth2 grants, NDJSON bounds, Parquet-out, dataset snapshots (commit, prune, "holds"), the upload body parser and writer | Plaintext persistence |
-| platform-tenancy | Tenant/grant/budget/catalog registries (traits + in-memory), listings' data dictionaries | Disclosure decisions |
+| platform-tenancy | Tenant/grant/budget/catalog registries (traits + in-memory), listings' data dictionaries, the backend conformance checks (test-only) | Disclosure decisions |
 | platform-billing | MoR (Paddle) webhook signature verification, replay guard, status-change ordering by `occurred_at` | Webhook secrets in Debug output |
 | quackxide-engine | `QueryScope` RAII, declared-shape check, plan gate, p% rule, disclosure policies, SQL table names | Customer-facing naming |
 | platform-api | HTTP edge, routing, JWT tenant middleware | Business logic |
 | synth-data (dev-only) | Seeded synthetic Parquet (`cohort`, `wide`) for tests, benchmarks and demos | Real or personal data; dependencies on other workspace crates |
 
-Registries in `platform-tenancy` are in-memory implementations behind
-traits; durable backends replace them without touching call sites. Every
-budget ledger backend must pass `conformance::budget_ledger_conformance`:
-concurrent charges never spend past the limit or lose a charge
-(`docs/TESTING.md`).
+Registries in `platform-tenancy` are traits with in-memory
+implementations; [ADR 0016](adr/0016-registry-store.md) stores them as
+versioned records in the vault bucket, changed only by conditional writes
+(P62). Every call answers from its store or fails with its error type's
+`Unavailable` (the store failed, could not be reached, or holds a record
+the backend cannot read), which the API answers with 502: an outage is
+never reported as absence (404), a missing grant (403) or a spent budget
+(429). Idempotent calls settle a lost race themselves,
+so no call fails with a conflict. Every backend must pass its trait's
+suite in `platform_tenancy::conformance` (`docs/TESTING.md`), which pins
+what the traits promise: concurrent creates make one record, a refused
+steward-only action does not say whether the record exists, concurrent
+charges never spend past the limit or lose a charge, and spend never
+falls.
 
 ## Cryptography posture
 
@@ -985,7 +1001,7 @@ record per security-relevant action, `target: SECURITY_AUDIT_EVENT`, fields
 | `connector.sync` | Each sealed dataset flush, snapshot commit, and pruned or unprunable superseded snapshot |
 | `engine.query` | Every confidential query that passes the attestation gate (a research query also its charge), with metering fields: "ok"; "denied" for a refusal, with its reason class `reason=plan`, `count_column`, `threshold_configuration`, `execution` (SQL that does not plan or fails while it runs) or `resource` (a resource limit also names it, `limit=<name>`); and "failed" for a failure (5xx), before or in the engine. Never the SQL, and never the finer reason the caller is told, which would tell the operator about a sealed query's SQL. Every charged research query is one record |
 | `auth.decision` | Every rejected token, admin denial, signature rejection, and research query without an active grant |
-| `research.budget` | Budget top-ups, exhaustion refusals, and refused top-ups and budget reads |
+| `research.budget` | Budget top-ups, exhaustion refusals, refused top-ups and budget reads, and a research query's charge that the ledger could not make ("failed") |
 | `research.catalog` | Listing and access-request lifecycle, including a refused publish |
 | `research.replay` | A sealed research query's envelope sent again: its stored response ("replayed") or a retry while it runs or after that response expired ("retry"). Never charged, so never `engine.query` |
 | `crypto.suite_refused` | A key or envelope of a suite the deployment refuses (`HPK1` in production), or an envelope, upload or snapshot record whose suite does not match its key |
@@ -1026,7 +1042,8 @@ Rules, enforced by the capture tests:
    denied): publish and its refusal, request, approval and its retry, deny,
    and the refused retry and deny, and research grants and budgets (ok +
    denied): grant, revoke, the query refused without a grant (before the
-   attestation gate), top-up, exhaustion, and refused revokes, top-ups and
+   attestation gate), top-up, exhaustion, a charge the ledger could not
+   make (failed), and refused revokes, top-ups and
    budget reads of unknown, foreign and malformed grant ids, and sealed
    research queries refused (an unsupported version, an unknown key set, a
    frame that does not open, a reused nonce), each an `auth.decision`
@@ -1191,7 +1208,8 @@ release`, run by `release.yml`) fails unless `VITE_VAULT_MODE` is `http` and
 * Fail closed is the default everywhere: unset auth secret → 503; unwired
   key release → 503 on the query, research-query and attestation routes;
   no research service → 503 on the catalog, access-request, grant and
-  budget routes; `KEY_RELEASE_URL` without the `dev` feature → refusal
+  budget routes; a registry outage → 502, never 404, 403 or 429;
+  `KEY_RELEASE_URL` without the `dev` feature → refusal
   to start; any development-only path in production mode → refusal to
   start; unverifiable attestation → refusal; fabricated dev evidence
   requires an explicit, logged `allow_insecure_dev()`.

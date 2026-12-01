@@ -11,6 +11,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::http::StatusCode;
 use platform_api::build_app;
+use platform_api::research::ResearchStores;
 use platform_connectors::parquet_out::dataset_to_parquet;
 use platform_connectors::source::{ConnectorSource, FixtureSource, SyncContext};
 use platform_core::{DeclaredColumn, DeclaredSchema, TenantId, ZkMode};
@@ -19,7 +20,7 @@ use platform_storage::ObjectStoreVault;
 use quackxide_engine::{EngineSettings, QueryLimits, QueryScope};
 use serde_json::{Value, json};
 
-use common::{call, dev_attestation, post};
+use common::{RegistryOutage, call, dev_attestation, post};
 
 const SECRET: &str = "catalog-itest-secret";
 
@@ -768,4 +769,69 @@ async fn connectors_list_the_columns_each_mapper_writes() {
     // Like every route, it needs an access token.
     let (status, _) = common::send(&app, "GET", "/api/v1/connectors", &[], Vec::new()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A catalog whose store is down: browsing, publishing, withdrawing,
+/// requesting access, listing requests, approving and denying all answer
+/// 502, never the 404 of an unknown or unpublished listing or request, and
+/// no refusal is audited as if the listing or request were missing.
+#[tokio::test]
+async fn a_catalog_outage_is_502_never_404() {
+    let capture = platform_telemetry::capture::AuditCapture::install();
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let stores = ResearchStores {
+        catalog: Arc::new(RegistryOutage),
+        ..ResearchStores::in_memory()
+    };
+    let app = common::research_app_with_stores(
+        SECRET,
+        steward,
+        TenantKeypair::generate(platform_crypto::EnvelopeSuite::CURRENT),
+        stores,
+    )
+    .await;
+    let (stoken, rtoken) = (token_for(steward), token_for(researcher));
+    let id = TenantId::generate();
+    for (method, uri, token, body) in [
+        ("GET", "/api/v1/catalog".to_owned(), &rtoken, None),
+        (
+            "POST",
+            "/api/v1/catalog".to_owned(),
+            &stoken,
+            Some(PUBLISH_BODY),
+        ),
+        ("DELETE", format!("/api/v1/catalog/{id}"), &stoken, None),
+        (
+            "POST",
+            format!("/api/v1/catalog/{id}/request"),
+            &rtoken,
+            Some("{}"),
+        ),
+        ("GET", "/api/v1/research/requests".to_owned(), &rtoken, None),
+        (
+            "POST",
+            format!("/api/v1/research/requests/{id}/approve"),
+            &stoken,
+            Some("{}"),
+        ),
+        (
+            "POST",
+            format!("/api/v1/research/requests/{id}/deny"),
+            &stoken,
+            None,
+        ),
+    ] {
+        let (status, answer) = call(&app, method, &uri, token, body).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{method} {uri}: {answer}");
+    }
+    let denials: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| e.outcome == "denied")
+        .collect();
+    assert!(
+        denials.is_empty(),
+        "an outage was audited as a refusal: {denials:?}"
+    );
 }

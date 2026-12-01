@@ -10,7 +10,7 @@ except fuzzing; `CONTRIBUTING.md` lists what CI runs on each pull request.
 | Layer | Location | Copy from |
 | --- | --- | --- |
 | Crate unit tests | `#[cfg(test)] mod tests` beside the code, in each crate under `backend/crates/` | `backend/crates/platform-storage/src/lib.rs` |
-| Registry conformance | `backend/crates/platform-tenancy/src/conformance.rs`, run from each registry backend's unit tests | `in_memory_ledger_passes_the_conformance_checks` in `backend/crates/platform-tenancy/src/budget.rs` |
+| Registry conformance | `backend/crates/platform-tenancy/src/conformance.rs` and `conformance/`, run from each registry backend's unit tests | `in_memory_ledger_passes_the_conformance_checks` in `backend/crates/platform-tenancy/src/budget.rs` |
 | API integration tests | `backend/crates/platform-api/tests/*.rs` | `backend/crates/platform-api/tests/research_api.rs` |
 | Audit assertions | `backend/crates/platform-api/tests/audit_coverage.rs` | the same file |
 | Disclosure attacks | `backend/crates/quackxide-engine/tests/bypass.rs` | add a case to `CASES`, `ZK_CASES` or `DOMINANCE_CASES`, with the reason it is refused for |
@@ -29,14 +29,35 @@ Test one crate's logic without the HTTP layer. Run them with
 ### Registry conformance
 
 `platform_tenancy::conformance` holds the checks a registry backend must
-pass, written once against the trait object. `budget_ledger_conformance`
-releases 256 one-unit charges at once on a grant of 64 units and asserts
-that exactly 64 succeed, each seeing a different spend from 1 to 64, that
-the rest are refused as exhausted with the exhausted standing, and that
-spend ends at the limit. A backend's unit tests call it on a fresh ledger
-from a multi-thread runtime (`#[tokio::test(flavor = "multi_thread")]`),
-as `InMemoryBudgetLedger`'s do; it refuses a current-thread runtime, where
-the charges would not run in parallel. The module exists only with the
+pass, one suite per trait, written once against the trait object:
+`tenant_registry_conformance` (which also takes the connectors the
+registry seeds), `grant_registry_conformance`, `budget_ledger_conformance`
+and `catalog_registry_conformance`. They check what each trait's
+documentation promises, and hold what were the registries' unit tests. A
+new guarantee on a trait gets a check there, not a unit test beside one
+backend.
+
+* **Races.** Each idempotent call (provision, grant create and
+  `create_unless_revoked`, budget open and keyed top-up, publish, access
+  request) runs 16 times at once, and the check requires one record and
+  every caller to get it. Sixteen concurrent plain top-ups must each add
+  once.
+* **No oracle.** A steward-only action (revoke, unpublish, resolve) by
+  another tenant and one naming an unknown id get the same answer, and
+  leave the record unchanged.
+* **Budgets.** Spend never falls and never passes the limit, a refusal
+  spends nothing, `open` never resets spend, and a top-up saturates and
+  never lowers the limit. `budget_ledger_conformance` also releases 256
+  one-unit charges at once on a grant of 64 units and asserts that exactly
+  64 succeed, each seeing a different spend from 1 to 64, that the rest
+  are refused as exhausted with the exhausted standing, and that spend
+  ends at the limit.
+
+Each check uses ids of its own, so a suite's checks share one instance. A
+backend's unit tests call each suite on a new, empty instance from a
+multi-thread runtime (`#[tokio::test(flavor = "multi_thread")]`), as the
+`InMemory*` types' do; a suite refuses a current-thread runtime, where
+the racing calls would take turns. The module exists only with the
 test-only `test-support` feature; `platform-tenancy` lists itself as a
 dev-dependency with that feature on, so test builds enable it.
 
@@ -78,13 +99,18 @@ enable it and `cargo test` needs no flag.
 `mod common;`. It has the HS256 token minters (`token_for`, `admin_token`,
 taking the file's secret), the request helpers (`send`, `send_with_headers`,
 `send_json`, `call`, `post`, `post_query`), the app builders (`app_state`,
-`synced_vault`, `research_app`, `upload_research_app`), the steward upload
+`synced_vault`, `research_app`, `research_app_with_stores`,
+`upload_research_app`), the steward upload
 helpers (`sealed_upload` and `cohorts_upload` seal a body as the browser
 does, with `platform_api::dev::seal_upload`, which the `seal-upload` tool
 of the simulated TEE also runs; `put_upload` sends it, `next_version`
-picks a newer snapshot version), and `FlakyVault`, an in-memory vault that
+picks a newer snapshot version), `FlakyVault`, an in-memory vault that
 fails the operations chosen in `Faults` with a transient (`outage`) or
-permanent (`misconfigured`) storage error. Use them rather than writing new ones, and add a helper
+permanent (`misconfigured`) storage error, and `RegistryOutage`, which
+implements every registry trait and fails each call with its
+`Unavailable` error, for `research_app_with_stores` or a
+`ProvisioningService`; each registry has an outage test that asserts the
+502. Use them rather than writing new ones, and add a helper
 there when a second file needs it. Tests that need RS256 tokens use its
 `rs256_token` and `rs256_verifier` (see [Managed sign-in](#managed-sign-in)).
 

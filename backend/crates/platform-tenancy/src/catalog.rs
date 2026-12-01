@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::{TenancyError, new_id, now_iso};
 
 /// Steward-authored, deliberately public listing metadata.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DatasetListing {
     pub listing_id: String,
     pub steward_tenant: TenantId,
@@ -90,7 +90,7 @@ pub enum RequestStatus {
 }
 
 /// A researcher's request for access to a published listing.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessRequest {
     pub request_id: String,
     pub listing_id: String,
@@ -118,13 +118,18 @@ pub enum CatalogError {
     /// A steward cannot request access to its own dataset.
     #[error("cannot request access to your own dataset")]
     SelfRequest,
+    /// The catalog's store failed, could not be reached, or holds a record
+    /// the backend cannot read. Never "not found".
+    #[error("catalog backend unavailable")]
+    Unavailable,
 }
 
+/// Checked for every backend by `conformance::catalog_registry_conformance`.
 #[async_trait]
 pub trait CatalogRegistry: Send + Sync {
     /// Publish (or re-publish) a listing. Upsert per (steward, connector):
     /// the listing id is stable, details (the data dictionary included) are
-    /// replaced, `published` is set.
+    /// replaced, `published` is set. Concurrent publishes make one listing.
     async fn publish(
         &self,
         steward: TenantId,
@@ -147,8 +152,10 @@ pub trait CatalogRegistry: Send + Sync {
     async fn get_listing(&self, listing_id: &str) -> Result<Option<DatasetListing>, TenancyError>;
 
     /// File an access request against a published listing. An existing
-    /// Pending request from the same researcher is returned unchanged;
-    /// resolved history never blocks a fresh request.
+    /// Pending request from the same researcher is returned unchanged, and
+    /// concurrent requests make one; resolved history never blocks a fresh
+    /// request. An unknown and an unpublished listing are both
+    /// [`CatalogError::NotFound`].
     async fn request_access(
         &self,
         listing_id: &str,
@@ -365,303 +372,15 @@ impl CatalogRegistry for InMemoryCatalogRegistry {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
-    fn details(title: &str) -> ListingDetails {
-        ListingDetails {
-            title: title.to_owned(),
-            description: "de-identified cohort extracts".to_owned(),
-            license_fee_cents: 120_000,
-            compute_rate_cents: 40,
-            grant_budget: 25,
-            data_dictionary: DataDictionary::default(),
-        }
-    }
-
-    fn column(name: &str, column_type: ColumnType, description: &str) -> DictionaryColumn {
-        DictionaryColumn {
-            name: name.to_owned(),
-            column_type,
-            description: description.to_owned(),
-        }
-    }
-
-    #[tokio::test]
-    async fn publish_keeps_the_data_dictionary_and_republish_replaces_it() {
-        let registry = InMemoryCatalogRegistry::default();
-        let steward = TenantId::generate();
-        let dictionary = DataDictionary {
-            table: "\"crm-2\"".to_owned(),
-            columns: vec![
-                column("condition", ColumnType::String, "diagnosis group"),
-                column("age", ColumnType::Int64, ""),
-            ],
-        };
-        let first = registry
-            .publish(
-                steward,
-                "crm-2",
-                ListingDetails {
-                    data_dictionary: dictionary.clone(),
-                    ..details("Cohorts")
-                },
-            )
-            .await
-            .expect("publish");
-        assert_eq!(first.data_dictionary, dictionary);
-        let listed = registry.list_published().await.expect("list");
-        assert_eq!(listed[0].data_dictionary, dictionary);
-
-        // Re-publishing replaces the columns along with the other details.
-        let fewer = DataDictionary {
-            columns: vec![column("age", ColumnType::Int64, "years")],
-            ..dictionary
-        };
-        let second = registry
-            .publish(
-                steward,
-                "crm-2",
-                ListingDetails {
-                    data_dictionary: fewer.clone(),
-                    ..details("Cohorts")
-                },
-            )
-            .await
-            .expect("republish");
-        assert_eq!(second.listing_id, first.listing_id);
-        let stored = registry
-            .get_listing(&first.listing_id)
-            .await
-            .expect("get")
-            .expect("listing");
-        assert_eq!(stored.data_dictionary, fewer);
-    }
-
-    #[tokio::test]
-    async fn publish_is_upsert_per_steward_connector() {
-        let registry = InMemoryCatalogRegistry::default();
-        let steward = TenantId::generate();
-
-        let first = registry
-            .publish(steward, "health", details("Cohorts v1"))
-            .await
-            .expect("publish");
-        let second = registry
-            .publish(steward, "health", details("Cohorts v2"))
-            .await
-            .expect("republish");
-        assert_eq!(second.listing_id, first.listing_id, "stable identity");
-        assert_eq!(second.title, "Cohorts v2");
-        assert_eq!(registry.list_published().await.expect("list").len(), 1);
-
-        // A different steward's listing for the same connector is distinct.
-        let other = TenantId::generate();
-        registry
-            .publish(other, "health", details("Other cohorts"))
-            .await
-            .expect("publish other");
-        assert_eq!(registry.list_published().await.expect("list").len(), 2);
-    }
-
-    #[tokio::test]
-    async fn unpublish_hides_from_catalog_and_blocks_requests() {
-        let registry = InMemoryCatalogRegistry::default();
-        let steward = TenantId::generate();
-        let researcher = TenantId::generate();
-        let listing = registry
-            .publish(steward, "health", details("Cohorts"))
-            .await
-            .expect("publish");
-
-        // Only the steward can unpublish; others learn nothing.
-        assert!(
-            registry
-                .unpublish(researcher, &listing.listing_id)
-                .await
-                .expect("ok")
-                .is_none()
-        );
-        registry
-            .unpublish(steward, &listing.listing_id)
-            .await
-            .expect("ok")
-            .expect("mine");
-        assert!(registry.list_published().await.expect("list").is_empty());
-        assert!(matches!(
-            registry
-                .request_access(&listing.listing_id, researcher, "")
-                .await,
-            Err(CatalogError::NotFound)
-        ));
-    }
-
-    #[tokio::test]
-    async fn request_lifecycle_pending_idempotent_and_resolution() {
-        let registry = InMemoryCatalogRegistry::default();
-        let steward = TenantId::generate();
-        let researcher = TenantId::generate();
-        let listing = registry
-            .publish(steward, "health", details("Cohorts"))
-            .await
-            .expect("publish");
-
-        let request = registry
-            .request_access(&listing.listing_id, researcher, "IRB study 44-A")
-            .await
-            .expect("request");
-        assert_eq!(request.status, RequestStatus::Pending);
-
-        // Repeat while pending → same request, no duplicates.
-        let again = registry
-            .request_access(&listing.listing_id, researcher, "different note")
-            .await
-            .expect("request again");
-        assert_eq!(again.request_id, request.request_id);
-        assert_eq!(again.note, "IRB study 44-A", "original note kept");
-
-        // Only the steward can resolve; researcher learns nothing.
-        assert!(
-            registry
-                .resolve(researcher, &request.request_id, true, None)
-                .await
-                .expect("ok")
-                .is_none()
-        );
-        let approved = registry
-            .resolve(steward, &request.request_id, true, None)
-            .await
-            .expect("ok")
-            .expect("mine");
-        assert_eq!(approved.status, RequestStatus::Approved);
-
-        // Already resolved → not actionable again.
-        assert!(
-            registry
-                .resolve(steward, &request.request_id, false, None)
-                .await
-                .expect("ok")
-                .is_none()
-        );
-        // Re-approving isn't actionable either. The request stays Approved
-        // and listed for its steward, which is how an approval retry finds it.
-        assert!(
-            registry
-                .resolve(steward, &request.request_id, true, None)
-                .await
-                .expect("ok")
-                .is_none()
-        );
-        let listed = registry.list_requests_for(steward).await.expect("list");
-        assert_eq!(listed[0].status, RequestStatus::Approved);
-
-        // Resolved history doesn't block a fresh request.
-        let fresh = registry
-            .request_access(&listing.listing_id, researcher, "follow-up")
-            .await
-            .expect("re-request");
-        assert_ne!(fresh.request_id, request.request_id);
-        assert_eq!(fresh.status, RequestStatus::Pending);
-    }
-
-    #[tokio::test]
-    async fn approval_records_its_budget() {
-        let registry = InMemoryCatalogRegistry::default();
-        let steward = TenantId::generate();
-        let listing = registry
-            .publish(steward, "health", details("Cohorts"))
-            .await
-            .expect("publish");
-
-        // The steward's override wins over the listing's 25.
-        let first = registry
-            .request_access(&listing.listing_id, TenantId::generate(), "")
-            .await
-            .expect("request");
-        assert_eq!(first.approved_budget, None);
-        let approved = registry
-            .resolve(steward, &first.request_id, true, Some(10))
-            .await
-            .expect("ok")
-            .expect("mine");
-        assert_eq!(approved.approved_budget, Some(10));
-
-        // Without an override, the listing's included budget is recorded.
-        let second = registry
-            .request_access(&listing.listing_id, TenantId::generate(), "")
-            .await
-            .expect("request");
-        let approved = registry
-            .resolve(steward, &second.request_id, true, None)
-            .await
-            .expect("ok")
-            .expect("mine");
-        assert_eq!(approved.approved_budget, Some(25));
-
-        // A denial records no budget.
-        let third = registry
-            .request_access(&listing.listing_id, TenantId::generate(), "")
-            .await
-            .expect("request");
-        let denied = registry
-            .resolve(steward, &third.request_id, false, Some(10))
-            .await
-            .expect("ok")
-            .expect("mine");
-        assert_eq!(denied.approved_budget, None);
-    }
-
-    #[tokio::test]
-    async fn self_request_is_refused() {
-        let registry = InMemoryCatalogRegistry::default();
-        let steward = TenantId::generate();
-        let listing = registry
-            .publish(steward, "health", details("Cohorts"))
-            .await
-            .expect("publish");
-        assert!(matches!(
-            registry
-                .request_access(&listing.listing_id, steward, "")
-                .await,
-            Err(CatalogError::SelfRequest)
-        ));
-    }
-
-    #[tokio::test]
-    async fn requests_visible_to_both_parties_only() {
-        let registry = InMemoryCatalogRegistry::default();
-        let steward = TenantId::generate();
-        let researcher = TenantId::generate();
-        let listing = registry
-            .publish(steward, "health", details("Cohorts"))
-            .await
-            .expect("publish");
-        registry
-            .request_access(&listing.listing_id, researcher, "")
-            .await
-            .expect("request");
-
-        assert_eq!(
-            registry
-                .list_requests_for(steward)
-                .await
-                .expect("list")
-                .len(),
-            1
-        );
-        assert_eq!(
-            registry
-                .list_requests_for(researcher)
-                .await
-                .expect("list")
-                .len(),
-            1
-        );
-        assert!(
-            registry
-                .list_requests_for(TenantId::generate())
-                .await
-                .expect("list")
-                .is_empty()
-        );
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn in_memory_catalog_passes_the_conformance_checks() {
+        crate::conformance::catalog_registry_conformance(Arc::new(
+            InMemoryCatalogRegistry::default(),
+        ))
+        .await;
     }
 }

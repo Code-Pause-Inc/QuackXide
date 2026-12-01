@@ -56,7 +56,7 @@ completion, review, and failure-path tests), or **Build** (does not exist).
 
 | Item | State | Notes |
 | --- | --- | --- |
-| Durable registries | **Build** | Tenant, grant, budget, and catalog registries are in-memory behind traits; add durable backends without touching call sites. |
+| Durable registries | **Build** | Tenant, grant, budget, and catalog registries are in-memory behind traits. Each trait has conformance checks every backend must pass, and an `Unavailable` error the API answers with 502. [ADR 0016](adr/0016-registry-store.md) stores them as versioned records in the vault bucket (P62). |
 | Deployment | **Build** | Reproducible deployment of `platform-api`, with the query engine in-process, as a Confidential Space workload on an attested Intel TDX Confidential VM, with TLS terminating inside the VM and the frontend served from the same origin (ADR 0005). |
 | Benchmarks | **Build** | `HPK1` and `HPK2` envelope keygen, seal and open benchmarks, research-query latency in `quackxide-engine`, and chunk encryption, the wasm module's cold start and the wasm envelope seal in real browsers exist (`docs/BENCHMARKS.md`); CI benchmarks the base and head of each pull request, native benchmarks and browser timings alike, and flags a significant regression of more than 10 % as a warning. Still to build: enclave overhead. |
 | Operations | **Build** | Health checks, structured operational metrics, backup and restore of ciphertext and registries, key-rotation procedure, and a runbook. |
