@@ -80,17 +80,28 @@ pub use blind::blind_index_hex;
 pub use disclosure::{DisclosurePolicy, DisclosureRefusal, MinCountThreshold};
 pub use dominance::PercentRule;
 pub use platform_core::{QueryLimit, QueryLimits};
+pub use policy::PlanRefusal;
 
+/// A query that did not return a result. None holds upstream error text:
+/// DataFusion errors can quote SQL literals, and Arrow errors cell values.
 #[derive(Debug, thiserror::Error)]
 pub enum QueryError {
     #[error("parquet decode failed while {0}")]
     Parquet(ParquetStage),
+    /// The SQL could not be planned, before anything was decoded: a syntax
+    /// error, an unknown table, column or function, or a type mismatch.
+    /// Planning reads the SQL and the table's schema only, never the data.
+    #[error("query could not be planned")]
+    Planning,
+    /// The query failed once it ran, which is after its columns were
+    /// decoded, or while its table was loaded.
     #[error("query failed while {0}")]
     Execution(ExecutionStage),
-    #[error("result serialization failed: {0}")]
-    Serialize(String),
-    #[error("query rejected: row-level egress is not permitted in zero-knowledge mode")]
-    ZkPolicy,
+    #[error("result serialization failed")]
+    Serialize,
+    /// The plan gate refused the query ([`policy`]).
+    #[error("query rejected: {0}")]
+    ZkPolicy(PlanRefusal),
     #[error("query rejected by disclosure control: {0}")]
     Disclosure(DisclosureRefusal),
     #[error("query rejected: only read-only queries are permitted")]
@@ -104,6 +115,58 @@ pub enum QueryError {
     /// result.
     #[error("query exceeded its {0} limit")]
     LimitExceeded(QueryLimit),
+}
+
+impl QueryError {
+    /// The refusal, when the gate refused the query rather than the query
+    /// failing.
+    pub fn refusal(&self) -> Option<QueryRefusal> {
+        match self {
+            QueryError::ZkPolicy(reason) => Some(QueryRefusal::Plan(*reason)),
+            QueryError::Disclosure(reason) => Some(QueryRefusal::Disclosure(*reason)),
+            QueryError::StatementNotAllowed => Some(QueryRefusal::Statement),
+            _ => None,
+        }
+    }
+}
+
+/// Why the disclosure gate refused a query, as its caller is told. Each
+/// reason follows from the SQL and the table's schema, never the data, so
+/// telling it gives nothing away that the caller does not already hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QueryRefusal {
+    Plan(PlanRefusal),
+    Disclosure(DisclosureRefusal),
+    /// A statement other than a read-only query.
+    Statement,
+}
+
+impl QueryRefusal {
+    /// The stable reason code.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan(reason) => reason.as_str(),
+            Self::Disclosure(reason) => reason.as_str(),
+            Self::Statement => "statement_not_allowed",
+        }
+    }
+
+    /// A fixed message for the caller.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Plan(reason) => reason.message(),
+            Self::Disclosure(reason) => reason.message(),
+            Self::Statement => "only read-only queries are permitted",
+        }
+    }
+
+    /// Every refusal, each reason code at least once.
+    pub fn all() -> impl Iterator<Item = QueryRefusal> {
+        let plan = PlanRefusal::ALL.iter().copied().map(Self::Plan);
+        let disclosure = DisclosureRefusal::ALL.iter().copied().map(Self::Disclosure);
+        plan.chain(disclosure)
+            .chain(std::iter::once(Self::Statement))
+    }
 }
 
 /// Which part of a steward's declaration the data failed
@@ -145,13 +208,10 @@ impl fmt::Display for ParquetStage {
     }
 }
 
-/// Where loading, planning or running a query failed. Holds no upstream
-/// message: DataFusion errors can quote SQL literals, and Arrow cast errors
-/// quote cell values.
+/// Where loading or running a query failed ([`QueryError::Execution`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionStage {
     LoadTable,
-    Plan,
     Execute,
 }
 
@@ -159,7 +219,6 @@ impl fmt::Display for ExecutionStage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             ExecutionStage::LoadTable => "loading the table",
-            ExecutionStage::Plan => "planning",
             ExecutionStage::Execute => "executing",
         })
     }
@@ -380,10 +439,13 @@ impl QueryScope {
         // in every mode. `SessionContext::execute_logical_plan` would run
         // DDL, `SET` and `PREPARE` while turning a plan into a DataFrame; it
         // only wraps a read-only plan, which is a query, as this does.
+        // Logical planning reads the SQL and the schema, never the data, so
+        // its failures are `Planning` and everything from execution on is
+        // `Execution`.
         let plan = query_state
             .create_logical_plan(query)
             .await
-            .map_err(|err| datafusion_error(ExecutionStage::Plan, &err))?;
+            .map_err(|err| datafusion_error(&err, QueryError::Planning))?;
         read_only()
             .verify_plan(&plan)
             .map_err(|_| QueryError::StatementNotAllowed)?;
@@ -391,19 +453,20 @@ impl QueryScope {
 
         let gated = self.settings.zk.is_enabled() || self.disclosure.is_some();
         if gated {
-            if !policy::is_aggregate_only(df.logical_plan()) {
-                return Err(QueryError::ZkPolicy);
-            }
+            policy::is_aggregate_only(df.logical_plan()).map_err(QueryError::ZkPolicy)?;
             disclosure::verify_count_column(df.logical_plan())?;
             self.check_expressions(df.logical_plan())?;
+        } else {
+            // Type coercion is planning too; the gate runs it above.
+            self.analyze(df.logical_plan())?;
         }
         let (df, disclosure) = match (&self.disclosure, gated) {
             (Some((policy, rule)), _) => (self.mask_dominated(df, *rule)?, Some(policy)),
             (None, false) => (df, None),
             (None, true) => {
-                return Err(QueryError::Disclosure(DisclosureRefusal::Configuration(
-                    "zero-knowledge mode requires a disclosure policy",
-                )));
+                return Err(QueryError::Disclosure(
+                    DisclosureRefusal::ThresholdNotConfigured,
+                ));
             }
         };
 
@@ -412,14 +475,15 @@ impl QueryScope {
         // the first row over the limit. A policy has to see the whole
         // aggregate, whose groups the pool held while they were computed.
         let max_rows = self.settings.limits.max_result_rows;
+        let executing = || QueryError::Execution(ExecutionStage::Execute);
         let mut stream = df
             .execute_stream()
             .await
-            .map_err(|err| datafusion_error(ExecutionStage::Execute, &err))?;
+            .map_err(|err| datafusion_error(&err, executing()))?;
         let mut batches = Vec::new();
         let mut rows = 0u64;
         while let Some(batch) = stream.next().await {
-            let batch = batch.map_err(|err| datafusion_error(ExecutionStage::Execute, &err))?;
+            let batch = batch.map_err(|err| datafusion_error(&err, executing()))?;
             rows = rows.saturating_add(u64::try_from(batch.num_rows()).unwrap_or(u64::MAX));
             if disclosure.is_none() && rows > max_rows {
                 return Err(QueryError::LimitExceeded(QueryLimit::ResultRows));
@@ -449,16 +513,21 @@ impl QueryScope {
     /// 0011). Coercion inserts casts that can fail, so the check runs on the
     /// analyzed plan.
     fn check_expressions(&self, plan: &LogicalPlan) -> Result<(), QueryError> {
-        let state = self.ctx.state();
-        let analyzed = state
-            .analyzer()
-            .execute_and_check(plan.clone(), state.config_options(), |_, _| {})
-            .map_err(|err| datafusion_error(ExecutionStage::Plan, &err))?;
-        if policy::expressions_cannot_fail(&analyzed) {
+        if policy::expressions_cannot_fail(&self.analyze(plan)?) {
             Ok(())
         } else {
-            Err(QueryError::ZkPolicy)
+            Err(QueryError::ZkPolicy(PlanRefusal::ExpressionMayFail))
         }
+    }
+
+    /// `plan` after the analyzer's type coercion; a plan it refuses is
+    /// [`QueryError::Planning`].
+    fn analyze(&self, plan: &LogicalPlan) -> Result<LogicalPlan, QueryError> {
+        let state = self.ctx.state();
+        state
+            .analyzer()
+            .execute_and_check(plan.clone(), state.config_options(), |_, _| {})
+            .map_err(|err| datafusion_error(&err, QueryError::Planning))
     }
 
     /// `df` with its dominated sums and means masked (ADR 0015). A rule
@@ -976,12 +1045,11 @@ fn rows_to_json(
     if buf.exceeded {
         return Err(QueryError::LimitExceeded(QueryLimit::ResultBytes));
     }
-    written.map_err(|e| QueryError::Serialize(e.to_string()))?;
+    written.map_err(|_| QueryError::Serialize)?;
     if buf.buf.is_empty() {
         return Ok(serde_json::Value::Array(Vec::new()));
     }
-    serde_json::from_slice(buf.buf.into_secret().expose())
-        .map_err(|e| QueryError::Serialize(e.to_string()))
+    serde_json::from_slice(buf.buf.into_secret().expose()).map_err(|_| QueryError::Serialize)
 }
 
 /// A [`ZeroizingWriter`] that refuses a write past `remaining` bytes. The
@@ -1008,11 +1076,12 @@ impl Write for CappedWriter {
     }
 }
 
-/// A DataFusion failure, with no upstream text. A [`ScanFault`] anywhere in
-/// the chain is reported as itself. Running out of the scope's memory pool,
-/// or needing a temporary file the scope does not have, is the memory
-/// limit. Neither is the caller's SQL.
-fn datafusion_error(stage: ExecutionStage, err: &DataFusionError) -> QueryError {
+/// A DataFusion failure, with no upstream text: `otherwise`, unless a
+/// [`ScanFault`] anywhere in the chain, which is reported as itself, or the
+/// memory limit. Running out of the scope's memory pool, or needing a
+/// temporary file the scope does not have, is the memory limit. Neither is
+/// the caller's SQL.
+fn datafusion_error(err: &DataFusionError, otherwise: QueryError) -> QueryError {
     let mut source: Option<&(dyn Error + 'static)> = Some(err);
     while let Some(error) = source {
         if let Some(fault) = error.downcast_ref::<ScanFault>() {
@@ -1022,7 +1091,7 @@ fn datafusion_error(stage: ExecutionStage, err: &DataFusionError) -> QueryError 
     }
     match err.find_root() {
         DataFusionError::ResourcesExhausted(_) => QueryError::LimitExceeded(QueryLimit::Memory),
-        _ => QueryError::Execution(stage),
+        _ => otherwise,
     }
 }
 

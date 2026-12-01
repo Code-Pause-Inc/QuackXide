@@ -159,6 +159,7 @@ async fn research_routes_answer_while_queries_stay_fail_closed() {
         "research query: {body}"
     );
     assert_eq!(body["error"], "confidential query not available");
+    assert_eq!(body["code"], "query_unavailable");
 
     let (status, body) = post(
         &app,
@@ -169,6 +170,7 @@ async fn research_routes_answer_while_queries_stay_fail_closed() {
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "query: {body}");
     assert_eq!(body["error"], "confidential query not available");
+    assert_eq!(body["code"], "query_unavailable");
 
     // The refused research query charged nothing.
     let (status, budget) = call(
@@ -243,5 +245,6 @@ async fn research_routes_refuse_without_a_research_layer() {
             json["error"], "research access not configured",
             "{method} {uri}"
         );
+        assert_eq!(json["code"], "research_unavailable");
     }
 }

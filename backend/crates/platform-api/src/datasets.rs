@@ -30,9 +30,8 @@
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
-use axum::Json;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -48,6 +47,7 @@ use platform_telemetry::{AuditKind, security_audit_event};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::extract::{Json, Path};
 use crate::{
     ApiError, AppState, AuthedTenant, LIST_READ_CONCURRENCY, MAX_LISTED_OBJECTS, enrolled_key,
 };

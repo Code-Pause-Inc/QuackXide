@@ -9,8 +9,8 @@ use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use platform_core::ZkMode;
 use quackxide_engine::{
-    EngineSettings, MinCountThreshold, PercentRule, QueryError, QueryLimit, QueryLimits,
-    QueryScope, blind_index_hex, sql_table_name,
+    EngineSettings, ExecutionStage, MinCountThreshold, PercentRule, PlanRefusal, QueryError,
+    QueryLimit, QueryLimits, QueryScope, blind_index_hex, sql_table_name,
 };
 
 const CUSTOMER_KEY: &[u8] = b"tenant-42/customer/index-key";
@@ -141,7 +141,10 @@ async fn zk_mode_permits_aggregates_but_blocks_row_egress() {
         "SELECT id, total FROM invoices WHERE currency = 'USD'",
     ] {
         let err = scope.sql(blocked).await.expect_err("must be rejected");
-        assert!(matches!(err, QueryError::ZkPolicy), "query: {blocked}");
+        assert!(
+            matches!(err, QueryError::ZkPolicy(PlanRefusal::NoAggregate)),
+            "query: {blocked}: {err:?}"
+        );
     }
 }
 
@@ -155,10 +158,33 @@ async fn disabled_zk_mode_allows_row_level_queries() {
     assert_eq!(rows.as_array().expect("array").len(), 3);
 }
 
+/// SQL that does not plan fails before anything is decoded, whatever the
+/// mode: `Planning`. A failure once the query runs, which can depend on the
+/// data, is `Execution`. The API answers them with different codes.
 #[tokio::test]
-async fn querying_unregistered_table_errors() {
-    let scope = scope(ZkMode::Disabled);
-    assert!(scope.sql("SELECT * FROM missing").await.is_err());
+async fn planning_and_execution_failures_are_told_apart() {
+    for zk in [ZkMode::Disabled, ZkMode::Enabled] {
+        let mut scope = scope(zk);
+        scope.set_disclosure(Arc::new(MinCountThreshold { k: 1 }), PercentRule { p: 10 });
+        for sql in [
+            "SELECT COUNT(*) AS n FROM missing",
+            "SELECT nope, COUNT(*) AS n FROM invoices GROUP BY nope",
+            "SELECT currency, COUNT(*) AS n FROM invoices GROUP BY",
+            "SELECT currency, COUNT(*) AS n, SUM(currency) AS s FROM invoices GROUP BY currency",
+        ] {
+            let err = scope.sql(sql).await.expect_err("does not plan");
+            assert!(matches!(err, QueryError::Planning), "{zk:?} {sql}: {err:?}");
+        }
+    }
+    // Ungated, a cast that fails on a value fails while the query runs.
+    let err = scope(ZkMode::Disabled)
+        .sql("SELECT CAST(currency AS BIGINT) AS x FROM invoices")
+        .await
+        .expect_err("fails on USD");
+    assert!(
+        matches!(err, QueryError::Execution(ExecutionStage::Execute)),
+        "{err:?}"
+    );
 }
 
 // ── Table names (a dataset's slug, as its data dictionary shows it) ──

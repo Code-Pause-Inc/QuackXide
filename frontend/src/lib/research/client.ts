@@ -185,6 +185,37 @@ export interface ResolvedRequestView {
   grant?: GrantView & { budget?: BudgetView };
 }
 
+/** A refusal from the API. `code` is stable and machine-readable, and
+ *  `reason` refines it: why a query was refused (`query_rejected`), or the
+ *  size limit it exceeded (`query_limit`). The message is the API's fixed
+ *  text, which never quotes the query or the data. Tell refusals apart by
+ *  `code`, never by the message or the status alone
+ *  (`docs/RESEARCHER_GUIDE.md` lists them). */
+export class ApiRefusal extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string | null,
+    readonly reason: string | null,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiRefusal";
+  }
+}
+
+/** The refusal `response` carries. A body that is not the API's JSON (the
+ *  edge's own timeout answers with an empty one) keeps only the status. */
+export async function readRefusal(response: Response, fallback: string): Promise<ApiRefusal> {
+  const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+  const text = (value: unknown) => (typeof value === "string" ? value : null);
+  return new ApiRefusal(
+    response.status,
+    text(body?.code),
+    text(body?.reason),
+    text(body?.error) ?? fallback,
+  );
+}
+
 export class ResearchClient {
   constructor(
     private readonly baseUrl: string,
@@ -283,8 +314,8 @@ export class ResearchClient {
 
   /** Runs an aggregate query over a granted dataset. The body is the plain
    *  query, which only `dev` builds accept; a release build takes the sealed
-   *  query instead (ADR 0010, #239). Refusals carry the API's fixed message,
-   *  which never quotes data. */
+   *  query instead (ADR 0010, #239). A refusal throws an {@link ApiRefusal}
+   *  with the API's code, reason and fixed message. */
   // Sealing in the browser (#186, #239) replaces this body, not the result
   // handling.
   async researchQuery(steward: string, connector: string, sql: string): Promise<ResearchResultView> {
@@ -293,12 +324,8 @@ export class ResearchClient {
       headers: this.headers(true),
       body: JSON.stringify({ steward_tenant: steward, connector, sql }),
     });
-    if (response.status === 401) throw new Error("not authenticated");
-    if (!response.ok) {
-      const body = (await response.json().catch(() => null)) as { error?: unknown } | null;
-      const reason = typeof body?.error === "string" ? body.error : "query failed";
-      throw new Error(`${reason} (${response.status})`);
-    }
+    if (response.status === 401) throw new ApiRefusal(401, "unauthorized", null, "not authenticated");
+    if (!response.ok) throw await readRefusal(response, "query failed");
     return (await response.json()) as ResearchResultView;
   }
 

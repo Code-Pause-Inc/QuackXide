@@ -1,7 +1,23 @@
 import { useState } from "react";
 import { errorMessage } from "../../lib/format";
-import type { ResearchResultView } from "../../lib/research/client";
+import { ApiRefusal, type ResearchResultView } from "../../lib/research/client";
 import { inputCls, primaryBtnCls } from "./styles";
+
+/** What a refused run shows: the API's fixed message and, for a refused
+ *  query or a size limit, the reason code, which the researcher guide
+ *  explains. */
+interface Refusal {
+  message: string;
+  status: number | null;
+  reason: string | null;
+}
+
+function refusalOf(err: unknown): Refusal {
+  if (err instanceof ApiRefusal) {
+    return { message: err.message, status: err.status, reason: err.reason };
+  }
+  return { message: errorMessage(err, "query failed"), status: null, reason: null };
+}
 
 /** Query box and result table for one granted dataset. Every run, refused or
  *  not, may spend a unit, so the caller reloads the allowance afterwards. */
@@ -17,7 +33,7 @@ export default function QueryPanel({
   const [sql, setSql] = useState(initialSql);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<ResearchResultView | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Refusal | null>(null);
 
   const submit = async () => {
     setRunning(true);
@@ -26,7 +42,7 @@ export default function QueryPanel({
     try {
       setResult(await run(sql));
     } catch (err) {
-      setError(errorMessage(err, "query failed"));
+      setError(refusalOf(err));
     } finally {
       setRunning(false);
       onRan();
@@ -55,7 +71,14 @@ export default function QueryPanel({
       </button>
       {error && (
         <p role="alert" className="text-xs text-rose-600">
-          {error}
+          {error.message}
+          {error.status !== null && ` (${error.status})`}
+          {error.reason && (
+            <>
+              {" · reason "}
+              <code className="font-mono">{error.reason}</code>
+            </>
+          )}
         </p>
       )}
       {result && (

@@ -56,6 +56,17 @@ uses [Semantic Versioning](https://semver.org/).
   `service.start` "denied" event. Beside the dev-only local-directory
   vault, which has no conditional writes, the registries stay in memory.
 
+* Actionable refusals (P60, #318). Every API error body carries a stable
+  `code` beside its fixed message, and a refused research or zero-knowledge
+  query a `reason` naming the construct the disclosure gate refused
+  (`join`, `missing_count`, `expression_may_fail` and so on), which the
+  portal shows. The gate's refusals are typed (`PlanRefusal`,
+  `DisclosureRefusal`), and `tests/bypass.rs` asserts the reason of every
+  case. `docs/RESEARCHER_GUIDE.md` covers the table name, `COUNT(*) AS n`,
+  what a query may contain, the budget and every status and code; a test
+  runs each of its examples. A gated query's memory and time refusals keep
+  exactly the response of the disclosure-control refusal that no SQL
+  explains (`disclosure_control`, ADR 0013).
 * ADR 0016 (P61, #178) chooses the durable registry store: versioned
   JSON records in the vault's GCS bucket under `control/registry/`,
   changed only by create-only and update-if-unchanged writes, tested on
@@ -543,6 +554,12 @@ uses [Semantic Versioning](https://semver.org/).
   enrolled key's suite, not just whether one is enrolled, and refuses an
   upload in another suite itself (`enrolled_suite_mismatch`). The turns
   are taken in one process.
+* The disclosure gate refuses a query whose table is a table function
+  (`generate_series`, `range`), alone or in a subquery or CTE, with reason
+  `no_table`, as `docs/ARCHITECTURE.md` already said it did: below the
+  aggregate only a scan of a table the query scope registered passes. Such
+  a query read no dataset rows. A table function joined to the dataset was
+  already refused.
 * `POST /admin/webhooks/mor` answers a body over its 256 KiB limit with
   413, not 400.
 * `README.md` and `docs/ARCHITECTURE.md` no longer describe live
@@ -904,6 +921,16 @@ uses [Semantic Versioning](https://semver.org/).
   memory; that refusal now names the registries. Provisioning no longer
   writes the `control/tenants/{tenant}.json` marker, which nothing read;
   the tenant record in the registry store replaces it.
+* Malformed requests are refused with an `ApiError` (P60, #318): a body
+  that is not JSON or not the expected fields is 400 `malformed_request`,
+  never axum's 422, a body without a JSON content type 415
+  `unsupported_media_type`, a body over its route's limit 413
+  `payload_too_large`, and a path segment or query string that does not
+  parse 400, each with a JSON body and no serde text. SQL that does not
+  plan is now 400 `query_invalid`, apart from a query that fails while it
+  runs (400 `query_failed`), and a research query without an active grant
+  403 `grant_refused`. A stalled upload body's 408 has a JSON body too.
+
 * The research budget's charge order is settled (P54, #173): one unit is
   charged after the grant, attestation and snapshot-record checks and
   before the plaintext slot, key release, decryption and planning, with no

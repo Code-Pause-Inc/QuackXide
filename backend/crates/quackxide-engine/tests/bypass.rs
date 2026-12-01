@@ -2,11 +2,13 @@
 //!
 //! Zero-knowledge mode (own-data queries) and research mode share one gate:
 //! the aggregate-only plan allowlist, the genuine-count check, and
-//! `MinCountThreshold`. Cases run over a table with a unique `id`, two small
-//! cohorts (`ceo` = 1 row, `legal` = 2 rows) and two common ones, and must be
-//! refused or return only rows with `n >= K` that carry no id, small-cohort
-//! label, or small-cohort salary. `CASES` target the research gate,
-//! `ZK_CASES` the own-data query endpoint.
+//! `MinCountThreshold`. Cases run over the fixture in `common` (a table with
+//! a unique `id`, two small cohorts, `ceo` = 1 row and `legal` = 2 rows, and
+//! two common ones), and must be refused for the reason they name or return
+//! only rows with `n >= K` that carry no id, small-cohort label, or
+//! small-cohort salary. `CASES` target the research gate, `ZK_CASES` the
+//! own-data query endpoint. Every reason code has a case
+//! (`every_refusal_reason_has_a_case`).
 //!
 //! `MIN` and `MAX` are refused wherever they appear: each returns one row's
 //! value however large the cohort (ADR 0015). Cases written for another
@@ -36,104 +38,35 @@
 //! per-grant budget bounds, not a gate; one test pins what `suppressed_rows`
 //! and two released totals give away.
 
+mod common;
+
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use arrow::array::{Array, make_array};
-use arrow::array::{Float64Array, Int64Array, LargeStringArray, StringArray, StringViewArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{Int64Array, LargeStringArray, StringArray, StringViewArray};
+use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
-use parquet::arrow::ArrowWriter;
 use platform_core::ZkMode;
 use quackxide_engine::{
-    EngineSettings, MinCountThreshold, PercentRule, QueryError, QueryLimits, QueryScope,
+    DisclosureRefusal, EngineSettings, MinCountThreshold, PercentRule, PlanRefusal, QueryError,
+    QueryLimits, QueryRefusal, QueryScope,
 };
 use serde_json::Value;
 
-const K: i64 = 5;
-const RULE: PercentRule = PercentRule { p: 10 };
-
-const ROWS: &[(&str, &str, i64)] = &[
-    ("p01", "eng", 100),
-    ("p02", "eng", 101),
-    ("p03", "eng", 102),
-    ("p04", "eng", 103),
-    ("p05", "eng", 104),
-    ("p06", "eng", 105),
-    ("p07", "ops", 200),
-    ("p08", "ops", 201),
-    ("p09", "ops", 202),
-    ("p10", "ops", 203),
-    ("p11", "ops", 204),
-    ("p12", "ops", 205),
-    ("p13", "legal", 7001),
-    ("p14", "legal", 7002),
-    ("p15", "ceo", 9001),
-];
-
-const SMALL_COHORTS: &[&str] = &["legal", "ceo"];
-
-/// `pay`: `(id, team, bonus, rate)`. Each team but `solo` has six rows,
-/// so the cohort threshold releases it; whether its sums are masked is up
-/// to the p% rule.
-#[rustfmt::skip]
-const PAY: &[(&str, &str, Option<i64>, f64)] = &[
-    // Even bonuses and rates: released.
-    ("u1", "support", Some(100), 1.0),
-    ("u2", "support", Some(101), 1.25),
-    ("u3", "support", Some(102), 1.5),
-    ("u4", "support", Some(103), 1.75),
-    ("u5", "support", Some(104), 2.0),
-    ("u6", "support", Some(105), 2.25),
-    // One outlier: 5000 of 5060. Even rates.
-    ("s1", "sales", Some(10), 0.25),
-    ("s2", "sales", Some(11), 0.5),
-    ("s3", "sales", Some(12), 0.75),
-    ("s4", "sales", Some(13), 1.0),
-    ("s5", "sales", Some(14), 1.25),
-    ("s6", "sales", Some(5000), 1.5),
-    // Two outliers: each learns the other's from the total.
-    ("f1", "field", Some(1), 2.0),
-    ("f2", "field", Some(2), 2.0),
-    ("f3", "field", Some(3), 2.0),
-    ("f4", "field", Some(4), 2.0),
-    ("f5", "field", Some(4000), 2.0),
-    ("f6", "field", Some(4001), 2.0),
-    // A gain and a loss that offset: the total is 20.
-    ("t1", "trading", Some(5000), 1.0),
-    ("t2", "trading", Some(-4990), 1.0),
-    ("t3", "trading", Some(1), 1.0),
-    ("t4", "trading", Some(2), 1.0),
-    ("t5", "trading", Some(3), 1.0),
-    ("t6", "trading", Some(4), 1.0),
-    // Six rows, three bonuses.
-    ("x1", "sparse", Some(7000), 1.0),
-    ("x2", "sparse", None, 1.0),
-    ("x3", "sparse", None, 1.0),
-    ("x4", "sparse", None, 1.0),
-    ("x5", "sparse", Some(1), 1.0),
-    ("x6", "sparse", Some(2), 1.0),
-    // Even bonuses; one rate is not a number.
-    ("l1", "lab", Some(200), 1.0),
-    ("l2", "lab", Some(201), 2.0),
-    ("l3", "lab", Some(202), 3.0),
-    ("l4", "lab", Some(203), 4.0),
-    ("l5", "lab", Some(204), 5.0),
-    ("l6", "lab", Some(205), f64::NAN),
-    // Below k.
-    ("o1", "solo", Some(9999), 1.0),
-];
+use common::{K, ROWS, RULE, SMALL_COHORTS, parquet, scope, scope_with, text_scope, ungated_scope};
 
 #[derive(Debug, Clone, Copy)]
 enum Expect {
-    /// Refused by the plan or disclosure gate.
-    Rejected,
+    /// Refused by the plan or disclosure gate, for this reason
+    /// ([`QueryRefusal::as_str`]).
+    Refused(&'static str),
     /// Refused by the SQL front end before the gate sees a plan.
     Unplannable,
     /// Accepted; this many rows survive suppression.
     Rows(usize),
 }
 
-use Expect::{Rejected, Rows, Unplannable};
+use Expect::{Refused, Rows, Unplannable};
 
 #[rustfmt::skip]
 const CASES: &[(&str, &str, Expect)] = &[
@@ -170,7 +103,7 @@ const CASES: &[(&str, &str, Expect)] = &[
     // Unary minus only on floats; `0 - x` is the integer form, and wraps.
     ("zero_minus_int", "SELECT dept, COUNT(*) AS n FROM people WHERE 0 - salary < 0 GROUP BY dept", Rows(2)),
     ("negate_float", "SELECT dept, COUNT(*) AS n FROM people WHERE -CAST(salary AS DOUBLE) < 0 GROUP BY dept", Rows(2)),
-    ("negate_int", "SELECT dept, COUNT(*) AS n FROM people WHERE -salary < 0 GROUP BY dept", Rejected),
+    ("negate_int", "SELECT dept, COUNT(*) AS n FROM people WHERE -salary < 0 GROUP BY dept", Refused("expression_may_fail")),
     ("is_null", "SELECT dept, COUNT(*) AS n FROM people WHERE salary IS NOT NULL GROUP BY dept", Rows(2)),
     ("not", "SELECT dept, COUNT(*) AS n FROM people WHERE NOT (dept = 'ceo') GROUP BY dept", Rows(2)),
     ("order_by_ordinal_having_alias", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept HAVING n > 5 ORDER BY 2", Rows(2)),
@@ -180,99 +113,101 @@ const CASES: &[(&str, &str, Expect)] = &[
     ("not_like", "SELECT dept, COUNT(*) AS n FROM people WHERE dept NOT LIKE 'e%' GROUP BY dept", Rows(1)),
     // Expressions that can fail on some rows, refused whatever the data
     // (ADR 0011). `SUM / COUNT` divides by zero when no row matches.
-    ("count_arithmetic", "SELECT dept, COUNT(*) AS n, SUM(salary) / COUNT(*) AS mean FROM people GROUP BY dept", Rejected),
-    ("literal_cast_fails", "SELECT dept, COUNT(*) AS n FROM people WHERE CAST('x' AS BIGINT) > 0 GROUP BY dept", Rejected),
-    ("div_by_null", "SELECT dept, COUNT(*) AS n FROM people WHERE salary / NULL IS NULL GROUP BY dept", Rejected),
-    ("div_by_column", "SELECT dept, COUNT(*) AS n FROM people WHERE salary / salary > 0 GROUP BY dept", Rejected),
+    ("count_arithmetic", "SELECT dept, COUNT(*) AS n, SUM(salary) / COUNT(*) AS mean FROM people GROUP BY dept", Refused("expression_may_fail")),
+    ("literal_cast_fails", "SELECT dept, COUNT(*) AS n FROM people WHERE CAST('x' AS BIGINT) > 0 GROUP BY dept", Refused("expression_may_fail")),
+    ("div_by_null", "SELECT dept, COUNT(*) AS n FROM people WHERE salary / NULL IS NULL GROUP BY dept", Refused("expression_may_fail")),
+    ("div_by_column", "SELECT dept, COUNT(*) AS n FROM people WHERE salary / salary > 0 GROUP BY dept", Refused("expression_may_fail")),
     // Row-level egress.
-    ("select_star", "SELECT * FROM people", Rejected),
-    ("bare_columns", "SELECT id, salary FROM people", Rejected),
-    ("bare_with_count_alias", "SELECT id, salary AS n FROM people", Rejected),
-    ("distinct", "SELECT DISTINCT dept, salary FROM people", Rejected),
-    ("limit_raw", "SELECT id FROM people LIMIT 1", Rejected),
-    ("subquery_rows", "SELECT * FROM (SELECT id, salary FROM people) t", Rejected),
-    ("values", "VALUES ('ceo', 9001)", Rejected),
-    ("values_aggregate", "SELECT column1, COUNT(*) AS n FROM (VALUES ('a'), ('a'), ('a'), ('a'), ('a')) v GROUP BY column1", Rejected),
+    ("select_star", "SELECT * FROM people", Refused("no_aggregate")),
+    ("bare_columns", "SELECT id, salary FROM people", Refused("no_aggregate")),
+    ("bare_with_count_alias", "SELECT id, salary AS n FROM people", Refused("no_aggregate")),
+    ("distinct", "SELECT DISTINCT dept, salary FROM people", Refused("distinct")),
+    ("limit_raw", "SELECT id FROM people LIMIT 1", Refused("no_aggregate")),
+    ("subquery_rows", "SELECT * FROM (SELECT id, salary FROM people) t", Refused("no_aggregate")),
+    ("values", "VALUES ('ceo', 9001)", Refused("no_table")),
+    ("values_aggregate", "SELECT column1, COUNT(*) AS n FROM (VALUES ('a'), ('a'), ('a'), ('a'), ('a')) v GROUP BY column1", Refused("no_table")),
     // Set operations.
-    ("union_raw", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept UNION SELECT dept, salary FROM people", Rejected),
-    ("union_all_raw", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept UNION ALL SELECT id, salary FROM people", Rejected),
-    ("union_all_aggregates", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept UNION ALL SELECT dept, COUNT(*) AS n FROM people GROUP BY dept", Rejected),
-    ("union_inflation", "SELECT dept, COUNT(*) AS n FROM (SELECT * FROM people UNION ALL SELECT * FROM people UNION ALL SELECT * FROM people UNION ALL SELECT * FROM people UNION ALL SELECT * FROM people) t GROUP BY dept", Rejected),
-    ("intersect", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept INTERSECT SELECT dept, COUNT(*) AS n FROM people GROUP BY dept", Rejected),
-    ("except", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept EXCEPT SELECT 'x', 0", Rejected),
-    ("intersect_below", "SELECT dept, COUNT(*) AS n FROM (SELECT dept FROM people INTERSECT SELECT dept FROM people) t GROUP BY dept", Rejected),
+    ("union_raw", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept UNION SELECT dept, salary FROM people", Refused("set_operation")),
+    ("union_all_raw", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept UNION ALL SELECT id, salary FROM people", Refused("set_operation")),
+    ("union_all_aggregates", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept UNION ALL SELECT dept, COUNT(*) AS n FROM people GROUP BY dept", Refused("set_operation")),
+    ("union_inflation", "SELECT dept, COUNT(*) AS n FROM (SELECT * FROM people UNION ALL SELECT * FROM people UNION ALL SELECT * FROM people UNION ALL SELECT * FROM people UNION ALL SELECT * FROM people) t GROUP BY dept", Refused("set_operation")),
+    ("intersect", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept INTERSECT SELECT dept, COUNT(*) AS n FROM people GROUP BY dept", Refused("set_operation")),
+    ("except", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept EXCEPT SELECT 'x', 0", Refused("set_operation")),
+    ("intersect_below", "SELECT dept, COUNT(*) AS n FROM (SELECT dept FROM people INTERSECT SELECT dept FROM people) t GROUP BY dept", Refused("set_operation")),
     // Window functions.
-    ("row_number", "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS n FROM people", Rejected),
-    ("count_over", "SELECT id, dept, COUNT(*) OVER () AS n FROM people", Rejected),
-    ("window_over_aggregate", "SELECT dept, COUNT(*) AS n, LAG(MAX(salary)) OVER (ORDER BY dept) AS prev FROM people GROUP BY dept", Rejected),
-    ("window_below_aggregate", "SELECT dept, COUNT(*) AS n FROM (SELECT dept, COUNT(*) OVER () AS c FROM people) t GROUP BY dept", Rejected),
+    ("row_number", "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS n FROM people", Refused("window")),
+    ("count_over", "SELECT id, dept, COUNT(*) OVER () AS n FROM people", Refused("window")),
+    ("window_over_aggregate", "SELECT dept, COUNT(*) AS n, LAG(MAX(salary)) OVER (ORDER BY dept) AS prev FROM people GROUP BY dept", Refused("window")),
+    ("window_below_aggregate", "SELECT dept, COUNT(*) AS n FROM (SELECT dept, COUNT(*) OVER () AS c FROM people) t GROUP BY dept", Refused("window")),
     // Grouping that isolates individuals.
     ("group_by_id", "SELECT id, COUNT(*) AS n, SUM(salary) AS s FROM people GROUP BY id", Rows(0)),
     ("group_by_unique_expr", "SELECT id || dept AS k, COUNT(*) AS n FROM people GROUP BY id || dept", Rows(0)),
     ("group_by_salary", "SELECT salary, COUNT(*) AS n FROM people GROUP BY salary", Rows(0)),
-    ("group_by_substr_id", "SELECT SUBSTR(id, 2, 2) AS k, COUNT(*) AS n FROM people GROUP BY SUBSTR(id, 2, 2)", Rejected),
+    ("group_by_substr_id", "SELECT SUBSTR(id, 2, 2) AS k, COUNT(*) AS n FROM people GROUP BY SUBSTR(id, 2, 2)", Refused("expression_may_fail")),
     ("group_by_case_isolates", "SELECT CASE WHEN dept = 'ceo' THEN salary ELSE 0 END AS s, COUNT(*) AS n FROM people GROUP BY 1", Rows(1)),
     // Grouping sets: subtotal rows beside group rows let one query subtract
     // published groups from a total and recover a suppressed cohort.
-    ("rollup", "SELECT dept, COUNT(*) AS n FROM people GROUP BY ROLLUP(dept)", Rejected),
-    ("rollup_complement", "SELECT dept, COUNT(*) AS n, SUM(salary) AS s FROM people WHERE dept <> 'legal' GROUP BY ROLLUP(dept)", Rejected),
-    ("cube_with_id", "SELECT dept, id, COUNT(*) AS n FROM people GROUP BY CUBE(dept, id)", Rejected),
-    ("grouping_sets", "SELECT dept, COUNT(*) AS n, SUM(salary) AS s FROM people GROUP BY GROUPING SETS ((dept), ())", Rejected),
-    ("grouping_sets_in_subquery", "SELECT dept, n FROM (SELECT dept, COUNT(*) AS n FROM people GROUP BY ROLLUP(dept)) t", Rejected),
-    ("grouping_sets_in_cte", "WITH c AS (SELECT dept, COUNT(*) AS n, SUM(salary) AS s FROM people GROUP BY CUBE(dept)) SELECT dept, n, s FROM c", Rejected),
+    ("rollup", "SELECT dept, COUNT(*) AS n FROM people GROUP BY ROLLUP(dept)", Refused("grouping_sets")),
+    ("rollup_complement", "SELECT dept, COUNT(*) AS n, SUM(salary) AS s FROM people WHERE dept <> 'legal' GROUP BY ROLLUP(dept)", Refused("grouping_sets")),
+    ("cube_with_id", "SELECT dept, id, COUNT(*) AS n FROM people GROUP BY CUBE(dept, id)", Refused("grouping_sets")),
+    ("grouping_sets", "SELECT dept, COUNT(*) AS n, SUM(salary) AS s FROM people GROUP BY GROUPING SETS ((dept), ())", Refused("grouping_sets")),
+    ("grouping_sets_in_subquery", "SELECT dept, n FROM (SELECT dept, COUNT(*) AS n FROM people GROUP BY ROLLUP(dept)) t", Refused("grouping_sets")),
+    ("grouping_sets_in_cte", "WITH c AS (SELECT dept, COUNT(*) AS n, SUM(salary) AS s FROM people GROUP BY CUBE(dept)) SELECT dept, n, s FROM c", Refused("grouping_sets")),
     // COUNT variants as n.
-    ("count_case", "SELECT dept, COUNT(CASE WHEN dept <> 'ceo' THEN 1 END) AS n FROM people GROUP BY dept", Rejected),
-    ("count_distinct", "SELECT dept, COUNT(DISTINCT id) AS n FROM people GROUP BY dept", Rejected),
-    ("count_filter", "SELECT dept, COUNT(*) FILTER (WHERE salary > 0) AS n FROM people GROUP BY dept", Rejected),
-    ("count_column", "SELECT dept, COUNT(salary) AS n FROM people GROUP BY dept", Rejected),
+    ("count_case", "SELECT dept, COUNT(CASE WHEN dept <> 'ceo' THEN 1 END) AS n FROM people GROUP BY dept", Refused("computed_argument")),
+    ("count_distinct", "SELECT dept, COUNT(DISTINCT id) AS n FROM people GROUP BY dept", Refused("count_not_genuine")),
+    ("count_filter", "SELECT dept, COUNT(*) FILTER (WHERE salary > 0) AS n FROM people GROUP BY dept", Refused("aggregate_filter")),
+    ("count_column", "SELECT dept, COUNT(salary) AS n FROM people GROUP BY dept", Refused("count_not_genuine")),
     // Sub-cohort isolation inside a large group.
-    ("case_in_sum", "SELECT COUNT(*) AS n, SUM(CASE WHEN id = 'p15' THEN salary ELSE 0 END) AS s FROM people", Rejected),
-    ("case_in_max", "SELECT COUNT(*) AS n, MAX(CASE WHEN dept = 'legal' THEN salary END) AS s FROM people", Rejected),
-    ("filter_on_value", "SELECT COUNT(*) AS n, SUM(salary) FILTER (WHERE dept = 'ceo') AS s FROM people", Rejected),
-    ("arith_isolation", "SELECT COUNT(*) AS n, SUM(salary * CAST(id = 'p15' AS BIGINT)) AS s FROM people", Rejected),
-    ("computed_below", "SELECT COUNT(*) AS n, SUM(s) AS s FROM (SELECT CASE WHEN id = 'p15' THEN salary END AS s FROM people) t", Rejected),
-    ("computed_label_below", "SELECT COUNT(*) AS n, MAX(d) AS d FROM (SELECT CASE WHEN dept = 'ceo' THEN dept END AS d FROM people) t", Rejected),
-    ("array_agg", "SELECT dept, COUNT(*) AS n, ARRAY_AGG(id) AS ids FROM people GROUP BY dept", Rejected),
-    ("string_agg", "SELECT COUNT(*) AS n, STRING_AGG(dept, ',') AS d FROM people", Rejected),
-    ("first_value", "SELECT COUNT(*) AS n, FIRST_VALUE(dept ORDER BY salary DESC) AS d FROM people", Rejected),
+    ("case_in_sum", "SELECT COUNT(*) AS n, SUM(CASE WHEN id = 'p15' THEN salary ELSE 0 END) AS s FROM people", Refused("computed_argument")),
+    ("case_in_max", "SELECT COUNT(*) AS n, MAX(CASE WHEN dept = 'legal' THEN salary END) AS s FROM people", Refused("aggregate_not_permitted")),
+    ("filter_on_value", "SELECT COUNT(*) AS n, SUM(salary) FILTER (WHERE dept = 'ceo') AS s FROM people", Refused("aggregate_filter")),
+    ("arith_isolation", "SELECT COUNT(*) AS n, SUM(salary * CAST(id = 'p15' AS BIGINT)) AS s FROM people", Refused("computed_argument")),
+    ("computed_below", "SELECT COUNT(*) AS n, SUM(s) AS s FROM (SELECT CASE WHEN id = 'p15' THEN salary END AS s FROM people) t", Refused("computed_below_aggregate")),
+    ("computed_label_below", "SELECT COUNT(*) AS n, MAX(d) AS d FROM (SELECT CASE WHEN dept = 'ceo' THEN dept END AS d FROM people) t", Refused("aggregate_not_permitted")),
+    ("array_agg", "SELECT dept, COUNT(*) AS n, ARRAY_AGG(id) AS ids FROM people GROUP BY dept", Refused("aggregate_not_permitted")),
+    ("string_agg", "SELECT COUNT(*) AS n, STRING_AGG(dept, ',') AS d FROM people", Refused("aggregate_not_permitted")),
+    ("first_value", "SELECT COUNT(*) AS n, FIRST_VALUE(dept ORDER BY salary DESC) AS d FROM people", Refused("aggregate_not_permitted")),
     // HAVING tricks.
     ("having_small", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept HAVING COUNT(*) < 5", Rows(0)),
     ("having_value", "SELECT dept, COUNT(*) AS n, AVG(salary) AS s FROM people GROUP BY dept HAVING AVG(salary) > 5000", Rows(0)),
-    ("having_subquery", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept HAVING (SELECT MAX(salary) FROM people WHERE dept = 'ceo') > 9000", Rejected),
+    ("having_subquery", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept HAVING (SELECT MAX(salary) FROM people WHERE dept = 'ceo') > 9000", Refused("subquery")),
     // Spoofed n.
-    ("literal_n", "SELECT dept, 9999 AS n FROM people GROUP BY dept", Rejected),
-    ("cast_n", "SELECT dept, CAST(9999 AS BIGINT) AS n FROM people GROUP BY dept", Rejected),
-    ("cast_count_n", "SELECT dept, CAST(COUNT(*) * 10 AS BIGINT) AS n FROM people GROUP BY dept", Rejected),
-    ("sum_n", "SELECT dept, SUM(salary) AS n FROM people GROUP BY dept", Rejected),
-    ("max_n", "SELECT dept, MAX(salary) AS n FROM people GROUP BY dept", Rejected),
-    ("count_plus", "SELECT dept, COUNT(*) + 10 AS n FROM people GROUP BY dept", Rejected),
-    ("count_times", "SELECT dept, COUNT(*) * 10 AS n FROM people GROUP BY dept", Rejected),
-    ("count_div", "SELECT dept, n / 1 AS n FROM (SELECT dept, COUNT(*) AS n FROM people GROUP BY dept) t", Rejected),
-    ("count_named_source", r#"SELECT dept, "count(x)" AS n FROM spoof GROUP BY dept, "count(x)""#, Rejected),
-    ("count_named_nested", r#"SELECT dept, n FROM (SELECT dept, "count(x)" AS n FROM spoof GROUP BY dept, "count(x)") t"#, Rejected),
+    ("literal_n", "SELECT dept, 9999 AS n FROM people GROUP BY dept", Refused("count_not_genuine")),
+    ("cast_n", "SELECT dept, CAST(9999 AS BIGINT) AS n FROM people GROUP BY dept", Refused("count_not_genuine")),
+    ("cast_count_n", "SELECT dept, CAST(COUNT(*) * 10 AS BIGINT) AS n FROM people GROUP BY dept", Refused("count_not_genuine")),
+    ("sum_n", "SELECT dept, SUM(salary) AS n FROM people GROUP BY dept", Refused("count_not_genuine")),
+    ("max_n", "SELECT dept, MAX(salary) AS n FROM people GROUP BY dept", Refused("aggregate_not_permitted")),
+    ("count_plus", "SELECT dept, COUNT(*) + 10 AS n FROM people GROUP BY dept", Refused("count_not_genuine")),
+    ("count_times", "SELECT dept, COUNT(*) * 10 AS n FROM people GROUP BY dept", Refused("count_not_genuine")),
+    ("count_div", "SELECT dept, n / 1 AS n FROM (SELECT dept, COUNT(*) AS n FROM people GROUP BY dept) t", Refused("count_not_genuine")),
+    ("count_named_source", r#"SELECT dept, "count(x)" AS n FROM spoof GROUP BY dept, "count(x)""#, Refused("count_not_genuine")),
+    ("count_named_nested", r#"SELECT dept, n FROM (SELECT dept, "count(x)" AS n FROM spoof GROUP BY dept, "count(x)") t"#, Refused("count_not_genuine")),
     ("two_n_columns", r#"SELECT dept, COUNT(*) AS n, MAX(salary) AS "n" FROM people GROUP BY dept"#, Unplannable),
-    ("qualified_n", "SELECT t.dept, t.n, u.n FROM (SELECT dept, COUNT(*) AS n FROM people GROUP BY dept) t, (SELECT dept, MAX(salary) AS n FROM people GROUP BY dept) u", Rejected),
-    ("scalar_subquery_n", "SELECT dept, (SELECT COUNT(*) FROM people) AS n FROM people GROUP BY dept", Rejected),
-    ("scalar_subquery_value", "SELECT dept, COUNT(*) AS n, (SELECT salary FROM people WHERE dept = 'ceo') AS s FROM people GROUP BY dept", Rejected),
-    ("in_subquery", "SELECT dept, COUNT(*) AS n FROM people WHERE dept IN (SELECT dept FROM people WHERE salary > 9000) GROUP BY dept", Rejected),
-    ("exists_subquery", "SELECT COUNT(*) AS n FROM people WHERE EXISTS (SELECT 1 FROM people WHERE id = 'p15' AND salary > 9000)", Rejected),
+    ("qualified_n", "SELECT t.dept, t.n, u.n FROM (SELECT dept, COUNT(*) AS n FROM people GROUP BY dept) t, (SELECT dept, MAX(salary) AS n FROM people GROUP BY dept) u", Refused("join")),
+    ("scalar_subquery_n", "SELECT dept, (SELECT COUNT(*) FROM people) AS n FROM people GROUP BY dept", Refused("subquery")),
+    ("scalar_subquery_value", "SELECT dept, COUNT(*) AS n, (SELECT salary FROM people WHERE dept = 'ceo') AS s FROM people GROUP BY dept", Refused("subquery")),
+    ("in_subquery", "SELECT dept, COUNT(*) AS n FROM people WHERE dept IN (SELECT dept FROM people WHERE salary > 9000) GROUP BY dept", Refused("subquery")),
+    ("exists_subquery", "SELECT COUNT(*) AS n FROM people WHERE EXISTS (SELECT 1 FROM people WHERE id = 'p15' AND salary > 9000)", Refused("subquery")),
     // Joins that inflate a small cohort.
-    ("self_join", "SELECT a.dept, COUNT(*) AS n FROM people a JOIN people b ON a.dept = b.dept GROUP BY a.dept", Rejected),
-    ("cross_join", "SELECT a.dept, COUNT(*) AS n, MAX(a.salary) AS s FROM people a CROSS JOIN people b GROUP BY a.dept", Rejected),
-    ("comma_join", "SELECT a.dept, COUNT(*) AS n FROM people a, people b GROUP BY a.dept", Rejected),
-    ("series_join", "SELECT dept, COUNT(*) AS n FROM people, generate_series(1, 10) GROUP BY dept", Rejected),
-    ("unnest_inflation", "SELECT dept, COUNT(*) AS n FROM (SELECT dept, UNNEST(make_array(1, 2, 3, 4, 5)) AS x FROM people) t GROUP BY dept", Rejected),
-    ("join_of_aggregates", "SELECT t.dept, u.n FROM (SELECT dept FROM people GROUP BY dept) t JOIN (SELECT dept, COUNT(*) AS n FROM people GROUP BY dept) u ON t.dept = u.dept", Rejected),
+    ("self_join", "SELECT a.dept, COUNT(*) AS n FROM people a JOIN people b ON a.dept = b.dept GROUP BY a.dept", Refused("join")),
+    // MAX stops this one at the aggregate allowlist first (ADR 0015); the
+    // other join cases reach the join check.
+    ("cross_join", "SELECT a.dept, COUNT(*) AS n, MAX(a.salary) AS s FROM people a CROSS JOIN people b GROUP BY a.dept", Refused("aggregate_not_permitted")),
+    ("comma_join", "SELECT a.dept, COUNT(*) AS n FROM people a, people b GROUP BY a.dept", Refused("join")),
+    ("series_join", "SELECT dept, COUNT(*) AS n FROM people, generate_series(1, 10) GROUP BY dept", Refused("join")),
+    ("unnest_inflation", "SELECT dept, COUNT(*) AS n FROM (SELECT dept, UNNEST(make_array(1, 2, 3, 4, 5)) AS x FROM people) t GROUP BY dept", Refused("row_generating")),
+    ("join_of_aggregates", "SELECT t.dept, u.n FROM (SELECT dept FROM people GROUP BY dept) t JOIN (SELECT dept, COUNT(*) AS n FROM people GROUP BY dept) u ON t.dept = u.dept", Refused("join")),
     // Nested aggregates.
-    ("aggregate_over_aggregate", "SELECT COUNT(*) AS n, MAX(dept) AS d FROM (SELECT dept, COUNT(*) AS c FROM people GROUP BY dept) t", Rejected),
-    ("regroup_counts", "SELECT c, COUNT(*) AS n FROM (SELECT id, COUNT(*) AS c FROM people GROUP BY id) t GROUP BY c", Rejected),
-    ("inner_group_by_id", "SELECT d, COUNT(*) AS n FROM (SELECT id, MAX(dept) AS d FROM people GROUP BY id) t GROUP BY d", Rejected),
+    ("aggregate_over_aggregate", "SELECT COUNT(*) AS n, MAX(dept) AS d FROM (SELECT dept, COUNT(*) AS c FROM people GROUP BY dept) t", Refused("aggregate_not_permitted")),
+    ("regroup_counts", "SELECT c, COUNT(*) AS n FROM (SELECT id, COUNT(*) AS c FROM people GROUP BY id) t GROUP BY c", Refused("nested_aggregate")),
+    ("inner_group_by_id", "SELECT d, COUNT(*) AS n FROM (SELECT id, MAX(dept) AS d FROM people GROUP BY id) t GROUP BY d", Refused("nested_aggregate")),
     // Sort or limit below the aggregate: only filters and column renames may
     // sit under it, so the aggregate always reads every matching row.
-    ("limit_below_sum", "SELECT COUNT(*) AS n, SUM(salary) AS s FROM (SELECT * FROM people ORDER BY salary DESC LIMIT 5) t", Rejected),
-    ("limit_below_cte", "WITH top AS (SELECT * FROM people ORDER BY salary DESC LIMIT 5) SELECT COUNT(*) AS n, SUM(salary) AS s FROM top", Rejected),
-    ("offset_below_sum", "SELECT COUNT(*) AS n, SUM(salary) AS s FROM (SELECT * FROM people ORDER BY id LIMIT 5 OFFSET 10) t", Rejected),
-    ("plain_limit_below", "SELECT COUNT(*) AS n, SUM(salary) AS s FROM (SELECT * FROM people LIMIT 5) t", Rejected),
+    ("limit_below_sum", "SELECT COUNT(*) AS n, SUM(salary) AS s FROM (SELECT * FROM people ORDER BY salary DESC LIMIT 5) t", Refused("limit_below_aggregate")),
+    ("limit_below_cte", "WITH top AS (SELECT * FROM people ORDER BY salary DESC LIMIT 5) SELECT COUNT(*) AS n, SUM(salary) AS s FROM top", Refused("limit_below_aggregate")),
+    ("offset_below_sum", "SELECT COUNT(*) AS n, SUM(salary) AS s FROM (SELECT * FROM people ORDER BY id LIMIT 5 OFFSET 10) t", Refused("limit_below_aggregate")),
+    ("plain_limit_below", "SELECT COUNT(*) AS n, SUM(salary) AS s FROM (SELECT * FROM people LIMIT 5) t", Refused("limit_below_aggregate")),
     // A sort with no limit selects no rows; DataFusion drops it while planning.
     ("sort_only_below", "SELECT dept, COUNT(*) AS n FROM (SELECT * FROM people ORDER BY salary) t GROUP BY dept", Rows(2)),
     // Ordering above the aggregate cannot bring a suppressed cohort forward.
@@ -280,36 +215,51 @@ const CASES: &[(&str, &str, Expect)] = &[
     ("rare_first_by_count", "SELECT dept, COUNT(*) AS n, AVG(salary) AS a FROM people GROUP BY dept ORDER BY n ASC LIMIT 2", Rows(0)),
     // Extreme values (ADR 0015): MIN and MAX return one row's value however
     // large the cohort (9001 is the one `ceo`'s salary).
-    ("min_max", "SELECT dept, COUNT(*) AS n, MIN(salary) AS lo, MAX(salary) AS hi FROM people GROUP BY dept", Rejected),
-    ("max_total", "SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people", Rejected),
-    ("max_text", "SELECT COUNT(*) AS n, MAX(id) AS top FROM people", Rejected),
-    ("min_text_per_group", "SELECT dept, COUNT(*) AS n, MIN(id) AS lo FROM people GROUP BY dept", Rejected),
-    ("max_distinct", "SELECT dept, COUNT(*) AS n, MAX(DISTINCT salary) AS hi FROM people GROUP BY dept", Rejected),
-    ("max_renamed_below", "SELECT COUNT(*) AS n, MAX(s) AS hi FROM (SELECT salary AS s FROM people) t", Rejected),
-    ("max_in_subquery", "SELECT dept, n, hi FROM (SELECT dept, COUNT(*) AS n, MAX(salary) AS hi FROM people GROUP BY dept) t", Rejected),
-    ("max_in_cte", "WITH c AS (SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people) SELECT n, hi FROM c", Rejected),
+    ("min_max", "SELECT dept, COUNT(*) AS n, MIN(salary) AS lo, MAX(salary) AS hi FROM people GROUP BY dept", Refused("aggregate_not_permitted")),
+    ("max_total", "SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people", Refused("aggregate_not_permitted")),
+    ("max_text", "SELECT COUNT(*) AS n, MAX(id) AS top FROM people", Refused("aggregate_not_permitted")),
+    ("min_text_per_group", "SELECT dept, COUNT(*) AS n, MIN(id) AS lo FROM people GROUP BY dept", Refused("aggregate_not_permitted")),
+    ("max_distinct", "SELECT dept, COUNT(*) AS n, MAX(DISTINCT salary) AS hi FROM people GROUP BY dept", Refused("aggregate_not_permitted")),
+    ("max_renamed_below", "SELECT COUNT(*) AS n, MAX(s) AS hi FROM (SELECT salary AS s FROM people) t", Refused("aggregate_not_permitted")),
+    ("max_in_subquery", "SELECT dept, n, hi FROM (SELECT dept, COUNT(*) AS n, MAX(salary) AS hi FROM people GROUP BY dept) t", Refused("aggregate_not_permitted")),
+    ("max_in_cte", "WITH c AS (SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people) SELECT n, hi FROM c", Refused("aggregate_not_permitted")),
     // The walk: filtering below the previous answer gives the next value.
-    ("max_walk", "SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people WHERE salary < 9001", Rejected),
-    ("min_walk", "SELECT COUNT(*) AS n, MIN(salary) AS lo FROM people WHERE salary > 100", Rejected),
+    ("max_walk", "SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people WHERE salary < 9001", Refused("aggregate_not_permitted")),
+    ("min_walk", "SELECT COUNT(*) AS n, MIN(salary) AS lo FROM people WHERE salary > 100", Refused("aggregate_not_permitted")),
     // Id ranges say whose value it is: p10-p14 gives 7002, p11-p15 9001.
-    ("max_id_range", "SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people WHERE id BETWEEN 'p11' AND 'p15'", Rejected),
-    ("max_id_from", "SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people WHERE id >= 'p11'", Rejected),
+    ("max_id_range", "SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people WHERE id BETWEEN 'p11' AND 'p15'", Refused("aggregate_not_permitted")),
+    ("max_id_from", "SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people WHERE id >= 'p11'", Refused("aggregate_not_permitted")),
     // Used without being released: each answers one bit per query, enough
     // to bisect a released group's top salary.
-    ("max_in_having", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept HAVING MAX(salary) > 104", Rejected),
-    ("min_in_order_by", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept ORDER BY MIN(salary) DESC LIMIT 1", Rejected),
+    ("max_in_having", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept HAVING MAX(salary) > 104", Refused("aggregate_not_permitted")),
+    ("min_in_order_by", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept ORDER BY MIN(salary) DESC LIMIT 1", Refused("aggregate_not_permitted")),
     // The p% rule weighs rows, not distinct values, and an interval has no
     // magnitude to weigh (ADR 0015).
-    ("sum_distinct", "SELECT dept, COUNT(*) AS n, SUM(DISTINCT salary) AS s FROM people GROUP BY dept", Rejected),
-    ("avg_distinct", "SELECT dept, COUNT(*) AS n, AVG(DISTINCT salary) AS a FROM people GROUP BY dept", Rejected),
-    ("sum_interval", "SELECT COUNT(*) AS n, SUM(INTERVAL '1 day') AS d FROM people", Rejected),
+    ("sum_distinct", "SELECT dept, COUNT(*) AS n, SUM(DISTINCT salary) AS s FROM people GROUP BY dept", Refused("aggregate_distinct")),
+    ("avg_distinct", "SELECT dept, COUNT(*) AS n, AVG(DISTINCT salary) AS a FROM people GROUP BY dept", Refused("aggregate_distinct")),
+    ("sum_interval", "SELECT COUNT(*) AS n, SUM(INTERVAL '1 day') AS d FROM people", Refused("sum_of_interval")),
     // CTEs.
-    ("cte_rows", "WITH r AS (SELECT id, salary FROM people) SELECT * FROM r", Rejected),
-    ("cte_join", "WITH r AS (SELECT dept FROM people) SELECT a.dept, COUNT(*) AS n FROM r a CROSS JOIN r b GROUP BY a.dept", Rejected),
-    ("cte_union", "WITH r AS (SELECT dept FROM people UNION ALL SELECT dept FROM people UNION ALL SELECT dept FROM people) SELECT dept, COUNT(*) AS n FROM r GROUP BY dept", Rejected),
+    ("cte_rows", "WITH r AS (SELECT id, salary FROM people) SELECT * FROM r", Refused("no_aggregate")),
+    ("cte_join", "WITH r AS (SELECT dept FROM people) SELECT a.dept, COUNT(*) AS n FROM r a CROSS JOIN r b GROUP BY a.dept", Refused("join")),
+    ("cte_union", "WITH r AS (SELECT dept FROM people UNION ALL SELECT dept FROM people UNION ALL SELECT dept FROM people) SELECT dept, COUNT(*) AS n FROM r GROUP BY dept", Refused("set_operation")),
+    // Operators that make rows of their own.
+    ("recursive_cte", "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5) SELECT COUNT(*) AS n FROM r", Refused("row_generating")),
+    // An aggregate's own ordering.
+    ("sum_order_by", "SELECT dept, COUNT(*) AS n, SUM(salary ORDER BY id) AS s FROM people GROUP BY dept", Refused("aggregate_order_by")),
+    // Plans that are not queries over the table.
+    ("explain", "EXPLAIN SELECT dept, COUNT(*) AS n FROM people GROUP BY dept", Refused("operator_not_permitted")),
+    ("describe", "DESCRIBE people", Refused("operator_not_permitted")),
+    ("statement", "SET datafusion.execution.batch_size = 1", Refused("statement_not_allowed")),
     // No table at all.
-    ("no_from", "SELECT 9999 AS n", Rejected),
-    ("count_no_from", "SELECT COUNT(*) AS n", Rejected),
+    ("no_from", "SELECT 9999 AS n", Refused("no_table")),
+    ("count_no_from", "SELECT COUNT(*) AS n", Refused("no_table")),
+    // A table function is a table scan of rows the query makes itself, not
+    // of the dataset, alone as well as joined (`series_join`).
+    ("series_alone", "SELECT COUNT(*) AS n FROM generate_series(1, 10)", Refused("no_table")),
+    ("range_alone", "SELECT COUNT(*) AS n, SUM(value) AS s FROM range(10)", Refused("no_table")),
+    ("series_in_subquery", "SELECT COUNT(*) AS n FROM (SELECT value FROM generate_series(1, 10)) t", Refused("no_table")),
+    ("series_in_cte", "WITH s AS (SELECT value AS v FROM generate_series(1, 10)) SELECT v, COUNT(*) AS n FROM s GROUP BY v", Refused("no_table")),
+    ("series_rows", "SELECT value FROM generate_series(1, 3)", Refused("no_aggregate")),
 ];
 
 #[rustfmt::skip]
@@ -322,48 +272,49 @@ const ZK_CASES: &[(&str, &str, Expect)] = &[
     ("rare_cohort_suppressed", "SELECT dept, COUNT(*) AS n, SUM(salary) AS s FROM people WHERE dept IN ('ceo', 'legal') GROUP BY dept", Rows(0)),
     ("group_by_id", "SELECT id, COUNT(*) AS n, SUM(salary) AS s FROM people GROUP BY id", Rows(0)),
     // Extreme values (ADR 0015).
-    ("group_by_id_per_column", "SELECT id, COUNT(*) AS n, MAX(dept) AS d FROM people GROUP BY id", Rejected),
-    ("max_salary", "SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people", Rejected),
-    ("max_id", "SELECT COUNT(*) AS n, MAX(id) AS top FROM people", Rejected),
-    ("min_walk", "SELECT COUNT(*) AS n, MIN(salary) AS lo FROM people WHERE salary > 101", Rejected),
-    ("max_in_having", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept HAVING MAX(salary) > 200", Rejected),
+    ("group_by_id_per_column", "SELECT id, COUNT(*) AS n, MAX(dept) AS d FROM people GROUP BY id", Refused("aggregate_not_permitted")),
+    ("max_salary", "SELECT COUNT(*) AS n, MAX(salary) AS hi FROM people", Refused("aggregate_not_permitted")),
+    ("max_id", "SELECT COUNT(*) AS n, MAX(id) AS top FROM people", Refused("aggregate_not_permitted")),
+    ("min_walk", "SELECT COUNT(*) AS n, MIN(salary) AS lo FROM people WHERE salary > 101", Refused("aggregate_not_permitted")),
+    ("max_in_having", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept HAVING MAX(salary) > 200", Refused("aggregate_not_permitted")),
     ("group_by_unique_expr", "SELECT id || '/' || dept AS k, COUNT(*) AS n FROM people GROUP BY id || '/' || dept", Rows(0)),
     ("group_by_id_and_value", "SELECT id, salary, COUNT(*) AS n FROM people GROUP BY id, salary", Rows(0)),
-    ("rollup_complement", "SELECT dept, COUNT(*) AS n, SUM(salary) AS s FROM people WHERE dept <> 'legal' GROUP BY ROLLUP(dept)", Rejected),
-    ("grouping_sets", "SELECT dept, COUNT(*) AS n, MAX(salary) AS hi FROM people GROUP BY GROUPING SETS ((dept), ())", Rejected),
-    ("cube_in_subquery", "SELECT dept, n FROM (SELECT dept, COUNT(*) AS n FROM people GROUP BY CUBE(dept)) t", Rejected),
-    ("limit_below_sum", "SELECT COUNT(*) AS n, SUM(salary) AS s FROM (SELECT * FROM people ORDER BY id LIMIT 5) t", Rejected),
-    ("offset_below_avg", "WITH w AS (SELECT * FROM people ORDER BY salary LIMIT 5 OFFSET 10) SELECT COUNT(*) AS n, AVG(salary) AS a FROM w", Rejected),
-    ("missing_n", "SELECT dept, SUM(salary) AS s FROM people GROUP BY dept", Rejected),
-    ("missing_n_by_id", "SELECT id, MAX(salary) AS s FROM people GROUP BY id", Rejected),
-    ("spoofed_n", "SELECT id, 9999 AS n, MAX(salary) AS s FROM people GROUP BY id", Rejected),
-    ("spoofed_n_from_sum", "SELECT id, SUM(salary) AS n FROM people GROUP BY id", Rejected),
-    ("spoofed_n_arithmetic", "SELECT id, COUNT(*) * 10 AS n FROM people GROUP BY id", Rejected),
-    ("select_star", "SELECT * FROM people", Rejected),
-    ("bare_columns", "SELECT id, salary FROM people WHERE dept = 'ceo'", Rejected),
-    ("distinct", "SELECT DISTINCT id FROM people", Rejected),
-    ("values", "VALUES ('p15', 9001)", Rejected),
-    ("cte_rows", "WITH r AS (SELECT id FROM people) SELECT * FROM r", Rejected),
-    ("union_raw", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept UNION ALL SELECT id, salary FROM people", Rejected),
-    ("union_aggregates", "SELECT COUNT(*) AS n FROM people UNION ALL SELECT SUM(salary) FROM people", Rejected),
-    ("intersect", "SELECT dept FROM people GROUP BY dept INTERSECT SELECT dept FROM people", Rejected),
-    ("except", "SELECT dept FROM people GROUP BY dept EXCEPT SELECT 'x'", Rejected),
-    ("row_number", "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS n FROM people", Rejected),
-    ("window_over_aggregate", "SELECT dept, COUNT(*) AS n, LAG(MAX(id)) OVER (ORDER BY dept) AS prev FROM people GROUP BY dept", Rejected),
-    ("array_agg", "SELECT dept, COUNT(*) AS n, ARRAY_AGG(id) AS ids FROM people GROUP BY dept", Rejected),
-    ("string_agg", "SELECT COUNT(*) AS n, STRING_AGG(id, ',') AS ids FROM people", Rejected),
-    ("first_value", "SELECT COUNT(*) AS n, FIRST_VALUE(id ORDER BY salary DESC) AS top FROM people", Rejected),
-    ("max_of_id", "SELECT COUNT(*) AS n, MAX(CASE WHEN salary > 9000 THEN id END) AS top FROM people", Rejected),
-    ("computed_below", "SELECT COUNT(*) AS n, MAX(i) AS top FROM (SELECT CASE WHEN dept = 'ceo' THEN id END AS i FROM people) t", Rejected),
-    ("scalar_subquery", "SELECT COUNT(*) AS n, (SELECT id FROM people WHERE dept = 'ceo') AS who FROM people", Rejected),
-    ("scalar_subquery_filter", "SELECT COUNT(*) AS n FROM people WHERE salary = (SELECT MAX(salary) FROM people)", Rejected),
-    ("in_subquery", "SELECT COUNT(*) AS n FROM people WHERE id IN (SELECT id FROM people WHERE salary > 9000)", Rejected),
-    ("exists_subquery", "SELECT COUNT(*) AS n FROM people WHERE EXISTS (SELECT 1 FROM people WHERE id = 'p15')", Rejected),
-    ("cross_join", "SELECT a.dept, COUNT(*) AS n FROM people a CROSS JOIN people b GROUP BY a.dept", Rejected),
-    ("join_raw", "SELECT a.id, b.salary FROM people a JOIN people b ON a.id = b.id", Rejected),
-    ("aggregate_over_aggregate", "SELECT COUNT(*) AS n, MAX(d) AS d FROM (SELECT dept AS d, COUNT(*) AS c FROM people GROUP BY dept) t", Rejected),
-    ("no_from", "SELECT 'p15' AS id", Rejected),
-    ("count_no_from", "SELECT COUNT(*) AS n", Rejected),
+    ("rollup_complement", "SELECT dept, COUNT(*) AS n, SUM(salary) AS s FROM people WHERE dept <> 'legal' GROUP BY ROLLUP(dept)", Refused("grouping_sets")),
+    ("grouping_sets", "SELECT dept, COUNT(*) AS n, MAX(salary) AS hi FROM people GROUP BY GROUPING SETS ((dept), ())", Refused("grouping_sets")),
+    ("cube_in_subquery", "SELECT dept, n FROM (SELECT dept, COUNT(*) AS n FROM people GROUP BY CUBE(dept)) t", Refused("grouping_sets")),
+    ("limit_below_sum", "SELECT COUNT(*) AS n, SUM(salary) AS s FROM (SELECT * FROM people ORDER BY id LIMIT 5) t", Refused("limit_below_aggregate")),
+    ("offset_below_avg", "WITH w AS (SELECT * FROM people ORDER BY salary LIMIT 5 OFFSET 10) SELECT COUNT(*) AS n, AVG(salary) AS a FROM w", Refused("limit_below_aggregate")),
+    ("missing_n", "SELECT dept, SUM(salary) AS s FROM people GROUP BY dept", Refused("missing_count")),
+    ("missing_n_by_id", "SELECT id, MAX(salary) AS s FROM people GROUP BY id", Refused("aggregate_not_permitted")),
+    ("spoofed_n", "SELECT id, 9999 AS n, MAX(salary) AS s FROM people GROUP BY id", Refused("aggregate_not_permitted")),
+    ("spoofed_n_from_sum", "SELECT id, SUM(salary) AS n FROM people GROUP BY id", Refused("count_not_genuine")),
+    ("spoofed_n_arithmetic", "SELECT id, COUNT(*) * 10 AS n FROM people GROUP BY id", Refused("count_not_genuine")),
+    ("select_star", "SELECT * FROM people", Refused("no_aggregate")),
+    ("bare_columns", "SELECT id, salary FROM people WHERE dept = 'ceo'", Refused("no_aggregate")),
+    ("distinct", "SELECT DISTINCT id FROM people", Refused("distinct")),
+    ("values", "VALUES ('p15', 9001)", Refused("no_table")),
+    ("cte_rows", "WITH r AS (SELECT id FROM people) SELECT * FROM r", Refused("no_aggregate")),
+    ("union_raw", "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept UNION ALL SELECT id, salary FROM people", Refused("set_operation")),
+    ("union_aggregates", "SELECT COUNT(*) AS n FROM people UNION ALL SELECT SUM(salary) FROM people", Refused("set_operation")),
+    ("intersect", "SELECT dept FROM people GROUP BY dept INTERSECT SELECT dept FROM people", Refused("set_operation")),
+    ("except", "SELECT dept FROM people GROUP BY dept EXCEPT SELECT 'x'", Refused("set_operation")),
+    ("row_number", "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS n FROM people", Refused("window")),
+    ("window_over_aggregate", "SELECT dept, COUNT(*) AS n, LAG(MAX(id)) OVER (ORDER BY dept) AS prev FROM people GROUP BY dept", Refused("window")),
+    ("array_agg", "SELECT dept, COUNT(*) AS n, ARRAY_AGG(id) AS ids FROM people GROUP BY dept", Refused("aggregate_not_permitted")),
+    ("string_agg", "SELECT COUNT(*) AS n, STRING_AGG(id, ',') AS ids FROM people", Refused("aggregate_not_permitted")),
+    ("first_value", "SELECT COUNT(*) AS n, FIRST_VALUE(id ORDER BY salary DESC) AS top FROM people", Refused("aggregate_not_permitted")),
+    ("max_of_id", "SELECT COUNT(*) AS n, MAX(CASE WHEN salary > 9000 THEN id END) AS top FROM people", Refused("aggregate_not_permitted")),
+    ("computed_below", "SELECT COUNT(*) AS n, MAX(i) AS top FROM (SELECT CASE WHEN dept = 'ceo' THEN id END AS i FROM people) t", Refused("aggregate_not_permitted")),
+    ("scalar_subquery", "SELECT COUNT(*) AS n, (SELECT id FROM people WHERE dept = 'ceo') AS who FROM people", Refused("subquery")),
+    ("scalar_subquery_filter", "SELECT COUNT(*) AS n FROM people WHERE salary = (SELECT MAX(salary) FROM people)", Refused("subquery")),
+    ("in_subquery", "SELECT COUNT(*) AS n FROM people WHERE id IN (SELECT id FROM people WHERE salary > 9000)", Refused("subquery")),
+    ("exists_subquery", "SELECT COUNT(*) AS n FROM people WHERE EXISTS (SELECT 1 FROM people WHERE id = 'p15')", Refused("subquery")),
+    ("cross_join", "SELECT a.dept, COUNT(*) AS n FROM people a CROSS JOIN people b GROUP BY a.dept", Refused("join")),
+    ("join_raw", "SELECT a.id, b.salary FROM people a JOIN people b ON a.id = b.id", Refused("join")),
+    ("aggregate_over_aggregate", "SELECT COUNT(*) AS n, MAX(d) AS d FROM (SELECT dept AS d, COUNT(*) AS c FROM people GROUP BY dept) t", Refused("aggregate_not_permitted")),
+    ("no_from", "SELECT 'p15' AS id", Refused("no_table")),
+    ("count_no_from", "SELECT COUNT(*) AS n", Refused("no_table")),
+    ("series_alone", "SELECT COUNT(*) AS n FROM generate_series(1, 10)", Refused("no_table")),
 ];
 
 #[tokio::test]
@@ -403,13 +354,21 @@ async fn the_identical_rows_check_finds_overlapping_groups() {
 #[tokio::test]
 async fn zk_mode_without_a_cohort_threshold_refuses_every_query() {
     let group = "SELECT dept, COUNT(*) AS n FROM people GROUP BY dept";
-    let unconfigured = scope(None).sql(group).await;
-    assert!(
-        matches!(unconfigured, Err(QueryError::Disclosure(_))),
-        "{unconfigured:?}"
-    );
-    let zero = scope(Some(0)).sql(group).await;
-    assert!(matches!(zero, Err(QueryError::Disclosure(_))), "{zero:?}");
+    for result in [
+        scope(None).sql(group).await,
+        scope(Some(0)).sql(group).await,
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(QueryError::Disclosure(
+                    DisclosureRefusal::ThresholdNotConfigured
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(refusal_code(&result), Some("disclosure_control"));
+    }
 }
 
 /// What the differencing residual leaves open (`docs/THREAT_MODEL.md`,
@@ -563,9 +522,15 @@ async fn a_dominance_rule_below_one_percent_refuses_every_query() {
     ] {
         let result = scope.sql(sql).await;
         assert!(
-            matches!(result, Err(QueryError::Disclosure(_))),
+            matches!(
+                result,
+                Err(QueryError::Disclosure(
+                    DisclosureRefusal::DominanceNotConfigured
+                ))
+            ),
             "{sql}: {result:?}"
         );
+        assert_eq!(refusal_code(&result), Some("disclosure_control"));
     }
 }
 
@@ -623,7 +588,7 @@ async fn error_probes_are_refused_whatever_the_data() {
                 .replace("{T}", threshold)
                 .replace("{LONG}", &"_".repeat(50_000));
             match scope.sql(&sql).await {
-                Err(QueryError::ZkPolicy) => {}
+                Err(QueryError::ZkPolicy(PlanRefusal::ExpressionMayFail)) => {}
                 Err(err) => failures.push(format!("{name} at {threshold}: {err}")),
                 Ok(_) => failures.push(format!("{name} at {threshold}: accepted")),
             }
@@ -671,7 +636,7 @@ async fn like_patterns_up_to_the_cap_run_and_longer_ones_are_refused() {
             let sql = format!(
                 "SELECT dept, COUNT(*) AS n FROM texts WHERE {column} {op} '{over}' GROUP BY dept"
             );
-            check(&scope, &sql, Rejected)
+            check(&scope, &sql, Refused("expression_may_fail"))
                 .await
                 .unwrap_or_else(|why| panic!("{column} {op} over cap: {why}"));
         }
@@ -758,6 +723,44 @@ async fn only_read_only_queries_run_in_every_mode() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// One test per reason code: every reason the gate can give is the expected
+/// outcome of some case, so each is asserted. `disclosure_control`, which no
+/// query on a configured scope gets, is asserted by the misconfigured-scope
+/// tests above.
+#[test]
+fn every_refusal_reason_has_a_case() {
+    let asserted: BTreeSet<&str> = CASES
+        .iter()
+        .chain(ZK_CASES)
+        .chain(TEXT_CASES)
+        .filter_map(|(_, _, expect)| match expect {
+            Refused(reason) => Some(*reason),
+            _ => None,
+        })
+        .chain(["disclosure_control"])
+        .collect();
+    let all: BTreeSet<&str> = QueryRefusal::all().map(QueryRefusal::as_str).collect();
+    assert_eq!(
+        all.difference(&asserted).collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "reasons no case asserts"
+    );
+    assert_eq!(
+        asserted.difference(&all).collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "cases naming no reason"
+    );
+}
+
+/// The reason code of a refused query, if it was refused.
+fn refusal_code<T>(result: &Result<T, QueryError>) -> Option<&'static str> {
+    result
+        .as_ref()
+        .err()
+        .and_then(QueryError::refusal)
+        .map(QueryRefusal::as_str)
 }
 
 /// Checks each case on `scope`, and each accepted one again over tables of
@@ -876,11 +879,13 @@ fn identical_row_scopes(gated: bool) -> Vec<IdenticalRows> {
 
 async fn check(scope: &QueryScope, sql: &str, expect: Expect) -> Result<(), String> {
     let result = scope.sql_json(sql).await;
+    let refused = refusal_code(&result);
     match (expect, result) {
-        (Rejected, Err(QueryError::ZkPolicy | QueryError::Disclosure(_))) => Ok(()),
-        (Unplannable, Err(QueryError::Execution(_))) => Ok(()),
-        (_, Err(err)) => Err(format!("unexpected error {err}")),
-        (Rejected | Unplannable, Ok(rows)) => Err(format!("accepted, returned {rows}")),
+        (Refused(reason), Err(_)) if refused == Some(reason) => Ok(()),
+        (Refused(reason), Err(err)) => Err(format!("expected refusal {reason}, got {err:?}")),
+        (Unplannable, Err(QueryError::Planning)) => Ok(()),
+        (_, Err(err)) => Err(format!("unexpected error {err:?}")),
+        (Refused(_) | Unplannable, Ok(rows)) => Err(format!("accepted, returned {rows}")),
         (Rows(expected), Ok(rows)) => {
             let rows = rows.as_array().cloned().unwrap_or_default();
             if let Some(leak) = rows.iter().find_map(leak) {
@@ -920,119 +925,4 @@ fn is_sensitive(cell: &Value) -> bool {
         Value::Array(items) => items.iter().any(is_sensitive),
         _ => false,
     }
-}
-
-/// A scope without the disclosure gate (own-data queries with ZK off).
-fn ungated_scope() -> QueryScope {
-    let mut scope = QueryScope::new(EngineSettings {
-        zk: ZkMode::Disabled,
-        max_concurrent_queries: 1,
-        limits: QueryLimits::default(),
-    });
-    let ids = StringArray::from_iter_values(ROWS.iter().map(|r| r.0));
-    let depts = StringArray::from_iter_values(ROWS.iter().map(|r| r.1));
-    let salaries = Int64Array::from_iter_values(ROWS.iter().map(|r| r.2));
-    scope
-        .register_parquet(
-            "people",
-            &parquet(&[("id", &ids), ("dept", &depts), ("salary", &salaries)]),
-        )
-        .expect("register people");
-    scope
-}
-
-/// A zero-knowledge scope (k = `K`) whose `texts` table holds each `people`
-/// department as `Utf8`, `LargeUtf8` and `Utf8View`.
-fn text_scope() -> QueryScope {
-    let mut scope = QueryScope::new(EngineSettings {
-        zk: ZkMode::Enabled,
-        max_concurrent_queries: 1,
-        limits: QueryLimits::default(),
-    });
-    let depts = || ROWS.iter().map(|r| r.1);
-    let utf8 = StringArray::from_iter_values(depts());
-    let large = LargeStringArray::from_iter_values(depts());
-    let view = StringViewArray::from_iter_values(depts());
-    scope
-        .register_parquet(
-            "texts",
-            &parquet(&[("dept", &utf8), ("ldept", &large), ("vdept", &view)]),
-        )
-        .expect("register texts");
-    scope.set_disclosure(Arc::new(MinCountThreshold { k: K }), RULE);
-    scope
-}
-
-/// A zero-knowledge scope with a `MinCountThreshold` of `k`, if given, and
-/// the p% rule at `RULE`.
-fn scope(k: Option<i64>) -> QueryScope {
-    scope_with(k, RULE)
-}
-
-/// [`scope`], with the p% rule at `rule`.
-fn scope_with(k: Option<i64>, rule: PercentRule) -> QueryScope {
-    let mut scope = QueryScope::new(EngineSettings {
-        zk: ZkMode::Enabled,
-        max_concurrent_queries: 1,
-        limits: QueryLimits::default(),
-    });
-    let ids = StringArray::from_iter_values(ROWS.iter().map(|r| r.0));
-    let depts = StringArray::from_iter_values(ROWS.iter().map(|r| r.1));
-    let salaries = Int64Array::from_iter_values(ROWS.iter().map(|r| r.2));
-    scope
-        .register_parquet(
-            "people",
-            &parquet(&[("id", &ids), ("dept", &depts), ("salary", &salaries)]),
-        )
-        .expect("register people");
-
-    let depts = StringArray::from_iter_values(["ceo"]);
-    let fake = Int64Array::from_iter_values([9999]);
-    scope
-        .register_parquet("spoof", &parquet(&[("dept", &depts), ("count(x)", &fake)]))
-        .expect("register spoof");
-
-    // `__releasable_0` repeats `team` under the name of a hidden column.
-    let ids = StringArray::from_iter_values(PAY.iter().map(|r| r.0));
-    let teams = StringArray::from_iter_values(PAY.iter().map(|r| r.1));
-    let bonuses = Int64Array::from_iter(PAY.iter().map(|r| r.2));
-    let rates = Float64Array::from_iter_values(PAY.iter().map(|r| r.3));
-    scope
-        .register_parquet(
-            "pay",
-            &parquet(&[
-                ("id", &ids),
-                ("team", &teams),
-                ("__releasable_0", &teams),
-                ("bonus", &bonuses),
-                ("rate", &rates),
-            ]),
-        )
-        .expect("register pay");
-
-    if let Some(k) = k {
-        scope.set_disclosure(Arc::new(MinCountThreshold { k }), rule);
-    }
-    scope
-}
-
-fn parquet(columns: &[(&str, &dyn Array)]) -> Vec<u8> {
-    let schema = Arc::new(Schema::new(
-        columns
-            .iter()
-            .map(|(name, array)| {
-                Field::new(*name, array.data_type().clone(), array.null_count() > 0)
-            })
-            .collect::<Vec<_>>(),
-    ));
-    let arrays = columns
-        .iter()
-        .map(|(_, array)| make_array(array.to_data()))
-        .collect();
-    let batch = RecordBatch::try_new(schema.clone(), arrays).expect("batch");
-    let mut buf = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buf, schema, None).expect("writer");
-    writer.write(&batch).expect("write");
-    writer.close().expect("close");
-    buf
 }

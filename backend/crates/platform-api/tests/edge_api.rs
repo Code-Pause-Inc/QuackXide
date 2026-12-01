@@ -1,5 +1,6 @@
 //! The HTTP edge: the page policy and security headers on every response,
-//! including refusals, and oversized bodies refused with 413.
+//! including refusals, oversized bodies refused with 413, and malformed
+//! requests refused with a JSON body and a stable code.
 
 mod common;
 
@@ -123,10 +124,128 @@ async fn oversized_bodies_are_refused_with_headers() {
         .chain(admin_cases.into_iter().map(with_auth(&admin)));
     for (auth, (method, uri, mime, size)) in cases {
         let headers = [auth, content_type(mime)];
-        let (status, response, _) =
+        let (status, response, body) =
             send_with_headers(&app, method, &uri, &headers, vec![b'a'; size]).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{method} {uri}");
         assert_edge_headers(&response, &format!("{method} {uri}"));
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        assert_eq!(body["code"], "payload_too_large", "{method} {uri}: {body}");
+    }
+}
+
+/// Every route that reads a JSON body, a typed path or a query string
+/// refuses a malformed one with an `ApiError`: a JSON body holding a fixed
+/// message and a stable code, never the extractor's text, which quotes
+/// serde's error. A body that is JSON of the wrong shape is 400, as a syntax
+/// error is, never 422, which on the query routes means a refused query.
+#[tokio::test]
+async fn malformed_requests_are_refused_with_a_code() {
+    let app = build_app(state());
+    let token = common::token_for(SECRET, TenantId::generate());
+    let admin = common::admin_token(SECRET);
+    let object = "00000000-0000-0000-0000-000000000001";
+    let tenant = "00000000-0000-0000-0000-000000000002";
+    let manifest = format!("/api/v1/drive/objects/{object}/manifest");
+    let toggle = format!("/admin/tenants/{tenant}/connectors/quickbooks");
+    let json_routes = [
+        ("POST", "/api/v1/query", &token),
+        ("POST", "/api/v1/grants", &token),
+        ("POST", "/api/v1/grants/g1/budget", &token),
+        ("POST", "/api/v1/research/query", &token),
+        ("PUT", manifest.as_str(), &token),
+        ("PUT", "/api/v1/drive/enrollment", &token),
+        ("POST", "/api/v1/catalog", &token),
+        ("POST", "/api/v1/catalog/l1/request", &token),
+        ("POST", "/api/v1/research/requests/r1/approve", &token),
+        ("POST", toggle.as_str(), &admin),
+    ];
+    let unsupported = serde_json::json!({
+        "error": "expected a JSON body (Content-Type: application/json)",
+        "code": "unsupported_media_type",
+    });
+    let malformed =
+        |message: &str| serde_json::json!({ "error": message, "code": "malformed_request" });
+    let mut cases = Vec::new();
+    for (method, uri, token) in json_routes {
+        let auth = bearer(token);
+        // The approval's body is optional, so a request without a content
+        // type is one without a body, not a refusal.
+        if !uri.ends_with("/approve") {
+            cases.push((
+                method,
+                uri.to_owned(),
+                vec![auth.clone()],
+                "{}",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                unsupported.clone(),
+            ));
+        }
+        let text = content_type("text/plain");
+        cases.push((
+            method,
+            uri.to_owned(),
+            vec![auth.clone(), text],
+            "{}",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            unsupported.clone(),
+        ));
+        let json = content_type("application/json");
+        cases.push((
+            method,
+            uri.to_owned(),
+            vec![auth.clone(), json.clone()],
+            "{not json",
+            StatusCode::BAD_REQUEST,
+            malformed("request body is not valid JSON"),
+        ));
+        // Valid JSON, not the route's shape: axum's extractor says 422.
+        cases.push((
+            method,
+            uri.to_owned(),
+            vec![auth, json],
+            r#""a string""#,
+            StatusCode::BAD_REQUEST,
+            malformed("request body does not have the expected fields"),
+        ));
+    }
+    // A typed path segment that does not parse, and a query string that
+    // does not.
+    let chunk = format!("/api/v1/drive/objects/{object}/chunks/first");
+    for method in ["GET", "PUT"] {
+        cases.push((
+            method,
+            chunk.clone(),
+            vec![bearer(&token)],
+            "",
+            StatusCode::BAD_REQUEST,
+            malformed("invalid path parameter"),
+        ));
+    }
+    let nonce = "/api/v1/attestation?nonce=a&nonce=b".to_owned();
+    cases.push((
+        "GET",
+        nonce,
+        vec![],
+        "",
+        StatusCode::BAD_REQUEST,
+        malformed("invalid query string"),
+    ));
+
+    for (method, uri, headers, body, status, expected) in cases {
+        let context = format!("{method} {uri} {body:?}");
+        let (got, response, bytes) =
+            send_with_headers(&app, method, &uri, &headers, body.as_bytes().to_vec()).await;
+        assert_eq!(got, status, "{context}");
+        assert_edge_headers(&response, &context);
+        assert_eq!(
+            response
+                .get("content-type")
+                .map(|v| v.to_str().expect("ascii")),
+            Some("application/json"),
+            "{context}"
+        );
+        let got: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert_eq!(got, expected, "{context}");
     }
 }
 

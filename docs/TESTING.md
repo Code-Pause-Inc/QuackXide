@@ -13,7 +13,7 @@ except fuzzing; `CONTRIBUTING.md` lists what CI runs on each pull request.
 | Registry conformance | `backend/crates/platform-tenancy/src/conformance.rs` and `conformance/`, run from each registry backend's unit tests | `in_memory_ledger_passes_the_conformance_checks` in `backend/crates/platform-tenancy/src/budget.rs` |
 | API integration tests | `backend/crates/platform-api/tests/*.rs` | `backend/crates/platform-api/tests/research_api.rs` |
 | Audit assertions | `backend/crates/platform-api/tests/audit_coverage.rs` | the same file |
-| Disclosure attacks | `backend/crates/quackxide-engine/tests/bypass.rs` | add a case to `CASES`, `ZK_CASES` or `DOMINANCE_CASES` |
+| Disclosure attacks | `backend/crates/quackxide-engine/tests/bypass.rs` | add a case to `CASES`, `ZK_CASES` or `DOMINANCE_CASES`, with the reason it is refused for |
 | Property tests (Rust) | `proptest!` blocks inside a crate's unit tests | `backend/crates/platform-auth/src/verify.rs` |
 | Property tests (TypeScript) | `frontend/src/**/*.property.test.ts` (fast-check) | `frontend/src/lib/vault/wire.property.test.ts` |
 | Frontend unit tests | `frontend/src/**/*.test.ts` (vitest `node` project) | `frontend/src/lib/vault/wire.test.ts` |
@@ -167,14 +167,23 @@ Two rules come from `backend/crates/platform-telemetry/src/capture.rs`:
 ### Disclosure attacks
 
 `bypass.rs` runs adversarial queries against the zero-knowledge and research
-gates. Each case must be refused or return only rows with `n >= K` that
-carry no identifier or small-cohort value. An accepted case also runs over
+gates, over the fixture in `quackxide-engine/tests/common/mod.rs`. Each case
+must be refused for the reason it names (`Refused("join")`, the code the
+API returns as `reason`) or return only rows with `n >= K` that carry no
+identifier or small-cohort value, and every reason has a case
+(`every_refusal_reason_has_a_case`). An accepted case also runs over
 tables of identical rows (one row, and `K + 1` copies of it, for each
 department), where it must count each row at most once and count some
 row, so no accepted shape returns overlapping groups. A dominated sum is
 not a value that check can recognise, so `DOMINANCE_CASES` compare whole
 results. A new disclosure rule or query shape adds cases here, not a new
-file. `disclosure.rs` beside it covers the gate's expected behaviour, and
+file, and a new refusal reason adds its code to `PlanRefusal` or
+`DisclosureRefusal`, a case here and an example in
+`docs/RESEARCHER_GUIDE.md`. `researcher_guide.rs` runs every SQL example in
+that guide over the same fixture and checks the outcome its first comment
+line states (`-- Rows:`, `-- Suppressed:`, `-- Refused:` or
+`-- Error: query_invalid`), and that every reason has an example.
+`disclosure.rs` beside it covers the gate's expected behaviour, and
 `docs/THREAT_MODEL.md`'s A1 table names the tests behind each control:
 name a new test there when it covers a row.
 

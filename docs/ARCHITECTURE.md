@@ -508,14 +508,17 @@ POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none wit
   truncated. The pool does not track the rows collected for a result, so
   without a disclosure policy the result streams and the query stops at
   the first row over the limit; with one, suppression sees the whole
-  aggregate, whose groups the pool held. Each size limit is refused with 422 and a message of its own,
-  never the 400 of SQL that cannot run, and each limit refusal is an
+  aggregate, whose groups the pool held. Each size limit is refused with 422, code `query_limit`,
+  the limit's name as `reason` and a message of its own, never the 400 of
+  SQL that cannot run, and each limit refusal is an
   `engine.query` "denied" event of reason class `resource` naming the
   limit. A research query is
   charged before all of them (see "Rate level" below). In a gated query
   (ZK own-data or research), running out of memory or time can depend on
   rows that suppression withholds. Both refusals get exactly the response
-  of a disclosure-control refusal (422), and only the audit event names
+  of the disclosure-control refusal that no SQL explains (422,
+  `query_rejected`, reason `disclosure_control`), which a misconfigured
+  threshold or dominance rule also gets, and only the audit event names
   the limit.
 * **The snapshot as written.** Before any key is released or budget
   charged, the query reads the newest snapshot's plaintext record (a
@@ -538,7 +541,8 @@ POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none wit
   gate as research access: the plan allowlist, a genuine `COUNT(*) AS n`,
   the p% rule for sums and means (`RESEARCH_DOMINANCE_PERCENT`), and
   suppression of cohorts below `RESEARCH_MIN_COHORT_SIZE` (see "Research
-  access" below). Refusals return HTTP 422; results report
+  access" below). Refusals return HTTP 422 with code `query_rejected` and
+  a reason (see "Refusals" under "HTTP edge"); results report
   `suppressed_rows`. A ZK scope without a threshold, or with `k = 0` or
   `p = 0`, refuses every query.
 * **What the ZK gate does not bound.** On own-data queries it stops a
@@ -649,7 +653,9 @@ Four enforcement layers at one choke point, all in code:
 
 * **Plan level** (`policy::is_aggregate_only` + `disclosure::verify_count_column`,
   shared with ZK mode): an allowlist, not a denylist. A plan is a single
-  table scan, optionally filtered or column-renamed (nothing else may sit
+  scan of a dataset table, one the query scope registered, so never a
+  table function such as `generate_series`, whose rows the query makes
+  itself; optionally filtered or column-renamed (nothing else may sit
   below the aggregate, so it reads every matching row), feeding exactly
   one `Aggregate` with plain `GROUP BY`, with only projection, filter,
   sort, and limit above it. Aggregates are limited to `COUNT`, `SUM` and
@@ -670,8 +676,13 @@ Four enforcement layers at one choke point, all in code:
   than 0 and −1, `CASE`, `COALESCE`, `NULLIF`, `lower`, `upper`,
   `TRY_CAST`, and casts that accept every value; the gate evaluates
   constant subexpressions itself. A failure on some rows would otherwise
-  answer a question about rows that suppression hides. `tests/bypass.rs` holds the adversarial cases; add to
-  it whenever the allowlist changes.
+  answer a question about rows that suppression hides. A refusal names its
+  reason (`policy::PlanRefusal`, `disclosure::DisclosureRefusal`), the first
+  construct the gate refuses walking down from the top of the plan; the
+  plan follows from the SQL and the schema alone, so a reason describes the
+  query, never the data. `tests/bypass.rs` holds the adversarial cases,
+  each with the reason it is refused for, and has a case for every reason;
+  add to it whenever the allowlist changes.
 * **Cell level** (`dominance::mask_dominated`, ADR 0015): once the plan
   passes the gate, the engine adds one hidden aggregate per `SUM` or `AVG`
   argument to the plan's `Aggregate`, and a projection directly above it
@@ -704,8 +715,9 @@ Four enforcement layers at one choke point, all in code:
   which returns 429 with a `research.budget` event. Everything after the
   charge costs the unit, failures included: no plaintext slot (503), a key
   release, storage or decode failure, a dataset that does not match its
-  declaration, a resource limit, and a plan-gate (422) or execution (400)
-  refusal. Probing the plan gate therefore costs budget, and so does an
+  declaration, a resource limit, a plan-gate refusal (422), and SQL that
+  does not plan or fails while it runs (400, `query_invalid` and
+  `query_failed`). Probing the plan gate therefore costs budget, and so does an
   outage after the charge, which the steward can top up. A charge the
   ledger cannot make because its store is down is neither: it returns 502
   with a `research.budget` "failed" event, never the 429 of exhaustion,
@@ -750,10 +762,10 @@ the granting steward only, and do not expire. A grant covers one dataset of
 one steward: another steward's dataset of the same slug, or another of the
 steward's datasets, is refused as if there were no grant. That refusal
 (403, an `auth.decision` denial) comes before the attestation gate and the
-budget charge, and is byte-identical whether the grant never existed or was
-revoked and whether the steward and dataset exist, so it leaks nothing
-about existence. A malformed steward id or slug is refused with 400 first,
-from the request alone. Budget standing is visible to the grant's parties
+budget charge, and is byte-identical (code `grant_refused`) whether the
+grant never existed or was revoked and whether the steward and dataset
+exist, so it leaks nothing about existence. A malformed steward id or slug
+is refused with 400 (`malformed_request`) first, from the request alone. Budget standing is visible to the grant's parties
 only; revoke and top-up are steward-only. `DELETE /api/v1/grants/{id}`,
 `GET /api/v1/grants/{id}/budget` and `POST /api/v1/grants/{id}/budget`
 answer a grant id that is unknown and one the caller may not act on with
@@ -825,8 +837,8 @@ the steward describes, each a name, a type family and an optional
 description. The server cannot read the columns without decrypting, so
 the steward declares them, and nothing checks them against the data. The
 API refuses more than 512 columns, a name a declared schema could not
-hold or one given twice, or a description over 500 characters (400), and
-a dictionary not of that shape (422); a re-publish replaces the columns.
+hold or one given twice, a description over 500 characters, or a
+dictionary not of that shape (400); a re-publish replaces the columns.
 `GET /api/v1/connectors` gives the columns each built-in connector's
 mapper writes, which the publish form starts a connector dataset's
 dictionary from; an upload's starts from the schema it declared, as the
@@ -1041,7 +1053,7 @@ record per security-relevant action, `target: SECURITY_AUDIT_EVENT`, fields
 | `tenant.provisioned` | Provisioning, suspension, connector toggles; research grants created, re-activated, refused and revoked, and refused revokes |
 | `data.access` | Every vault read, write, delete, and list — including misses; each steward upload's stored object, commit, pruned or unprunable superseded snapshot, pruned leftover objects at the committed version, and refusal |
 | `connector.sync` | Each sealed dataset flush, snapshot commit, and pruned or unprunable superseded snapshot |
-| `engine.query` | Every confidential query that passes the attestation gate (a research query also its charge), with metering fields: "ok"; "denied" for a refusal, with its reason class `reason=plan`, `count_column`, `threshold_configuration`, `execution` or `resource` (a resource limit also names it, `limit=<name>`); and "failed" for a failure (5xx), before or in the engine. Never the SQL. Every charged research query is one record |
+| `engine.query` | Every confidential query that passes the attestation gate (a research query also its charge), with metering fields: "ok"; "denied" for a refusal, with its reason class `reason=plan`, `count_column`, `threshold_configuration`, `execution` (SQL that does not plan or fails while it runs) or `resource` (a resource limit also names it, `limit=<name>`); and "failed" for a failure (5xx), before or in the engine. Never the SQL, and never the finer reason the caller is told, which would tell the operator about a sealed query's SQL. Every charged research query is one record |
 | `auth.decision` | Every rejected token, admin denial, signature rejection, and research query without an active grant |
 | `research.budget` | Budget top-ups, exhaustion refusals, refused top-ups and budget reads, and a research query's charge that the ledger could not make ("failed") |
 | `research.catalog` | Listing and access-request lifecycle, including a refused publish |
@@ -1105,8 +1117,9 @@ turns the stream off. `audit_records_ignore_the_operational_filter` in
 Query content stays out of the operational log. `tracing-subscriber` is
 built without its `log` bridge (`backend/Cargo.toml`), so DataFusion and
 sqlparser output, which quotes SQL text and plan literals, is never logged
-by any binary. `QueryError::Parquet` and `QueryError::Execution` hold a
-fixed stage, never upstream error text, which can quote cell values.
+by any binary. `QueryError` holds no upstream error text, which can quote
+cell values: `QueryError::Parquet` and `QueryError::Execution` hold a fixed
+stage, and planning and serialization failures hold nothing.
 `platform-api/tests/log_leak.rs` runs a research query at `RUST_LOG=trace`
 whose SQL literal and failing cell value are unique, and checks that
 neither reaches a log line, an audit record or the HTTP response.
@@ -1136,7 +1149,8 @@ router. Layers, outermost first:
    carries exactly one of each.
 2. **Request metrics** (`metrics::track`), so timeouts and caught panics
    are counted.
-3. **Panic containment.** A handler panic answers 500 `{"error":"internal"}`
+3. **Panic containment.** A handler panic answers 500
+   `{"error":"internal","code":"internal"}`
    and the edge logs one `tracing::error!` with a fixed message and no
    panic text (not a security audit event). The process's panic hook
    (`platform_telemetry::install_panic_hook`, installed by `init_from_env`
@@ -1166,6 +1180,29 @@ value, and no `no-store`. `frontend/scripts/csp-smoke.mjs`
 (`check-page-headers.sh --smoke`, the `browser` workflow) loads the page in
 Chromium and runs a worker operation that instantiates the wasm module, and
 fails on any policy violation.
+
+**Refusals.** Every refusal and failure a handler returns is an
+`ApiError`, whose body is JSON: `error`, a fixed message that never holds
+input, data or upstream error text; `code`, a stable machine-readable code
+(`ApiError::code`); and `reason`, for a refused query (`query_rejected`, the
+gate's reason) or a size limit (`query_limit`, the limit's name). Clients
+tell refusals apart by `code`, never by the message or the status alone:
+the three 503s of missing wiring are `attestation_unavailable`,
+`query_unavailable` and `research_unavailable`. Handlers extract through
+`platform_api::extract` (`Json`, `Path`, `Query`, `Body`), not axum's
+extractors, so a malformed request is an `ApiError` too: a body that is not
+JSON or not the expected fields, or a path segment or query string that
+does not parse (400 `malformed_request`), a body without a JSON content
+type (415 `unsupported_media_type`), and a body over its route's limit (413
+`payload_too_large`). A malformed body is 400, never axum's 422, so on the
+query routes 422 means a refused query or a size limit. The upload routes'
+body gap answers 408 `request_timeout`. `docs/RESEARCHER_GUIDE.md` lists
+every code with its status, and the `error_contract` tests in
+`platform-api` check both against `ApiError`;
+`malformed_requests_are_refused_with_a_code` (`edge_api.rs`) covers every
+route that reads a JSON body, a typed path or a query string. Only the
+server timeout's 503 and the router's own 404 and 405, for a route it does
+not know, have empty bodies.
 
 There is no CORS layer: the page and the API share one origin (ADR 0005),
 so no cross-origin caller is allowed. The release build refuses a non-empty
