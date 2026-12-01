@@ -29,8 +29,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::{Extension, Json};
+use axum::Extension;
+use axum::extract::State;
 use platform_config::ResearchConfig;
 use platform_core::{ColumnType, ConnectorSlug, MAX_DECLARED_COLUMNS, TenantId, is_column_name};
 use platform_storage::VaultStore;
@@ -43,6 +43,7 @@ use platform_tenancy::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::extract::{Json, Path};
 use crate::{ApiError, AppState, AuthedTenant, research_service};
 
 /// Stores backing the research-access layer.

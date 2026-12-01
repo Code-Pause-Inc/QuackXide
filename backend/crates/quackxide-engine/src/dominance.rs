@@ -45,7 +45,7 @@ use datafusion::logical_expr::{
     GroupsAccumulator, LogicalPlan, Projection, Signature, Volatility,
 };
 
-use crate::policy::aggregate_call;
+use crate::policy::{PlanRefusal, aggregate_call};
 use crate::{DisclosureRefusal, QueryError};
 
 /// The p% rule's parameter. `p` is an integer percent; below 1 is a
@@ -60,9 +60,9 @@ impl PercentRule {
     /// Refuses a rule that would release every sum ([`QueryError::Disclosure`]).
     pub(crate) fn check(self) -> Result<Self, QueryError> {
         if self.p < 1 {
-            return Err(QueryError::Disclosure(DisclosureRefusal::Configuration(
-                "the dominance rule is not configured",
-            )));
+            return Err(QueryError::Disclosure(
+                DisclosureRefusal::DominanceNotConfigured,
+            ));
         }
         Ok(self)
     }
@@ -77,7 +77,8 @@ pub(crate) fn is_masked(call: &AggregateFunction) -> bool {
 /// Masks dominated sums and means in a plan that passed the gate
 /// (`policy::is_aggregate_only`), which holds exactly one `Aggregate`. A
 /// `SUM` or `AVG` with `DISTINCT`, or over a type with no magnitude
-/// (intervals), is refused with [`QueryError::ZkPolicy`].
+/// (intervals), is refused with [`QueryError::ZkPolicy`]. A rewrite that
+/// cannot be built is [`QueryError::Planning`]: it reads only the plan.
 pub(crate) fn mask_dominated(
     plan: LogicalPlan,
     rule: PercentRule,
@@ -103,8 +104,9 @@ pub(crate) fn mask_dominated(
     match rewritten {
         Ok(rewritten) if aggregates == 1 => Ok(rewritten.data),
         // The gate admits one aggregate; anything else is not masked.
-        Ok(_) => Err(QueryError::ZkPolicy),
-        Err(_) => Err(QueryError::Execution(crate::ExecutionStage::Plan)),
+        Ok(_) if aggregates == 0 => Err(QueryError::ZkPolicy(PlanRefusal::NoAggregate)),
+        Ok(_) => Err(QueryError::ZkPolicy(PlanRefusal::NestedAggregate)),
+        Err(_) => Err(QueryError::Planning),
     }
 }
 
@@ -114,18 +116,22 @@ fn mask_aggregate(aggregate: Aggregate, rule: PercentRule) -> Result<LogicalPlan
     // Each argument once: AVG(x) takes the decision of SUM(x).
     let mut arguments: Vec<Expr> = Vec::new();
     for expr in &aggregate.aggr_expr {
-        let call = aggregate_call(expr).ok_or(QueryError::ZkPolicy)?;
+        let call =
+            aggregate_call(expr).ok_or(QueryError::ZkPolicy(PlanRefusal::AggregateNotPermitted))?;
         if !is_masked(call) {
             continue;
         }
         let [argument] = call.params.args.as_slice() else {
-            return Err(QueryError::ZkPolicy);
+            return Err(QueryError::ZkPolicy(PlanRefusal::ComputedArgument));
         };
         let data_type = argument
             .get_type(aggregate.input.schema().as_ref())
-            .map_err(|_| QueryError::Execution(crate::ExecutionStage::Plan))?;
-        if call.params.distinct || !has_magnitude(&data_type) {
-            return Err(QueryError::ZkPolicy);
+            .map_err(|_| QueryError::Planning)?;
+        if call.params.distinct {
+            return Err(QueryError::ZkPolicy(PlanRefusal::AggregateDistinct));
+        }
+        if !has_magnitude(&data_type) {
+            return Err(QueryError::ZkPolicy(PlanRefusal::SumOfInterval));
         }
         if !arguments.contains(argument) {
             arguments.push(argument.clone());
@@ -135,7 +141,7 @@ fn mask_aggregate(aggregate: Aggregate, rule: PercentRule) -> Result<LogicalPlan
         return Ok(LogicalPlan::Aggregate(aggregate));
     }
 
-    let planning = |_: DataFusionError| QueryError::Execution(crate::ExecutionStage::Plan);
+    let planning = |_: DataFusionError| QueryError::Planning;
     let schema = Arc::clone(&aggregate.schema);
     let group_len = aggregate.group_expr_len().map_err(planning)?;
     let names = hidden_names(&schema, arguments.len());
@@ -195,7 +201,7 @@ fn mask_aggregate(aggregate: Aggregate, rule: PercentRule) -> Result<LogicalPlan
     // Everything above the aggregate resolves its columns by qualifier and
     // name, so the projection must give back the aggregate's own.
     if !same_columns(&schema, &projection.schema) {
-        return Err(QueryError::Execution(crate::ExecutionStage::Plan));
+        return Err(QueryError::Planning);
     }
     Ok(LogicalPlan::Projection(projection))
 }

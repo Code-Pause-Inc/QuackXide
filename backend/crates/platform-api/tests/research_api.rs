@@ -369,6 +369,7 @@ async fn refused_attestation_charges_no_budget() {
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
         assert_eq!(body["error"], "enclave attestation unavailable");
+        assert_eq!(body["code"], "attestation_unavailable");
 
         let (status, budget) = call(
             &app,
@@ -636,8 +637,11 @@ async fn researcher_cannot_egress_raw_rows_or_skip_count() {
     .await;
     let rtoken = token_for(researcher);
 
+    // Each refusal is 422 `query_rejected` with the reason its SQL gives.
+    let rejected = |reason: &str, message: &str| serde_json::json!({ "error": message, "code": "query_rejected", "reason": reason });
+
     // Raw-row egress → 422 (ZK aggregate-only gate).
-    let (status, _) = post(
+    let (status, body) = post(
         &app,
         "/api/v1/research/query",
         &rtoken,
@@ -647,6 +651,13 @@ async fn researcher_cannot_egress_raw_rows_or_skip_count() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        rejected(
+            "no_aggregate",
+            "the query must aggregate: row-level results are not permitted"
+        )
+    );
 
     // Statements other than a read-only query → 422, and nothing is written.
     let target = std::env::temp_dir().join(format!("qx-copy-research-{}.csv", std::process::id()));
@@ -655,12 +666,19 @@ async fn researcher_cannot_egress_raw_rows_or_skip_count() {
         target.display()
     );
     let body = serde_json::json!({ "steward_tenant": steward.to_string(), "connector": "health", "sql": sql });
-    let (status, _) = post(&app, "/api/v1/research/query", &rtoken, &body.to_string()).await;
+    let (status, body) = post(&app, "/api/v1/research/query", &rtoken, &body.to_string()).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        rejected(
+            "statement_not_allowed",
+            "only read-only queries are permitted"
+        )
+    );
     assert!(!target.exists(), "COPY wrote decrypted rows to disk");
 
     // Aggregate without the cohort-size column → 422 (disclosure control).
-    let (status, _) = post(
+    let (status, body) = post(
         &app,
         "/api/v1/research/query",
         &rtoken,
@@ -670,9 +688,16 @@ async fn researcher_cannot_egress_raw_rows_or_skip_count() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        rejected(
+            "missing_count",
+            "queries must include COUNT(*) AS n (the cohort size)"
+        )
+    );
 
     // MAX returns one row's value, however large the cohort → 422 (ADR 0015).
-    let (status, _) = post(
+    let (status, body) = post(
         &app,
         "/api/v1/research/query",
         &rtoken,
@@ -682,6 +707,13 @@ async fn researcher_cannot_egress_raw_rows_or_skip_count() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        rejected(
+            "aggregate_not_permitted",
+            "only COUNT, SUM and AVG are permitted"
+        )
+    );
 }
 
 const SYNTHETIC: &str = "upload_cohort";
@@ -869,10 +901,14 @@ async fn error_probe_gets_the_same_refusal_whatever_the_data() {
             "SELECT condition, COUNT(*) AS n FROM health WHERE age / (CASE WHEN condition = 'rare_disease' AND age > {threshold} THEN 0 ELSE 1 END) > 0 GROUP BY condition"
         );
         let body = serde_json::json!({ "steward_tenant": steward.to_string(), "connector": "health", "sql": sql });
-        let (status, _) = post(&app, "/api/v1/research/query", &rtoken, &body.to_string()).await;
+        let (status, body) = post(&app, "/api/v1/research/query", &rtoken, &body.to_string()).await;
         assert_eq!(
             status,
             StatusCode::UNPROCESSABLE_ENTITY,
+            "threshold {threshold}"
+        );
+        assert_eq!(
+            body["reason"], "expression_may_fail",
             "threshold {threshold}"
         );
     }
@@ -1892,6 +1928,10 @@ async fn nonexistent_or_revoked_dataset_gets_the_same_refusal_as_an_ungranted_on
 
     let ungranted = raw_research_query(&app, researcher, &steward, "health").await;
     assert_eq!(ungranted.0, StatusCode::FORBIDDEN, "{}", ungranted.2);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ungranted.2).expect("json"),
+        serde_json::json!({ "error": "no active grant for this dataset", "code": "grant_refused" })
+    );
     for (who, owner, connector) in [
         (revoked_researcher, steward.as_str(), "health"),
         (researcher, nobody.as_str(), "health"),
@@ -1909,7 +1949,10 @@ async fn nonexistent_or_revoked_dataset_gets_the_same_refusal_as_an_ungranted_on
     ] {
         let (status, _, body) = raw_research_query(&app, researcher, owner, connector).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{owner}/{connector}");
-        assert_eq!(body, format!(r#"{{"error":"{error}"}}"#));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).expect("json"),
+            serde_json::json!({ "error": error, "code": "malformed_request" })
+        );
     }
 }
 

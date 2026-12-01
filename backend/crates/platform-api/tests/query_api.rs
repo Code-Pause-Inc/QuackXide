@@ -181,6 +181,7 @@ async fn query_is_refused_when_attestation_is_required_and_fails() {
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
         assert_eq!(body["error"], "enclave attestation unavailable");
+        assert_eq!(body["code"], "attestation_unavailable");
     }
 }
 
@@ -220,6 +221,7 @@ async fn query_refuses_every_tampered_simulated_token() {
             body["error"], "enclave attestation unavailable",
             "{tamper:?}"
         );
+        assert_eq!(body["code"], "attestation_unavailable");
     }
 }
 
@@ -1257,14 +1259,22 @@ struct GatedRefusals {
 }
 
 /// One case of [`gated_cases`]: its limits, which key open is slowed and
-/// for how long ([`Observe::slow_call`]), and its SQL.
-type GatedCase = (QueryLimits, Option<(usize, Duration)>, &'static str);
+/// for how long ([`Observe::slow_call`]), its SQL, and the cohort size, if
+/// the service's is replaced.
+type GatedCase = (
+    QueryLimits,
+    Option<(usize, Duration)>,
+    &'static str,
+    Option<u64>,
+);
 
 /// The memory, time and disclosure cases of [`GatedRefusals`], in that
-/// order, as limits, a slowed key open and SQL: the memory
+/// order, as limits, a slowed key open, SQL and a cohort size: the memory
 /// pool too small for any aggregation, or a time limit that passes while
 /// the snapshot's object opens. The disclosure case runs under the
-/// defaults.
+/// defaults with a cohort size below the floor, which disclosure control
+/// refuses with the reason (`disclosure_control`) that a query's SQL
+/// cannot explain.
 fn gated_cases() -> [GatedCase; 3] {
     let defaults = QueryLimits::default();
     [
@@ -1275,6 +1285,7 @@ fn gated_cases() -> [GatedCase; 3] {
             },
             None,
             RESEARCH_SQL,
+            None,
         ),
         (
             QueryLimits {
@@ -1283,9 +1294,9 @@ fn gated_cases() -> [GatedCase; 3] {
             },
             Some((2, HOLD)),
             RESEARCH_SQL,
+            None,
         ),
-        // No `COUNT(*) AS n`: refused by disclosure control.
-        (defaults, None, BY_CURRENCY),
+        (defaults, None, RESEARCH_SQL, Some(0)),
     ]
 }
 
@@ -1295,7 +1306,7 @@ fn gated_cases() -> [GatedCase; 3] {
 async fn research_refusals() -> GatedRefusals {
     let capture = platform_telemetry::capture::AuditCapture::install();
     let mut responses = Vec::new();
-    for (limits, slow_call, sql) in gated_cases() {
+    for (limits, slow_call, sql, min_cohort) in gated_cases() {
         let steward = TenantId::generate();
         let researcher = TenantId::generate();
         let keypair = TenantKeypair::generate(EnvelopeSuite::CURRENT);
@@ -1314,9 +1325,15 @@ async fn research_refusals() -> GatedRefusals {
             dev_attestation(),
             false,
         );
+        // After `with_research`, which sets the research service's `k`.
+        let service = service.with_research(research.clone());
+        let service = match min_cohort {
+            Some(k) => service.with_min_cohort(k),
+            None => service,
+        };
         let app = build_app(AppState {
             research: Some(research.clone()),
-            query: Some(Arc::new(service.with_research(research.clone()))),
+            query: Some(Arc::new(service)),
             ..app_state(SECRET, vault)
         });
         let body = serde_json::json!({
@@ -1341,7 +1358,7 @@ async fn research_refusals() -> GatedRefusals {
 async fn own_data_refusals(zk: ZkMode) -> GatedRefusals {
     let capture = platform_telemetry::capture::AuditCapture::install();
     let mut responses = Vec::new();
-    for (limits, slow_call, sql) in gated_cases() {
+    for (limits, slow_call, sql, min_cohort) in gated_cases() {
         let tenant = TenantId::generate();
         let keypair = TenantKeypair::generate(EnvelopeSuite::CURRENT);
         let vault = synced_vault(tenant, &keypair, 1).await;
@@ -1359,6 +1376,10 @@ async fn own_data_refusals(zk: ZkMode) -> GatedRefusals {
             dev_attestation(),
             false,
         );
+        let service = match min_cohort {
+            Some(k) => service.with_min_cohort(k),
+            None => service,
+        };
         let app = build_app(AppState {
             query: Some(Arc::new(service)),
             ..app_state(SECRET, vault)
@@ -1400,7 +1421,9 @@ async fn a_researcher_cannot_tell_a_memory_or_time_refusal_from_a_disclosure_ref
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(body).expect("json"),
         serde_json::json!({
-            "error": "query rejected by disclosure control (see cohort-size rules)"
+            "error": "query rejected by disclosure control (see cohort-size rules)",
+            "code": "query_rejected",
+            "reason": "disclosure_control",
         })
     );
     assert_eq!(refusals.memory, refusals.disclosure, "memory");
@@ -1803,7 +1826,7 @@ async fn a_stored_object_with_a_corrupt_data_page_is_502() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         message,
-        "row-level egress is not permitted in zero-knowledge mode"
+        "the query must aggregate: row-level results are not permitted"
     );
 }
 
@@ -1866,4 +1889,5 @@ async fn grant_routes_without_research_config_report_research_unavailable() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(body["error"], "research access not configured");
+    assert_eq!(body["code"], "research_unavailable");
 }

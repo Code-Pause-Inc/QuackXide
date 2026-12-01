@@ -10,12 +10,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
@@ -25,6 +25,8 @@ use platform_config::PlatformConfig;
 use platform_core::{ConnectorSlug, ObjectId, QueryLimit, SecretString, TenantId};
 use platform_storage::{StorageError, TenantPaths, VaultStore};
 use platform_telemetry::{AuditKind, security_audit_event};
+use quackxide_engine::QueryRefusal;
+use quackxide_engine::disclosure::{DISCLOSURE_CONTROL, DISCLOSURE_CONTROL_MESSAGE};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::timeout::TimeoutLayer;
@@ -36,6 +38,7 @@ mod datasets;
 #[cfg(feature = "dev")]
 pub mod dev;
 pub mod edge;
+pub mod extract;
 pub mod key_release;
 mod metrics;
 pub mod query;
@@ -46,6 +49,7 @@ pub mod sealed;
 pub mod sweep;
 pub mod wiring;
 use admin::ProvisioningService;
+use extract::{Body, Json, Path, Query};
 use query::{ConnectorQueryService, GrantRequest, QueryRequest, ResearchRequest, TopUpRequest};
 use research::ResearchService;
 
@@ -112,10 +116,19 @@ struct ListEntry {
 
 // ── Errors ───────────────────────────────────────────────────────────────────
 
+/// Every refusal and failure the API answers with. The body is JSON:
+/// `error`, a fixed message that never holds input, data or upstream error
+/// text; `code`, a stable machine-readable code ([`code`](Self::code)); and,
+/// for a refused query or a size limit, `reason` ([`reason`](Self::reason)).
+/// `docs/RESEARCHER_GUIDE.md` lists them.
 #[derive(Clone)]
 pub enum ApiError {
     Unauthorized,
     Forbidden,
+    /// A research query without an active grant for the dataset it names
+    /// (403). The same whether the grant never existed or was revoked, and
+    /// whether the steward and dataset exist.
+    GrantRefused,
     AuthNotConfigured,
     NotFound,
     /// A create-only or conditional write lost to an existing object (409).
@@ -123,7 +136,21 @@ pub enum ApiError {
     /// As [`Conflict`](Self::Conflict), for a request that conflicts with
     /// existing state; the message says what to do instead.
     ConflictWith(&'static str),
+    /// A malformed request, refused from the request alone (400): a body or
+    /// path that does not parse, or an id that is not one. A research query
+    /// refused so is not charged.
     BadRequest(&'static str),
+    /// A body sent without a JSON content type (415).
+    UnsupportedMediaType,
+    /// An upload body that stopped arriving for longer than the gap the
+    /// upload routes allow (408).
+    RequestTimeout,
+    /// The query's SQL could not be planned (400): a syntax error, an
+    /// unknown table, column or function, or a type mismatch. A research
+    /// query is charged before it is planned.
+    QueryInvalid,
+    /// The query failed while it ran (400), after the charge.
+    QueryFailed,
     /// A backend failed in a way retrying does not fix (502).
     Backend,
     /// The server's own state is wrong, for example a stored enrollment
@@ -158,8 +185,9 @@ pub enum ApiError {
     /// The stored response for this request nonce has expired: re-seal
     /// under a new nonce (409).
     ResponseExpired,
-    /// Query rejected by the zero-knowledge policy gate.
-    QueryRejected(&'static str),
+    /// Query refused by the disclosure gate (422), for a reason the query
+    /// itself gives: what it asks, never what the data holds.
+    QueryRejected(QueryRefusal),
     /// Research query refused: the grant's query budget is spent. The
     /// steward can restore access with a top-up.
     BudgetExhausted,
@@ -215,15 +243,24 @@ impl From<StorageError> for ApiError {
 }
 
 impl ApiError {
-    /// Stable metrics label for this kind of refusal; never the message.
+    /// Stable metrics label for this kind of refusal; never the message. A
+    /// gated query's memory and time refusals keep their limit's kind here,
+    /// since the metrics are served only on the operator's loopback
+    /// listener. A query that does not plan or fails to run stays
+    /// `bad_request`, as its audit record's class is `execution` for both.
     fn kind(&self) -> &'static str {
         match self {
             ApiError::Unauthorized => "unauthorized",
             ApiError::Forbidden => "forbidden",
+            ApiError::GrantRefused => "grant_refused",
             ApiError::AuthNotConfigured => "auth_not_configured",
             ApiError::NotFound => "not_found",
             ApiError::Conflict | ApiError::ConflictWith(_) => "conflict",
-            ApiError::BadRequest(_) => "bad_request",
+            ApiError::BadRequest(_) | ApiError::QueryInvalid | ApiError::QueryFailed => {
+                "bad_request"
+            }
+            ApiError::UnsupportedMediaType => "unsupported_media_type",
+            ApiError::RequestTimeout => "request_timeout",
             ApiError::Backend => "backend",
             ApiError::Internal => "internal",
             ApiError::StorageUnavailable => "storage_unavailable",
@@ -249,6 +286,61 @@ impl ApiError {
             ApiError::QueryLimit(QueryLimit::Time)
             | ApiError::GatedQueryLimit(QueryLimit::Time) => "query_timed_out",
             ApiError::QueryLimit(_) | ApiError::GatedQueryLimit(_) => "query_limit",
+        }
+    }
+
+    /// The stable code in the response body, by which a client tells
+    /// refusals apart, never by the message. A gated query's memory and
+    /// time refusals are exactly a disclosure-control refusal (ADR 0013).
+    pub fn code(&self) -> &'static str {
+        match self {
+            ApiError::Unauthorized => "unauthorized",
+            ApiError::Forbidden => "forbidden",
+            ApiError::GrantRefused => "grant_refused",
+            ApiError::AuthNotConfigured => "auth_not_configured",
+            ApiError::NotFound => "not_found",
+            ApiError::Conflict | ApiError::ConflictWith(_) => "conflict",
+            ApiError::BadRequest(_) => "malformed_request",
+            ApiError::UnsupportedMediaType => "unsupported_media_type",
+            ApiError::RequestTimeout => "request_timeout",
+            ApiError::QueryInvalid => "query_invalid",
+            ApiError::QueryFailed => "query_failed",
+            ApiError::Backend => "backend",
+            ApiError::Internal => "internal",
+            ApiError::StorageUnavailable => "storage_unavailable",
+            ApiError::QueryUnavailable => "query_unavailable",
+            ApiError::ResearchUnavailable => "research_unavailable",
+            ApiError::ProvisioningUnavailable => "provisioning_unavailable",
+            ApiError::ConnectorTogglesDisabled => "connector_toggles_disabled",
+            ApiError::WebhookNotConfigured => "webhook_not_configured",
+            ApiError::AttestationUnavailable => "attestation_unavailable",
+            ApiError::Reattest => "reattest",
+            ApiError::NonceUsed => "nonce_used",
+            ApiError::QueryRunning => "query_running",
+            ApiError::ResponseExpired => "response_expired",
+            ApiError::QueryRejected(_) | ApiError::GatedQueryLimit(_) => "query_rejected",
+            ApiError::BudgetExhausted => "budget_exhausted",
+            ApiError::ListTooLarge => "list_too_large",
+            ApiError::PayloadTooLarge(_) => "payload_too_large",
+            ApiError::MalformedUpload(_) => "malformed_upload",
+            ApiError::SchemaMismatch => "schema_mismatch",
+            ApiError::StaleSnapshot => "stale_snapshot",
+            ApiError::DatasetMismatch => "dataset_mismatch",
+            ApiError::QueryLimit(QueryLimit::SlotWait) => "query_busy",
+            ApiError::QueryLimit(QueryLimit::Time) => "query_timed_out",
+            ApiError::QueryLimit(_) => "query_limit",
+        }
+    }
+
+    /// What refines [`code`](Self::code): the reason a query was refused
+    /// (`query_rejected`), or the size limit it exceeded (`query_limit`).
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            ApiError::QueryRejected(refusal) => Some(refusal.as_str()),
+            ApiError::GatedQueryLimit(_) => Some(DISCLOSURE_CONTROL),
+            ApiError::QueryLimit(QueryLimit::SlotWait | QueryLimit::Time) => None,
+            ApiError::QueryLimit(limit) => Some(limit.as_str()),
+            _ => None,
         }
     }
 }
@@ -287,9 +379,12 @@ fn query_limit_response(limit: QueryLimit) -> (StatusCode, &'static str) {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let kind = self.kind();
+        let code = self.code();
+        let reason = self.reason();
         let (status, message) = match self {
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            ApiError::GrantRefused => (StatusCode::FORBIDDEN, "no active grant for this dataset"),
             ApiError::AuthNotConfigured => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "authentication not configured",
@@ -298,6 +393,18 @@ impl IntoResponse for ApiError {
             ApiError::Conflict => (StatusCode::CONFLICT, "conflict"),
             ApiError::ConflictWith(msg) => (StatusCode::CONFLICT, msg),
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+            ApiError::UnsupportedMediaType => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected a JSON body (Content-Type: application/json)",
+            ),
+            ApiError::RequestTimeout => {
+                (StatusCode::REQUEST_TIMEOUT, "request body stopped arriving")
+            }
+            ApiError::QueryInvalid => (
+                StatusCode::BAD_REQUEST,
+                "query could not be planned: check its SQL and the table's column names",
+            ),
+            ApiError::QueryFailed => (StatusCode::BAD_REQUEST, "query could not be executed"),
             ApiError::Backend => (StatusCode::BAD_GATEWAY, "storage backend error"),
             ApiError::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
             ApiError::StorageUnavailable => (
@@ -334,7 +441,9 @@ impl IntoResponse for ApiError {
             ApiError::NonceUsed => (StatusCode::CONFLICT, "nonce_used"),
             ApiError::QueryRunning => (StatusCode::CONFLICT, "query_running"),
             ApiError::ResponseExpired => (StatusCode::CONFLICT, "response_expired"),
-            ApiError::QueryRejected(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
+            ApiError::QueryRejected(refusal) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, refusal.message())
+            }
             ApiError::BudgetExhausted => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "research query budget exhausted",
@@ -358,10 +467,14 @@ impl IntoResponse for ApiError {
             ),
             ApiError::QueryLimit(limit) => query_limit_response(limit),
             ApiError::GatedQueryLimit(_) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, query::DISCLOSURE_REFUSAL)
+                (StatusCode::UNPROCESSABLE_ENTITY, DISCLOSURE_CONTROL_MESSAGE)
             }
         };
-        let mut response = (status, Json(json!({ "error": message }))).into_response();
+        let body = match reason {
+            Some(reason) => json!({ "error": message, "code": code, "reason": reason }),
+            None => json!({ "error": message, "code": code }),
+        };
+        let mut response = (status, Json(body)).into_response();
         response.extensions_mut().insert(metrics::Refusal(kind));
         let retry_after = match kind {
             "storage_unavailable" => Some(STORAGE_RETRY_AFTER_SECS),
@@ -1148,7 +1261,7 @@ async fn put_chunk(
     State(state): State<AppState>,
     Extension(AuthedTenant(tenant)): Extension<AuthedTenant>,
     Path((object_id, chunk_index)): Path<(String, u32)>,
-    body: Bytes,
+    Body(body): Body,
 ) -> Result<StatusCode, ApiError> {
     let object_id = parse_object_id(&object_id)?;
     if chunk_index >= MAX_CHUNK_INDEX {
@@ -1606,5 +1719,182 @@ mod tests {
                 .headers()[header::RETRY_AFTER],
             STORAGE_RETRY_AFTER_SECS.to_string()
         );
+    }
+}
+
+/// The error contract `docs/RESEARCHER_GUIDE.md` documents: every code in
+/// its table, with the status the API answers with, and every reason.
+#[cfg(test)]
+mod error_contract {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    const GUIDE: &str = include_str!("../../../../docs/RESEARCHER_GUIDE.md");
+
+    /// One of every variant, each refusal reason and each limit included.
+    fn every_error() -> Vec<ApiError> {
+        let mut all = vec![
+            ApiError::Unauthorized,
+            ApiError::Forbidden,
+            ApiError::GrantRefused,
+            ApiError::AuthNotConfigured,
+            ApiError::NotFound,
+            ApiError::Conflict,
+            ApiError::ConflictWith("conflict"),
+            ApiError::BadRequest("malformed"),
+            ApiError::UnsupportedMediaType,
+            ApiError::RequestTimeout,
+            ApiError::QueryInvalid,
+            ApiError::QueryFailed,
+            ApiError::Backend,
+            ApiError::Internal,
+            ApiError::StorageUnavailable,
+            ApiError::QueryUnavailable,
+            ApiError::ResearchUnavailable,
+            ApiError::ProvisioningUnavailable,
+            ApiError::ConnectorTogglesDisabled,
+            ApiError::WebhookNotConfigured,
+            ApiError::AttestationUnavailable,
+            ApiError::Reattest,
+            ApiError::NonceUsed,
+            ApiError::QueryRunning,
+            ApiError::ResponseExpired,
+            ApiError::BudgetExhausted,
+            ApiError::ListTooLarge,
+            ApiError::PayloadTooLarge("too large"),
+            ApiError::MalformedUpload("malformed"),
+            ApiError::SchemaMismatch,
+            ApiError::StaleSnapshot,
+            ApiError::DatasetMismatch,
+            ApiError::GatedQueryLimit(QueryLimit::Memory),
+            ApiError::GatedQueryLimit(QueryLimit::Time),
+        ];
+        all.extend(QueryRefusal::all().map(ApiError::QueryRejected));
+        all.extend(
+            [
+                QueryLimit::SlotWait,
+                QueryLimit::Time,
+                QueryLimit::InputBytes,
+                QueryLimit::InputObjects,
+                QueryLimit::DecodedRows,
+                QueryLimit::DecodedBytes,
+                QueryLimit::Memory,
+                QueryLimit::ResultRows,
+                QueryLimit::ResultBytes,
+            ]
+            .map(ApiError::QueryLimit),
+        );
+        // Exhaustive: a new variant fails to compile here until it is
+        // listed, above and in the guide.
+        for err in &all {
+            match err {
+                ApiError::Unauthorized
+                | ApiError::Forbidden
+                | ApiError::GrantRefused
+                | ApiError::AuthNotConfigured
+                | ApiError::NotFound
+                | ApiError::Conflict
+                | ApiError::ConflictWith(_)
+                | ApiError::BadRequest(_)
+                | ApiError::UnsupportedMediaType
+                | ApiError::RequestTimeout
+                | ApiError::QueryInvalid
+                | ApiError::QueryFailed
+                | ApiError::Backend
+                | ApiError::Internal
+                | ApiError::StorageUnavailable
+                | ApiError::QueryUnavailable
+                | ApiError::ResearchUnavailable
+                | ApiError::ProvisioningUnavailable
+                | ApiError::ConnectorTogglesDisabled
+                | ApiError::WebhookNotConfigured
+                | ApiError::AttestationUnavailable
+                | ApiError::Reattest
+                | ApiError::NonceUsed
+                | ApiError::QueryRunning
+                | ApiError::ResponseExpired
+                | ApiError::QueryRejected(_)
+                | ApiError::BudgetExhausted
+                | ApiError::ListTooLarge
+                | ApiError::PayloadTooLarge(_)
+                | ApiError::MalformedUpload(_)
+                | ApiError::SchemaMismatch
+                | ApiError::StaleSnapshot
+                | ApiError::DatasetMismatch
+                | ApiError::QueryLimit(_)
+                | ApiError::GatedQueryLimit(_) => {}
+            }
+        }
+        all
+    }
+
+    /// The guide's status table: each code's documented status.
+    fn documented_statuses() -> BTreeMap<&'static str, u16> {
+        GUIDE
+            .lines()
+            .filter_map(|line| {
+                let mut cells = line.split('|').map(str::trim).skip(1);
+                let status = cells.next()?.parse().ok()?;
+                let code = cells.next()?.strip_prefix('`')?.strip_suffix('`')?;
+                Some((code, status))
+            })
+            .collect()
+    }
+
+    async fn body(err: ApiError) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(err.into_response().into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("JSON body")
+    }
+
+    #[tokio::test]
+    async fn every_code_is_documented_with_its_status() {
+        let documented = documented_statuses();
+        let mut wrong = Vec::new();
+        for err in every_error() {
+            let code = err.code();
+            let reason = err.reason();
+            let status = err.clone().into_response().status().as_u16();
+            if documented.get(code) != Some(&status) {
+                wrong.push(format!(
+                    "{code}: {status}, documented {:?}",
+                    documented.get(code)
+                ));
+            }
+            if let Some(reason) = reason
+                && !GUIDE.contains(&format!("`{reason}`"))
+            {
+                wrong.push(format!("{code}: reason {reason} is not in the guide"));
+            }
+            let body = body(err).await;
+            assert_eq!(body["code"], code);
+            assert_eq!(body["reason"].as_str(), reason, "{code}");
+            assert!(body["error"].is_string(), "{code}");
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// ADR 0013: a gated query's memory and time refusals are exactly the
+    /// disclosure-control refusal a query's SQL cannot explain.
+    #[tokio::test]
+    async fn a_gated_limit_is_answered_as_the_disclosure_control_refusal() {
+        let refusal = ApiError::QueryRejected(QueryRefusal::Disclosure(
+            quackxide_engine::DisclosureRefusal::ThresholdNotConfigured,
+        ));
+        let expected = body(refusal.clone()).await;
+        assert_eq!(expected["reason"], DISCLOSURE_CONTROL);
+        for limit in [QueryLimit::Memory, QueryLimit::Time] {
+            let gated = ApiError::GatedQueryLimit(limit).into_response();
+            let reference = refusal.clone().into_response();
+            assert_eq!(gated.status(), reference.status(), "{limit}");
+            assert_eq!(gated.headers(), reference.headers(), "{limit}");
+            assert_eq!(
+                body(ApiError::GatedQueryLimit(limit)).await,
+                expected,
+                "{limit}"
+            );
+        }
     }
 }

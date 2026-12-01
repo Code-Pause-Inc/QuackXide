@@ -14,7 +14,8 @@ use bytes::Bytes;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use platform_core::ZkMode;
 use quackxide_engine::{
-    EngineSettings, MinCountThreshold, PercentRule, QueryError, QueryLimit, QueryLimits, QueryScope,
+    DisclosureRefusal, EngineSettings, MinCountThreshold, PercentRule, PlanRefusal, QueryError,
+    QueryLimit, QueryLimits, QueryScope,
 };
 use synth_data::{SchemaName, Spec};
 
@@ -85,27 +86,32 @@ async fn a_query_the_gates_refuse_decodes_no_column() {
     let refusals: [(&str, Refused); 6] = [
         // The plan gate: row-level egress, and a join.
         ("SELECT email, age FROM cohort", |err| {
-            matches!(err, QueryError::ZkPolicy)
+            matches!(err, QueryError::ZkPolicy(PlanRefusal::NoAggregate))
         }),
         (
             "SELECT a.condition, COUNT(*) AS n FROM cohort a \
              JOIN cohort b ON a.person_id = b.person_id GROUP BY a.condition",
-            |err| matches!(err, QueryError::ZkPolicy),
+            |err| matches!(err, QueryError::ZkPolicy(PlanRefusal::Join)),
         ),
         // The count-column check: no `n`, and an `n` that is not a count.
         (
             "SELECT condition, SUM(cost_cents) AS total FROM cohort GROUP BY condition",
-            |err| matches!(err, QueryError::Disclosure(_)),
+            |err| matches!(err, QueryError::Disclosure(DisclosureRefusal::MissingCount)),
         ),
         (
             "SELECT condition, SUM(age) AS n FROM cohort GROUP BY condition",
-            |err| matches!(err, QueryError::Disclosure(_)),
+            |err| {
+                matches!(
+                    err,
+                    QueryError::Disclosure(DisclosureRefusal::CountNotGenuine)
+                )
+            },
         ),
         // An expression that can fail at runtime (ADR 0011).
         (
             "SELECT condition, COUNT(*) AS n FROM cohort \
              WHERE CAST(email AS BIGINT) > 0 GROUP BY condition",
-            |err| matches!(err, QueryError::ZkPolicy),
+            |err| matches!(err, QueryError::ZkPolicy(PlanRefusal::ExpressionMayFail)),
         ),
         // A statement.
         ("SET datafusion.execution.batch_size = 1", |err| {

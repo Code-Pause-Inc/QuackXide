@@ -3,7 +3,8 @@
 //! the query fails to cast, leaves neither value in any log line, audit
 //! record or HTTP response, with operational logging at `trace`. The research
 //! endpoint refuses the cast at planning (ADR 0011); the steward's own-data
-//! query, with zero-knowledge mode off, runs it and fails on the cell.
+//! query, with zero-knowledge mode off, runs it and fails on the cell, and
+//! each response is exactly its fixed message and code.
 //!
 //! This file is its own test binary because it installs the production
 //! subscriber process-wide, the way `platform_telemetry::init_from_env`
@@ -78,8 +79,17 @@ async fn query_literals_and_cell_values_never_reach_logs_or_responses() {
     )
     .await;
     let research_body = String::from_utf8_lossy(&research_body).into_owned();
-    // A cast from text can fail, so the research gate refuses it.
+    // A cast from text can fail, so the research gate refuses it, with a
+    // reason that describes the SQL.
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{research_body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&research_body).expect("JSON body"),
+        serde_json::json!({
+            "error": "an expression in the query could fail on some rows and is not permitted",
+            "code": "query_rejected",
+            "reason": "expression_may_fail",
+        })
+    );
 
     let request = serde_json::json!({ "connector": CONNECTOR, "sql": sql });
     let (status, own_body) = send(
@@ -91,9 +101,13 @@ async fn query_literals_and_cell_values_never_reach_logs_or_responses() {
     )
     .await;
     let own_body = String::from_utf8_lossy(&own_body).into_owned();
-    // The cast fails on the sentinel cell, so the engine refuses the query.
+    // The cast fails on the sentinel cell while the query runs: a fixed
+    // message and code, and nothing of the engine's error.
     assert_eq!(status, StatusCode::BAD_REQUEST, "{own_body}");
-    assert!(own_body.contains("could not be executed"), "{own_body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&own_body).expect("JSON body"),
+        serde_json::json!({ "error": "query could not be executed", "code": "query_failed" })
+    );
 
     let logs = output.contents();
     // Both prove the writer saw the run; without them, a dead capture
