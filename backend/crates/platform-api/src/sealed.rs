@@ -285,8 +285,8 @@ impl std::fmt::Debug for VerifiedRecipient {
 /// and the compare run here together, so no caller can supply the enrolled
 /// key.
 ///
-/// An enrollment record that fails [`crate::verify_enrollment_record`] is a 500. Otherwise see
-/// [`check_recipient`]. Every refusal is audited once.
+/// An enrollment record that fails [`crate::verify_enrollment_record`] is
+/// a 500. Otherwise see [`check_recipient`]. Every refusal is audited once.
 pub async fn verify_recipient(
     vault: &dyn VaultStore,
     researcher: TenantId,

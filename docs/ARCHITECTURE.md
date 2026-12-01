@@ -761,12 +761,11 @@ query is charged, and the engine does not run, so the answer is the same
 whatever the SQL. A sealed request's result is this whole payload,
 serialized and sealed (ADR 0010), and its response carries only `version`
 (1), `key_id`, `sealed_result` and `signature` in the clear.
-`platform_api::sealed` builds that response, but the sealed research route
-does not use it yet (P55; "Read results at the API edge" in
-`docs/THREAT_MODEL.md`) and returns the payload as JSON. The payload has
-no `schema_version`, and the result's `info` binds an empty one, until a
-change to the payload would break its clients; the envelope's `version`
-stays as it is. `a_research_result_has_exactly_the_contract_fields`,
+The sealed research route builds that response with `platform_api::sealed`.
+The payload has no `schema_version`, and the result's `info` binds an
+empty one, until a change to the payload would break its clients; the
+envelope's `version` stays as it is.
+`a_research_result_has_exactly_the_contract_fields`,
 `a_dataset_with_no_data_objects_gives_an_empty_result_and_is_charged`
 (`research_api.rs`) and `only_the_envelope_fields_are_in_the_clear`
 (`platform_api::sealed`) pin the contract.
