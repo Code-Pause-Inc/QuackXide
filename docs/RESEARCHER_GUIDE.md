@@ -190,7 +190,8 @@ Free, because they come before the charge:
 
 * a malformed request (400 `malformed_request`), a body over the size limit
   (413) or not sent as JSON (415), and a missing or invalid token (401);
-* no active grant for the dataset (403 `grant_refused`);
+* no active grant for the dataset (403 `grant_refused`), or a grant
+  registry that cannot be read (502 `backend`);
 * failed attestation and missing configuration (503
   `attestation_unavailable`, `query_unavailable`, `research_unavailable`);
 * a snapshot record the steward's key can never open, or a storage failure
@@ -204,9 +205,10 @@ runs (400 `query_failed`), every disclosure-control refusal (422
 `query_rejected`), every size limit (422 `query_limit`), no plaintext slot
 within the wait (503 `query_busy`), a dataset that does not match its
 declaration (502 `dataset_mismatch`), and a key-release or storage failure
-after the charge (502 `backend`, 503 `storage_unavailable`). Since a 500,
-502 or 503 can come before or after the charge, read the grant's budget
-after a refusal instead of inferring a charge from the status.
+after the charge (502 `backend`, 503 `storage_unavailable`). A charge the
+budget ledger cannot make (502 `backend`) may have spent the unit. Since a
+500, 502 or 503 can come before or after the charge, read the grant's
+budget after a refusal instead of inferring a charge from the status.
 
 ## Refusals
 
