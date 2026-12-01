@@ -344,8 +344,12 @@ production release (details in `docs/PROJECT_SCOPE.md`):
   simulated TEE's stand-in (`KeyReleaseRelyingParty`, `AttestedKeyProvider`,
   `bin/key-release`), with once-per-query key sessions and zeroize-on-drop,
   is implemented and built only with the `dev` feature.
-* **Durability** — registries are in-memory behind traits. Their durable
-  store, versioned records in the vault bucket (ADR 0016), remains.
+* **Durability** — the tenant, grant, budget and catalog registries are
+  durable: versioned records in the vault bucket, changed only by
+  conditional writes (ADR 0016), so every instance reads the same records,
+  concurrent charges never pass a budget, and a restart loses nothing.
+  GCS's conditional writes are checked by hand against a real bucket
+  (`docs/TESTING.md`), and the identity and session stores follow in P63.
 * **Encrypted results** — results leave as JSON over TLS. The enclave's
   seal to the researcher's enrolled key, its signature and the recipient-key
   check are built (`platform_api::sealed`, ADR 0010) but not yet wired into

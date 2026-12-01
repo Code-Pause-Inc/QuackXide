@@ -61,6 +61,35 @@ the racing calls would take turns. The module exists only with the
 test-only `test-support` feature; `platform-tenancy` lists itself as a
 dev-dependency with that feature on, so test builds enable it.
 
+A durable backend (`platform_tenancy::store`, ADR 0016) runs on
+`ObjectStoreVault::new_in_memory()`, so its tests need no service and run
+on every CI runner. Copy `store/tenants.rs`'s tests, which run:
+
+* the suite on one instance, and again on two instances over one vault
+  that take turns call by call (`TakingTurns`), so every check reads
+  through one instance what the other wrote and racing calls land on
+  both;
+* a restart test: write through one instance, drop it, open the store
+  again over the same vault and read everything back;
+* fail-closed tests: a record that does not parse, names another schema
+  version, carries an unknown field or contradicts itself (another id
+  than its path's, a key naming another party's record) makes every call
+  that reads it `Unavailable`, and so does a vault that is down
+  (`store::testing::FailingVault`);
+* partial failures: a vault that refuses writes after the first few, and
+  a retry that finishes what the failed call started.
+
+The grant paths span two stores, so `research_api.rs` also runs them on the
+durable stores (`common::durable_stores`). `RegistryFaults` fails the next
+writes under one registry prefix (`GRANT_RECORDS`, `BUDGET_ENTRIES`), which
+cuts a direct grant, a re-grant or an approval off partway, and each test
+then checks that the retry converges. `two_instances` builds two apps over
+one registry store, each with its own locks, as two instances behind a
+load balancer; their tests run conflicting grant paths on both at once, on
+a multi-thread runtime so the requests run in parallel, and check that no
+budget is dropped or added twice. `RevokeAfterDecision` lands another
+instance's revoke between an approval's decision and its re-activation.
+
 ### API integration tests
 
 Each file builds the full router with `platform_api::build_app` and sends
@@ -362,13 +391,23 @@ does. Timeouts and retries need the real HTTP client: point
 answers 503, as `fake_gcs` in `platform-storage/src/lib.rs` and
 `stalled_storage_fails_within_the_documented_bound` in `drive_api.rs` do.
 
-`InMemory` enforces `VaultStore::put_if_absent` natively, but the GCS
-emulator does not: fake-gcs-server ignores `ifGenerationMatch`. So check
-create-only writes against a real bucket by hand (the P12 development
-bucket) whenever the create-only path or the `object_store` version
-changes. Write an object with `put_if_absent` and then write it again: the
-second write must fail with `StorageError::AlreadyExists` and leave the
-first object unchanged.
+`InMemory` enforces `VaultStore::put_if_absent` and `put_if_unchanged`
+natively, matching an update against the object's e-tag, but the GCS
+emulator does not: fake-gcs-server ignores `ifGenerationMatch`. GCS
+matches an update against the object's generation instead, so
+`updates_name_the_e_tag_and_the_generation_they_read` in
+`platform-storage/src/lib.rs` wraps the in-memory store to keep a
+generation per object, as GCS does, and checks that every update names
+both fields of the read. Check both writes against a real bucket by hand
+(the P12 development bucket) whenever the conditional-write path, a
+registry backend or the `object_store` version changes:
+
+* write an object with `put_if_absent` and then write it again: the second
+  write must fail with `StorageError::AlreadyExists` and leave the first
+  object unchanged;
+* read it with `get_versioned` and make two `put_if_unchanged` writes from
+  that one read: the first must succeed, and the second must fail with
+  `StorageError::PreconditionFailed` and leave the first write's bytes.
 
 ## Acceptance tests for definition-of-done items 1-3
 

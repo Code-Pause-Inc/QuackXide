@@ -42,9 +42,9 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
-/// Provisioning driven by MoR events. Each provisioned tenant also gets a
-/// control-plane marker in the vault, outside any tenant data prefix, so it
-/// survives an in-memory registry restart.
+/// Provisioning driven by MoR events, over the tenant registry, which is
+/// durable in the registry store (ADR 0016). The vault is read for each
+/// tenant's storage usage.
 pub struct ProvisioningService {
     registry: Arc<dyn TenantRegistry>,
     vault: Arc<dyn VaultStore>,
@@ -75,28 +75,6 @@ impl ProvisioningService {
                     .provision(&subscription_id, &customer_id, &plan)
                     .await
                     .map_err(|_| ApiError::Backend)?;
-                // Durable marker (best effort; provisioning already succeeded).
-                // A missing marker loses the tenant on a registry restart, so
-                // failures are surfaced to operators.
-                match serde_json::to_vec(&record) {
-                    Ok(bytes) => {
-                        if let Err(err) = self
-                            .vault
-                            .put(&TenantPaths::control_marker(record.tenant_id), bytes.into())
-                            .await
-                        {
-                            tracing::warn!(
-                                tenant = %record.tenant_id,
-                                error = %err,
-                                "durable tenant marker write failed"
-                            );
-                        }
-                    }
-                    Err(_) => tracing::warn!(
-                        tenant = %record.tenant_id,
-                        "durable tenant marker could not be serialized"
-                    ),
-                }
                 security_audit_event(
                     AuditKind::TenantProvisioned,
                     Some(record.tenant_id),

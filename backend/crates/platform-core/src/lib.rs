@@ -30,6 +30,8 @@ pub enum CoreError {
     InvalidSnapshotVersion,
     #[error("invalid declared schema")]
     InvalidDeclaredSchema,
+    #[error("invalid record id (must be a UUID in canonical form)")]
+    InvalidRecordId,
 }
 
 /// Opaque tenant identifier.
@@ -99,6 +101,57 @@ impl FromStr for ObjectId {
 impl fmt::Display for ObjectId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0.as_hyphenated())
+    }
+}
+
+/// Opaque id of a registry record: a grant, a listing or an access request.
+///
+/// Always a UUID in its canonical form (lowercase, hyphenated), which is how
+/// the registries mint and compare record ids, so parsing accepts only that
+/// form and any other spelling names no record. Safe as a storage path
+/// segment for the same reason as [`TenantId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(into = "String")]
+pub struct RecordId(Uuid);
+
+impl RecordId {
+    pub fn generate() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl FromStr for RecordId {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let id = Uuid::try_parse(s).map_err(|_| CoreError::InvalidRecordId)?;
+        if id.as_hyphenated().to_string() == s {
+            Ok(Self(id))
+        } else {
+            Err(CoreError::InvalidRecordId)
+        }
+    }
+}
+
+impl fmt::Display for RecordId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.as_hyphenated())
+    }
+}
+
+impl From<RecordId> for String {
+    fn from(id: RecordId) -> Self {
+        id.to_string()
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -285,6 +338,40 @@ impl ZkMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_ids_parse_only_in_canonical_form() {
+        let id = RecordId::generate();
+        let canonical = id.to_string();
+        assert_eq!(canonical.parse::<RecordId>(), Ok(id));
+        assert_eq!(
+            serde_json::from_str::<RecordId>(&format!("\"{canonical}\"")).ok(),
+            Some(id)
+        );
+        assert_eq!(
+            serde_json::to_string(&id).expect("serialize"),
+            format!("\"{canonical}\"")
+        );
+        for other in [
+            canonical.to_uppercase(),
+            canonical.replace('-', ""),
+            format!("{{{canonical}}}"),
+            format!("urn:uuid:{canonical}"),
+            format!(" {canonical}"),
+            "not-a-record-id".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(
+                other.parse::<RecordId>(),
+                Err(CoreError::InvalidRecordId),
+                "{other:?}"
+            );
+            assert!(
+                serde_json::from_str::<RecordId>(&format!("{other:?}")).is_err(),
+                "{other:?}"
+            );
+        }
+    }
 
     #[test]
     fn snapshot_versions_round_trip_and_order_by_time() {

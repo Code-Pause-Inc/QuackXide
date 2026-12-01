@@ -10,7 +10,18 @@
 //! tenants/{tenant_id}/connectors/{slug}/records/{version}.json
 //! tenants/{tenant_id}/connectors/{slug}/manifests/{version}.manifest
 //! control/enrollments/{tenant_id}.json
-//! control/tenants/{tenant_id}.json
+//! control/registry/schema.json
+//! control/registry/tenants/{tenant_id}.json
+//! control/registry/subscriptions/{subscription hash}.json
+//! control/registry/grants/{grant_id}.json
+//! control/registry/grant-keys/{steward_id}/{researcher_id}/{slug}.json
+//! control/registry/grants-of/{tenant_id}/{grant_id}
+//! control/registry/budgets/{grant_id}.json
+//! control/registry/listings/{listing_id}.json
+//! control/registry/listing-keys/{steward_id}/{slug}.json
+//! control/registry/requests/{request_id}.json
+//! control/registry/requests-of/{tenant_id}/{request_id}
+//! control/registry/pending/{listing_id}/{researcher_id}.json
 //! ```
 //!
 //! `{slug}` names a research dataset: a connector's, or one a steward
@@ -18,7 +29,9 @@
 //! complete snapshot (ADR 0003): its sealed objects, then its plaintext
 //! [`SnapshotRecord`], then the sealed manifest that commits it.
 //! `connectors/{slug}/keys/{version}/` is reserved for the snapshot's wrapped
-//! data keys (ADR 0004); nothing writes there yet.
+//! data keys (ADR 0004); nothing writes there yet. `control/registry/` holds
+//! the durable registries' records (ADR 0016), changed only by create-only
+//! and update-if-unchanged writes.
 //!
 //! Invariants:
 //! 1. Every path is built through [`TenantPaths`] from typed, validated ids;
@@ -41,10 +54,10 @@ use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
 use object_store::{
     BackoffConfig, ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
-    RetryConfig,
+    RetryConfig, UpdateVersion,
 };
 use platform_config::StorageClientConfig;
-use platform_core::{ConnectorSlug, DeclaredSchema, ObjectId, SnapshotVersion, TenantId};
+use platform_core::{ConnectorSlug, DeclaredSchema, ObjectId, RecordId, SnapshotVersion, TenantId};
 use serde::{Deserialize, Serialize};
 
 /// A storage path that can only be constructed through [`TenantPaths`] (or
@@ -217,11 +230,152 @@ impl TenantPaths {
         VaultPath(format!("tenants/{tenant}/connectors"))
     }
 
-    /// Control-plane provisioning marker. Lives outside the tenant's data
-    /// prefix, so it never counts toward usage and no tenant-scoped
-    /// operation reaches it.
-    pub fn control_marker(tenant: TenantId) -> VaultPath {
-        VaultPath(format!("control/tenants/{tenant}.json"))
+    /// The registry store's schema version (ADR 0016). Nothing under
+    /// `control/registry/` is inside a tenant's prefix, so no tenant-scoped
+    /// listing or usage count reaches a registry record.
+    pub fn registry_schema() -> VaultPath {
+        VaultPath("control/registry/schema.json".to_owned())
+    }
+
+    /// Every tenant's registry record (listing).
+    pub fn registry_tenants() -> VaultPath {
+        VaultPath("control/registry/tenants".to_owned())
+    }
+
+    /// One tenant's registry record.
+    pub fn registry_tenant(tenant: TenantId) -> VaultPath {
+        VaultPath(format!("control/registry/tenants/{tenant}.json"))
+    }
+
+    /// The tenant a [`registry_tenant`](Self::registry_tenant) path names;
+    /// `None` for any other path, one with a non-canonical id included.
+    pub fn registry_tenant_of(path: &VaultPath) -> Option<TenantId> {
+        let raw = path
+            .as_str()
+            .strip_prefix("control/registry/tenants/")?
+            .strip_suffix(".json")?;
+        let tenant: TenantId = raw.parse().ok()?;
+        (tenant.to_string() == raw).then_some(tenant)
+    }
+
+    /// The tenant a merchant-of-record subscription maps to, named by the
+    /// SHA-256 `digest` of the subscription id (lowercase hex), since the id
+    /// is the provider's and not a validated identifier.
+    pub fn registry_subscription(digest: &[u8; 32]) -> VaultPath {
+        use std::fmt::Write as _;
+        let mut name = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(name, "{byte:02x}");
+        }
+        VaultPath(format!("control/registry/subscriptions/{name}.json"))
+    }
+
+    /// One grant's registry record.
+    pub fn registry_grant(grant: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/grants/{grant}.json"))
+    }
+
+    /// The uniqueness key of the grant of one steward, researcher and
+    /// dataset: it holds that grant's id.
+    pub fn registry_grant_key(
+        steward: TenantId,
+        researcher: TenantId,
+        dataset: &ConnectorSlug,
+    ) -> VaultPath {
+        VaultPath(format!(
+            "control/registry/grant-keys/{steward}/{researcher}/{dataset}.json"
+        ))
+    }
+
+    /// Every grant marker of one tenant (listing its grants).
+    pub fn registry_grant_markers(tenant: TenantId) -> VaultPath {
+        VaultPath(format!("control/registry/grants-of/{tenant}"))
+    }
+
+    /// Marks `tenant` as a party to `grant`, as steward or researcher. The
+    /// object holds nothing; its path is the mark.
+    pub fn registry_grant_marker(tenant: TenantId, grant: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/grants-of/{tenant}/{grant}"))
+    }
+
+    /// The grant a [`registry_grant_marker`](Self::registry_grant_marker)
+    /// path of `tenant` names; `None` for any other path.
+    pub fn registry_grant_marker_of(tenant: TenantId, path: &VaultPath) -> Option<RecordId> {
+        let prefix = Self::registry_grant_markers(tenant);
+        path.as_str()
+            .strip_prefix(prefix.as_str())?
+            .strip_prefix('/')?
+            .parse()
+            .ok()
+    }
+
+    /// One grant's budget entry.
+    pub fn registry_budget(grant: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/budgets/{grant}.json"))
+    }
+
+    /// Every catalog listing (listing the catalog).
+    pub fn registry_listings() -> VaultPath {
+        VaultPath("control/registry/listings".to_owned())
+    }
+
+    /// One catalog listing, with its data dictionary.
+    pub fn registry_listing(listing: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/listings/{listing}.json"))
+    }
+
+    /// The listing a [`registry_listing`](Self::registry_listing) path names;
+    /// `None` for any other path.
+    pub fn registry_listing_of(path: &VaultPath) -> Option<RecordId> {
+        path.as_str()
+            .strip_prefix("control/registry/listings/")?
+            .strip_suffix(".json")?
+            .parse()
+            .ok()
+    }
+
+    /// The uniqueness key of a steward's listing of one dataset: it holds
+    /// that listing's id.
+    pub fn registry_listing_key(steward: TenantId, dataset: &ConnectorSlug) -> VaultPath {
+        VaultPath(format!(
+            "control/registry/listing-keys/{steward}/{dataset}.json"
+        ))
+    }
+
+    /// One access request.
+    pub fn registry_request(request: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/requests/{request}.json"))
+    }
+
+    /// Every request marker of one tenant (listing its requests).
+    pub fn registry_request_markers(tenant: TenantId) -> VaultPath {
+        VaultPath(format!("control/registry/requests-of/{tenant}"))
+    }
+
+    /// Marks `tenant` as a party to `request`, as steward or researcher. The
+    /// object holds nothing; its path is the mark.
+    pub fn registry_request_marker(tenant: TenantId, request: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/requests-of/{tenant}/{request}"))
+    }
+
+    /// The request a
+    /// [`registry_request_marker`](Self::registry_request_marker) path of
+    /// `tenant` names; `None` for any other path.
+    pub fn registry_request_marker_of(tenant: TenantId, path: &VaultPath) -> Option<RecordId> {
+        let prefix = Self::registry_request_markers(tenant);
+        path.as_str()
+            .strip_prefix(prefix.as_str())?
+            .strip_prefix('/')?
+            .parse()
+            .ok()
+    }
+
+    /// The pending key of one researcher on one listing: it holds the id of
+    /// the researcher's pending request, or of the last one, now resolved.
+    pub fn registry_pending(listing: RecordId, researcher: TenantId) -> VaultPath {
+        VaultPath(format!(
+            "control/registry/pending/{listing}/{researcher}.json"
+        ))
     }
 
     /// Prefix that holds nothing. Readiness lists it to check the store is
@@ -459,6 +613,24 @@ pub struct StorageUsage {
     pub total_bytes: u64,
 }
 
+/// The version a read found an object at, which an update-if-unchanged
+/// write names ([`VaultStore::put_if_unchanged`]). It holds both the
+/// object's e-tag and its generation as the read reported them, since
+/// stores match on different ones: the in-memory store on the e-tag, GCS on
+/// the generation. Only a read makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectVersion {
+    e_tag: Option<String>,
+    generation: Option<String>,
+}
+
+/// An object's bytes and the version they were read at.
+#[derive(Debug, Clone)]
+pub struct VersionedObject {
+    pub bytes: Bytes,
+    pub version: ObjectVersion,
+}
+
 /// Ciphertext-only vault operations. Implementations treat payloads as
 /// opaque bytes: no inspection, no decryption, no plaintext spill to disk.
 #[async_trait]
@@ -470,6 +642,33 @@ pub trait VaultStore: Send + Sync {
     /// atomic backend operation.
     async fn put_if_absent(&self, path: &VaultPath, ciphertext: Bytes) -> Result<(), StorageError>;
     async fn get(&self, path: &VaultPath) -> Result<Bytes, StorageError>;
+    /// As [`get`](Self::get), with the version the bytes were read at, for a
+    /// later [`put_if_unchanged`](Self::put_if_unchanged). A vault without
+    /// versioned reads refuses with [`StorageError::Fatal`], which is what
+    /// this default does.
+    async fn get_versioned(&self, path: &VaultPath) -> Result<VersionedObject, StorageError> {
+        let _ = path;
+        Err(StorageError::Fatal(
+            "this vault does not support versioned reads".into(),
+        ))
+    }
+    /// Update-if-unchanged write: stores `bytes` only if the object at
+    /// `path` is still at `version`, and otherwise fails with
+    /// [`StorageError::PreconditionFailed`] without touching it, also when
+    /// the object no longer exists. The check and the write are one atomic
+    /// backend operation. A vault without conditional updates refuses with
+    /// [`StorageError::Fatal`], which is what this default does.
+    async fn put_if_unchanged(
+        &self,
+        path: &VaultPath,
+        bytes: Bytes,
+        version: &ObjectVersion,
+    ) -> Result<(), StorageError> {
+        let _ = (path, bytes, version);
+        Err(StorageError::Fatal(
+            "this vault does not support conditional updates".into(),
+        ))
+    }
     async fn delete(&self, path: &VaultPath) -> Result<(), StorageError>;
     async fn list(&self, prefix: &VaultPath) -> Result<Vec<VaultPath>, StorageError>;
     /// As [`list`](Self::list), with each object's size and last-modified
@@ -636,6 +835,49 @@ impl VaultStore for ObjectStoreVault {
             .map_err(map_err)?
             .bytes()
             .await
+            .map_err(map_err)
+    }
+
+    /// One GET: the body and the version come from the same response, so
+    /// they describe the same generation.
+    async fn get_versioned(&self, path: &VaultPath) -> Result<VersionedObject, StorageError> {
+        let result = self.store.get(&store_path(path)).await.map_err(map_err)?;
+        let version = ObjectVersion {
+            e_tag: result.meta.e_tag.clone(),
+            generation: result.meta.version.clone(),
+        };
+        let bytes = result.bytes().await.map_err(map_err)?;
+        Ok(VersionedObject { bytes, version })
+    }
+
+    /// `PutMode::Update` with both fields of the read's version: `InMemory`
+    /// matches the e-tag, and GCS sends the generation as
+    /// `x-goog-if-generation-match`. The local-directory store has no
+    /// conditional update and refuses (`NotImplemented`, so `Fatal`).
+    async fn put_if_unchanged(
+        &self,
+        path: &VaultPath,
+        bytes: Bytes,
+        version: &ObjectVersion,
+    ) -> Result<(), StorageError> {
+        if version.e_tag.is_none() && version.generation.is_none() {
+            // Nothing to match on: an unconditional write is never made.
+            return Err(StorageError::Fatal(
+                "the read reported no version to update against".into(),
+            ));
+        }
+        let mode = PutMode::Update(UpdateVersion {
+            e_tag: version.e_tag.clone(),
+            version: version.generation.clone(),
+        });
+        self.store
+            .put_opts(
+                &store_path(path),
+                PutPayload::from(bytes),
+                PutOptions::from(mode),
+            )
+            .await
+            .map(|_| ())
             .map_err(map_err)
     }
 
@@ -946,7 +1188,7 @@ mod tests {
             format!("tenants/{t}/drive/objects/not-a-uuid/00000001"),
             format!("tenants/not-a-uuid/drive/objects/{o}/00000001"),
             format!("tenants/{t}/connectors/x/{o}.parquet"),
-            format!("control/tenants/{t}.json"),
+            format!("control/registry/tenants/{t}.json"),
         ] {
             assert_eq!(
                 TenantPaths::drive_chunk_parts(&VaultPath(raw.clone())),
@@ -988,6 +1230,190 @@ mod tests {
         assert_eq!(entries[0].path, path);
         assert_eq!(entries[0].size, 5);
         assert!(entries[0].last_modified >= before - chrono::Duration::seconds(1));
+    }
+
+    #[test]
+    fn registry_paths_are_canonical_and_outside_every_tenant_prefix() {
+        assert_eq!(
+            TenantPaths::registry_schema().as_str(),
+            "control/registry/schema.json"
+        );
+        let record = TenantPaths::registry_tenant(tenant_a());
+        assert_eq!(
+            record.as_str(),
+            "control/registry/tenants/6f2c8a2e-1111-4222-8333-444455556666.json"
+        );
+        assert!(
+            record
+                .as_str()
+                .starts_with(&format!("{}/", TenantPaths::registry_tenants()))
+        );
+        let digest: [u8; 32] = std::array::from_fn(|i| i as u8 * 8);
+        assert_eq!(
+            TenantPaths::registry_subscription(&digest).as_str(),
+            "control/registry/subscriptions/\
+             0008101820283038404850586068707880889098a0a8b0b8c0c8d0d8e0e8f0f8.json"
+        );
+        for path in [
+            TenantPaths::registry_schema(),
+            record.clone(),
+            TenantPaths::registry_subscription(&digest),
+        ] {
+            assert!(
+                !path
+                    .as_str()
+                    .starts_with(TenantPaths::all_tenants().as_str()),
+                "{path}"
+            );
+        }
+
+        let grant: RecordId = "8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6".parse().expect("id");
+        let slug = ConnectorSlug::new("health").expect("slug");
+        let grant_paths = [
+            (
+                TenantPaths::registry_grant(grant),
+                "control/registry/grants/8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6.json",
+            ),
+            (
+                TenantPaths::registry_grant_key(tenant_a(), tenant_b(), &slug),
+                "control/registry/grant-keys/6f2c8a2e-1111-4222-8333-444455556666/\
+                 0d9e7c66-2222-4333-8444-555566667777/health.json",
+            ),
+            (
+                TenantPaths::registry_grant_marker(tenant_a(), grant),
+                "control/registry/grants-of/6f2c8a2e-1111-4222-8333-444455556666/\
+                 8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6",
+            ),
+            (
+                TenantPaths::registry_budget(grant),
+                "control/registry/budgets/8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6.json",
+            ),
+        ];
+        for (path, expected) in &grant_paths {
+            assert_eq!(path.as_str(), *expected);
+            assert!(
+                !path
+                    .as_str()
+                    .starts_with(TenantPaths::all_tenants().as_str())
+            );
+        }
+        let marker = TenantPaths::registry_grant_marker(tenant_a(), grant);
+        assert!(marker.as_str().starts_with(&format!(
+            "{}/",
+            TenantPaths::registry_grant_markers(tenant_a())
+        )));
+        assert_eq!(
+            TenantPaths::registry_grant_marker_of(tenant_a(), &marker),
+            Some(grant)
+        );
+        // Another tenant's marker, a non-canonical id, and a deeper path
+        // name no grant of this tenant.
+        assert_eq!(
+            TenantPaths::registry_grant_marker_of(tenant_b(), &marker),
+            None
+        );
+        for raw in [
+            format!(
+                "control/registry/grants-of/{}/{}",
+                tenant_a(),
+                grant.to_string().to_uppercase()
+            ),
+            format!("control/registry/grants-of/{}/{grant}/x", tenant_a()),
+            format!("control/registry/grants-of/{}/{grant}.json", tenant_a()),
+        ] {
+            assert_eq!(
+                TenantPaths::registry_grant_marker_of(tenant_a(), &VaultPath(raw.clone())),
+                None,
+                "{raw}"
+            );
+        }
+
+        let listing: RecordId = "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d".parse().expect("id");
+        let catalog_paths = [
+            (
+                TenantPaths::registry_listing(listing),
+                "control/registry/listings/1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d.json",
+            ),
+            (
+                TenantPaths::registry_listing_key(tenant_a(), &slug),
+                "control/registry/listing-keys/6f2c8a2e-1111-4222-8333-444455556666/health.json",
+            ),
+            (
+                TenantPaths::registry_request(grant),
+                "control/registry/requests/8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6.json",
+            ),
+            (
+                TenantPaths::registry_request_marker(tenant_b(), grant),
+                "control/registry/requests-of/0d9e7c66-2222-4333-8444-555566667777/\
+                 8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6",
+            ),
+            (
+                TenantPaths::registry_pending(listing, tenant_b()),
+                "control/registry/pending/1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d/\
+                 0d9e7c66-2222-4333-8444-555566667777.json",
+            ),
+        ];
+        for (path, expected) in &catalog_paths {
+            assert_eq!(path.as_str(), *expected);
+            assert!(
+                !path
+                    .as_str()
+                    .starts_with(TenantPaths::all_tenants().as_str())
+            );
+        }
+        let listing_path = TenantPaths::registry_listing(listing);
+        assert!(
+            listing_path
+                .as_str()
+                .starts_with(&format!("{}/", TenantPaths::registry_listings()))
+        );
+        assert_eq!(
+            TenantPaths::registry_listing_of(&listing_path),
+            Some(listing)
+        );
+        let request_marker = TenantPaths::registry_request_marker(tenant_b(), grant);
+        assert_eq!(
+            TenantPaths::registry_request_marker_of(tenant_b(), &request_marker),
+            Some(grant)
+        );
+        assert_eq!(
+            TenantPaths::registry_request_marker_of(tenant_a(), &request_marker),
+            None
+        );
+        for raw in [
+            format!(
+                "control/registry/listings/{}.json",
+                listing.to_string().to_uppercase()
+            ),
+            format!("control/registry/listings/{listing}"),
+            format!("control/registry/requests/{listing}.json"),
+        ] {
+            assert_eq!(
+                TenantPaths::registry_listing_of(&VaultPath(raw.clone())),
+                None,
+                "{raw}"
+            );
+        }
+
+        assert_eq!(TenantPaths::registry_tenant_of(&record), Some(tenant_a()));
+        let t = tenant_a();
+        let upper = t.to_string().to_uppercase();
+        let simple = t.to_string().replace('-', "");
+        for raw in [
+            format!("control/registry/tenants/{upper}.json"),
+            format!("control/registry/tenants/{simple}.json"),
+            format!("control/registry/tenants/{t}"),
+            format!("control/registry/tenants/{t}.json/x"),
+            format!("control/registry/grants/{t}.json"),
+            format!("tenants/{t}/drive/manifests/{t}.json"),
+            "control/registry/tenants/not-a-uuid.json".to_owned(),
+        ] {
+            assert_eq!(
+                TenantPaths::registry_tenant_of(&VaultPath(raw.clone())),
+                None,
+                "{raw}"
+            );
+        }
     }
 
     #[test]
@@ -1183,6 +1609,19 @@ mod tests {
                 .await,
             Err(StorageError::AlreadyExists)
         ));
+        // No conditional update on a directory, so the registries cannot
+        // live there.
+        let read = vault.get_versioned(&path).await.expect("read");
+        assert!(matches!(
+            vault
+                .put_if_unchanged(&path, Bytes::from_static(b"other"), &read.version)
+                .await,
+            Err(StorageError::Fatal(_))
+        ));
+        assert_eq!(
+            vault.get(&path).await.expect("get"),
+            Bytes::from_static(b"sealed")
+        );
         vault.delete(&path).await.expect("delete");
         assert!(matches!(
             vault.get(&path).await,
@@ -1234,6 +1673,306 @@ mod tests {
             vault.get(&other).await.expect("get"),
             Bytes::from_static(b"plain put")
         );
+    }
+
+    #[tokio::test]
+    async fn put_if_unchanged_writes_only_over_the_version_it_read() {
+        let vault = ObjectStoreVault::new_in_memory();
+        let path = TenantPaths::registry_tenant(tenant_a());
+        vault
+            .put_if_absent(&path, Bytes::from_static(b"v1"))
+            .await
+            .expect("create");
+
+        let read = vault.get_versioned(&path).await.expect("read");
+        assert_eq!(read.bytes, Bytes::from_static(b"v1"));
+        vault
+            .put_if_unchanged(&path, Bytes::from_static(b"v2"), &read.version)
+            .await
+            .expect("an update over the version it read");
+        assert_eq!(
+            vault.get(&path).await.expect("get"),
+            Bytes::from_static(b"v2")
+        );
+
+        // A second update from the same read lost the race: refused, and
+        // the first stays.
+        assert!(matches!(
+            vault
+                .put_if_unchanged(&path, Bytes::from_static(b"v3"), &read.version)
+                .await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert_eq!(
+            vault.get(&path).await.expect("get"),
+            Bytes::from_static(b"v2")
+        );
+
+        // A plain overwrite moves the version too.
+        let read = vault.get_versioned(&path).await.expect("read");
+        vault
+            .put(&path, Bytes::from_static(b"overwritten"))
+            .await
+            .expect("put");
+        assert!(matches!(
+            vault
+                .put_if_unchanged(&path, Bytes::from_static(b"v4"), &read.version)
+                .await,
+            Err(StorageError::PreconditionFailed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn put_if_unchanged_never_creates_an_object() {
+        let vault = ObjectStoreVault::new_in_memory();
+        let path = TenantPaths::registry_tenant(tenant_a());
+        assert!(matches!(
+            vault.get_versioned(&path).await,
+            Err(StorageError::NotFound)
+        ));
+
+        vault
+            .put_if_absent(&path, Bytes::from_static(b"v1"))
+            .await
+            .expect("create");
+        let read = vault.get_versioned(&path).await.expect("read");
+        vault.delete(&path).await.expect("delete");
+        assert!(matches!(
+            vault
+                .put_if_unchanged(&path, Bytes::from_static(b"v2"), &read.version)
+                .await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        let other = TenantPaths::registry_tenant(tenant_b());
+        assert!(matches!(
+            vault
+                .put_if_unchanged(&other, Bytes::from_static(b"v2"), &read.version)
+                .await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        for path in [path, other] {
+            assert!(matches!(
+                vault.get(&path).await,
+                Err(StorageError::NotFound)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_without_a_version_is_never_sent() {
+        let store = Arc::new(Generations::default());
+        let vault = ObjectStoreVault::new(store.clone());
+        let path = TenantPaths::registry_tenant(tenant_a());
+        vault
+            .put_if_absent(&path, Bytes::from_static(b"v1"))
+            .await
+            .expect("create");
+        let unversioned = ObjectVersion {
+            e_tag: None,
+            generation: None,
+        };
+        assert!(matches!(
+            vault
+                .put_if_unchanged(&path, Bytes::from_static(b"v2"), &unversioned)
+                .await,
+            Err(StorageError::Fatal(_))
+        ));
+        assert_eq!(store.updates(), 0, "nothing reached the store");
+        assert_eq!(
+            vault.get(&path).await.expect("get"),
+            Bytes::from_static(b"v1")
+        );
+    }
+
+    /// `InMemory` with a generation per object, as GCS keeps one: reads
+    /// report it as the object's version, and an update must name both the
+    /// e-tag and the generation of the object as it stands, or it fails its
+    /// precondition. GCS matches only the generation and `InMemory` only the
+    /// e-tag, so a vault that dropped either from its read would fail here.
+    #[derive(Debug, Default)]
+    struct Generations {
+        inner: InMemory,
+        generation: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+        updates: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Generations {
+        fn current(&self, location: &StorePath) -> Option<String> {
+            let generations = self.generation.lock().expect("generations");
+            generations.get(location.as_ref()).map(u64::to_string)
+        }
+
+        fn bump(&self, location: &StorePath) {
+            let mut generations = self.generation.lock().expect("generations");
+            *generations.entry(location.to_string()).or_default() += 1;
+        }
+
+        fn updates(&self) -> usize {
+            self.updates.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl std::fmt::Display for Generations {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Generations")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for Generations {
+        async fn put_opts(
+            &self,
+            location: &StorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if let PutMode::Update(expected) = &opts.mode {
+                self.updates
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let e_tag = self.inner.head(location).await.ok().and_then(|m| m.e_tag);
+                let current = (e_tag, self.current(location));
+                if expected.e_tag.is_none()
+                    || expected.version.is_none()
+                    || (expected.e_tag.clone(), expected.version.clone()) != current
+                {
+                    return Err(object_store::Error::Precondition {
+                        path: location.to_string(),
+                        source: "e-tag or generation does not match".into(),
+                    });
+                }
+            }
+            let result = self.inner.put_opts(location, payload, opts).await?;
+            self.bump(location);
+            Ok(result)
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &StorePath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &StorePath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let mut result = self.inner.get_opts(location, options).await?;
+            result.meta.version = self.current(location);
+            Ok(result)
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<StorePath>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn updates_name_the_e_tag_and_the_generation_they_read() {
+        let store = Arc::new(Generations::default());
+        let vault = ObjectStoreVault::new(store.clone());
+        let path = TenantPaths::registry_tenant(tenant_a());
+        vault
+            .put_if_absent(&path, Bytes::from_static(b"v1"))
+            .await
+            .expect("create");
+
+        for next in [&b"v2"[..], b"v3", b"v4"] {
+            let read = vault.get_versioned(&path).await.expect("read");
+            assert!(read.version.e_tag.is_some() && read.version.generation.is_some());
+            vault
+                .put_if_unchanged(&path, Bytes::copy_from_slice(next), &read.version)
+                .await
+                .expect("the update names both fields of its read");
+        }
+        assert_eq!(store.updates(), 3);
+
+        // A stale generation is refused, as GCS refuses it.
+        let stale = vault.get_versioned(&path).await.expect("read");
+        vault
+            .put(&path, Bytes::from_static(b"v5"))
+            .await
+            .expect("put");
+        assert!(matches!(
+            vault
+                .put_if_unchanged(&path, Bytes::from_static(b"v6"), &stale.version)
+                .await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        assert_eq!(
+            vault.get(&path).await.expect("get"),
+            Bytes::from_static(b"v5")
+        );
+    }
+
+    /// A vault implementing only the required methods.
+    struct RequiredOnly;
+
+    #[async_trait]
+    impl VaultStore for RequiredOnly {
+        async fn put(&self, _: &VaultPath, _: Bytes) -> Result<(), StorageError> {
+            unreachable!("not called")
+        }
+        async fn put_if_absent(&self, _: &VaultPath, _: Bytes) -> Result<(), StorageError> {
+            unreachable!("not called")
+        }
+        async fn get(&self, _: &VaultPath) -> Result<Bytes, StorageError> {
+            unreachable!("not called")
+        }
+        async fn delete(&self, _: &VaultPath) -> Result<(), StorageError> {
+            unreachable!("not called")
+        }
+        async fn list(&self, _: &VaultPath) -> Result<Vec<VaultPath>, StorageError> {
+            unreachable!("not called")
+        }
+        async fn list_entries(&self, _: &VaultPath) -> Result<Vec<VaultEntry>, StorageError> {
+            unreachable!("not called")
+        }
+        async fn usage(&self, _: &VaultPath) -> Result<StorageUsage, StorageError> {
+            unreachable!("not called")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vault_without_conditional_updates_refuses_them() {
+        let path = TenantPaths::registry_schema();
+        assert!(matches!(
+            RequiredOnly.get_versioned(&path).await,
+            Err(StorageError::Fatal(_))
+        ));
+        let version = ObjectVersion {
+            e_tag: Some("1".into()),
+            generation: Some("1".into()),
+        };
+        assert!(matches!(
+            RequiredOnly
+                .put_if_unchanged(&path, Bytes::from_static(b"x"), &version)
+                .await,
+            Err(StorageError::Fatal(_))
+        ));
     }
 
     /// Store on which every operation fails with a chosen `object_store`
@@ -1315,13 +2054,22 @@ mod tests {
         let path = TenantPaths::drive_manifest(tenant_a(), object_1());
         let prefix = TenantPaths::tenant_root(tenant_a());
         let bytes = || Bytes::from_static(b"ciphertext");
+        let version = ObjectVersion {
+            e_tag: Some("1".into()),
+            generation: Some("1".into()),
+        };
         vec![
             vault.put(&path, bytes()).await.expect_err("put"),
             vault
                 .put_if_absent(&path, bytes())
                 .await
                 .expect_err("put_if_absent"),
+            vault
+                .put_if_unchanged(&path, bytes(), &version)
+                .await
+                .expect_err("put_if_unchanged"),
             vault.get(&path).await.expect_err("get"),
+            vault.get_versioned(&path).await.expect_err("get_versioned"),
             vault.delete(&path).await.expect_err("delete"),
             vault.list(&prefix).await.expect_err("list"),
             vault.list_entries(&prefix).await.expect_err("list_entries"),
@@ -1372,6 +2120,16 @@ mod tests {
         });
         assert!(matches!(
             vault.put_if_absent(&path, Bytes::from_static(b"key")).await,
+            Err(StorageError::PreconditionFailed)
+        ));
+        let version = ObjectVersion {
+            e_tag: Some("1".into()),
+            generation: Some("1".into()),
+        };
+        assert!(matches!(
+            vault
+                .put_if_unchanged(&path, Bytes::from_static(b"key"), &version)
+                .await,
             Err(StorageError::PreconditionFailed)
         ));
     }

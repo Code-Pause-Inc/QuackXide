@@ -28,7 +28,7 @@ use platform_storage::{
 };
 use platform_tenancy::{
     AccessRequest, CatalogError, CatalogRegistry, DatasetListing, InMemoryCatalogRegistry,
-    ListingDetails, TenancyError,
+    ListingDetails, Resolution, TenancyError,
 };
 use quackxide_engine::{EngineSettings, QueryLimits};
 use tower::ServiceExt;
@@ -663,16 +663,16 @@ impl CatalogRegistry for StallRequests {
     async fn list_requests_for(&self, _: TenantId) -> Result<Vec<AccessRequest>, TenancyError> {
         std::future::pending().await
     }
+    async fn get_request(&self, request_id: &str) -> Result<Option<AccessRequest>, TenancyError> {
+        self.0.get_request(request_id).await
+    }
     async fn resolve(
         &self,
         steward: TenantId,
         request_id: &str,
-        approve: bool,
-        budget_override: Option<u64>,
+        resolution: Resolution,
     ) -> Result<Option<AccessRequest>, TenancyError> {
-        self.0
-            .resolve(steward, request_id, approve, budget_override)
-            .await
+        self.0.resolve(steward, request_id, resolution).await
     }
 }
 

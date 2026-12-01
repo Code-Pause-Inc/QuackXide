@@ -8,6 +8,54 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* A durable catalog (P62, #179; ADR 0016). `VaultCatalogRegistry` keeps
+  listings, with their data dictionaries, and access requests in the
+  registry store: a listing key per steward and dataset, a marker per
+  request party, and a pending key per researcher and listing that names
+  their pending request and moves, by an update, to the next request once
+  that one is resolved. It passes the conformance suite on one instance
+  and on two over one bucket, reads back after a restart, and refuses
+  unreadable or self-contradicting records (an approval without its
+  budget or generation, a pending key naming another researcher's
+  request). `platform-api` now keeps every research store there.
+
+* Durable grants and budgets (P62, #179; ADR 0016). `VaultGrantRegistry`
+  keeps each grant as a record with a uniqueness key and a marker per
+  party, and `VaultBudgetLedger` each budget as one entry that every
+  charge and top-up changes with one update-if-unchanged write; both pass
+  the conformance suites on one instance and on two over one bucket (256
+  charges from two ledgers spend exactly the limit), read back after a
+  restart, refuse unreadable or self-contradicting records (a budget
+  spending more than its limit, a key naming another grant's parties),
+  and take only canonical record ids from callers. `platform-api` builds
+  both from the registry store; tests cut each grant path off partway on
+  the durable stores and check that the retry converges, and run two
+  instances granting at once.
+* A revocation generation on every grant (P62, #179): each revoke raises
+  it, an approval records it with its decision, and
+  `GrantRegistry::reactivate_if` re-activates a revoked grant only at the
+  generation its caller read, so a revoke on any instance is never undone
+  by a re-grant or an approval that did not see it. An approval overtaken
+  that way is refused (404, `approve refused … reason=revoked_since`).
+
+* A durable tenant registry (P62, #179; ADR 0016). `VaultStore` gains a
+  versioned read (`get_versioned`) and an update-if-unchanged write
+  (`put_if_unchanged`, `PutMode::Update` naming the read's e-tag and
+  generation, `PreconditionFailed` when another write landed), and
+  `platform_tenancy::store` keeps registries as versioned JSON records in
+  the vault bucket under `control/registry/`: create-only writes for keys
+  and new records, update-if-unchanged writes for every change, no
+  deletes, and a record that does not parse, names another schema version
+  or contradicts itself answered as `Unavailable` (502), never as absent.
+  `VaultTenantRegistry` passes the conformance suite on one instance and
+  on two instances over one bucket, reads everything back after a
+  restart, and finishes a provision that stopped after its subscription
+  key when the webhook retries. `platform-api` opens the store at startup
+  and builds the tenant registry over it; a store that is unreachable,
+  unreadable or newer than the binary refuses startup with a
+  `service.start` "denied" event. Beside the dev-only local-directory
+  vault, which has no conditional writes, the registries stay in memory.
+
 * Actionable refusals (P60, #318). Every API error body carries a stable
   `code` beside its fixed message, and a refused research or zero-knowledge
   query a `reason` naming the construct the disclosure gate refused
@@ -498,6 +546,14 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+* A steward's uploads take turns (P62, #179): an upload holds a lock per
+  steward from reading the enrolled key to its commit, and enrollment
+  takes it too, so two uploads to one dataset can no longer both pass the
+  schema and suite checks against the same snapshot, and an enrollment
+  that lands mid-upload is no longer missed. `commit_upload` now takes the
+  enrolled key's suite, not just whether one is enrolled, and refuses an
+  upload in another suite itself (`enrolled_suite_mismatch`). The turns
+  are taken in one process.
 * The disclosure gate refuses a query whose table is a table function
   (`generate_series`, `range`), alone or in a subquery or CTE, with reason
   `no_table`, as `docs/ARCHITECTURE.md` already said it did: below the
@@ -859,6 +915,21 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+* The grant paths act on what their own writes report (P62, #179):
+  `BudgetLedger::open` says whether it inserted, `top_up` and
+  `top_up_once` return the limit before them (`ToppedUp`), so the raise a
+  grant path or a top-up audits is exactly its own, and an approval retry
+  is refused by revocation generation instead of by comparing a revoke
+  time with an approval time from another store. The single `minting`
+  lock is now 64 locks striped by steward, researcher and dataset, which
+  steward top-ups no longer take; `GrantRegistry` gains `find`, `get` and
+  `reactivate_if`, and `CatalogRegistry` gains `get_request` and resolves
+  with a `Resolution`.
+* The registries live in the vault bucket (P62, #179), so production,
+  which refuses to start without `STORAGE_BUCKET`, never runs them in
+  memory; that refusal now names the registries. Provisioning no longer
+  writes the `control/tenants/{tenant}.json` marker, which nothing read;
+  the tenant record in the registry store replaces it.
 * Malformed requests are refused with an `ApiError` (P60, #318): a body
   that is not JSON or not the expected fields is 400 `malformed_request`,
   never axum's 422, a body without a JSON content type 415
