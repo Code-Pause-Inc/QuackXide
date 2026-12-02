@@ -205,9 +205,9 @@ Browser crypto worker                API (Axum)                                 
 ─────────────────────                ──────────                                   ────────────
 enrolled key == device key?  ──no──▶ refused before sealing
 seal object to steward key
-  steward-upload-v1|t|ds|obj           (-v2 under HPK2)
+  steward-upload-v2|t|ds|obj
 seal manifest {version, [obj]}
-  tenant-snapshot-manifest-v1|t|ds|v   (-v2 under HPK2)
+  tenant-snapshot-manifest-v2|t|ds|v
 header: version, obj, row cap,
   declared schema ──────────TLS────▶ PUT /api/v1/datasets/{ds}
                                      authn (JWT); tenant from the token only
