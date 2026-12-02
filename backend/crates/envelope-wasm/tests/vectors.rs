@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use envelope_wasm::{
-    connector_object_info, research_query_binding, research_query_info, research_result_info,
-    snapshot_manifest_info, steward_upload_info,
+    connector_object_info, research_query_binding, research_result_info, snapshot_manifest_info,
+    steward_upload_info,
 };
 use platform_crypto::{EnvelopeSuite, TenantKeypair, hpke_seal_to_tenant_with_rng};
 use rand::rngs::StdRng;
@@ -125,8 +125,6 @@ fn generate() -> Value {
           "info": utf8(snapshot_manifest_info(TENANT, "lab-results", "00000000000000000001").unwrap()) },
         { "kind": "research_result", "fields": [TENANT, DATASET],
           "info": utf8(research_result_info(TENANT, DATASET).unwrap()) },
-        { "kind": "research_query", "fields": [TENANT, GRANT],
-          "info": utf8(research_query_info(TENANT, GRANT).unwrap()) },
     ]);
     let query_bindings: Vec<Value> = [Some("1"), None]
         .into_iter()

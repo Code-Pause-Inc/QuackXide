@@ -11,6 +11,8 @@
 //! The browser is on the hybrid suite (`HPK2`, ADR 0007): this module accepts
 //! only `HPK2` recipient keys, refuses `HPK1` frames, and builds `-v2` info
 //! strings, so it never pairs an envelope with another suite's info string.
+//! A research query is sealed to the enclave's `HPK2` request key (ADR
+//! 0010): `seal_research_query` builds that info string itself.
 //!
 //! The functions without `wasm_bindgen` hold the logic and are tested
 //! natively; the exported wrappers only convert errors.
@@ -137,10 +139,22 @@ pub fn research_result_info(researcher_tenant: &str, query: &str) -> Result<Vec<
     ))
 }
 
-/// The `info` string for a research query sealed to the enclave, checked as
-/// [`steward_upload_info`].
-pub fn research_query_info(tenant: &str, grant_id: &str) -> Result<Vec<u8>, CryptoError> {
-    info::research_query(SUITE, tenant, grant_id)
+/// Seal a research query's plaintext to the enclave's `HPK2` request key,
+/// under the `info` string for the researcher `tenant` and `grant_id` (ADR
+/// 0010 "Sealed request"). An `HPK1` key is refused.
+pub fn seal_research_query(
+    request_key: &[u8],
+    tenant: &str,
+    grant_id: &str,
+    mut plaintext: Vec<u8>,
+) -> Result<Vec<u8>, CryptoError> {
+    let sealed = TenantPublicKey::from_raw(request_key, SuitePolicy::only(EnvelopeSuite::Hpk2))
+        .and_then(|key| {
+            let info = info::research_query(EnvelopeSuite::Hpk2, tenant, grant_id)?;
+            hpke_seal_to_tenant(&key, &info, &plaintext)
+        });
+    plaintext.zeroize();
+    sealed
 }
 
 /// The `query` field of a research result's `info` string. The grant id is
@@ -216,9 +230,14 @@ pub fn snapshot_manifest_info_js(
     snapshot_manifest_info(tenant, connector, version).map_err(js_error)
 }
 
-#[wasm_bindgen(js_name = researchQueryInfo)]
-pub fn research_query_info_js(tenant: &str, grant_id: &str) -> Result<Vec<u8>, JsError> {
-    research_query_info(tenant, grant_id).map_err(js_error)
+#[wasm_bindgen(js_name = sealResearchQuery)]
+pub fn seal_research_query_js(
+    request_key: &[u8],
+    tenant: &str,
+    grant_id: &str,
+    plaintext: Vec<u8>,
+) -> Result<Vec<u8>, JsError> {
+    seal_research_query(request_key, tenant, grant_id, plaintext).map_err(js_error)
 }
 
 #[wasm_bindgen(js_name = researchQueryBinding)]
@@ -275,6 +294,42 @@ mod tests {
             open_envelope(seed, b"other", &envelope),
             Err(CryptoError::OpenFailed)
         ));
+    }
+
+    #[test]
+    fn research_query_seal_opens_under_the_hpk2_info() {
+        let enclave = TenantKeypair::generate(EnvelopeSuite::Hpk2);
+        let envelope =
+            seal_research_query(&enclave.public_key().to_raw(), "t", "g", b"{}".to_vec())
+                .expect("seal");
+        assert_eq!(envelope[..4], *b"HPK2");
+        let info = info::research_query(EnvelopeSuite::Hpk2, "t", "g").expect("info");
+        let opened = enclave.open_envelope(&info, &envelope).expect("open");
+        assert_eq!(opened.expose(), b"{}");
+    }
+
+    #[test]
+    fn research_query_seal_refuses_hpk1() {
+        let classical = TenantKeypair::generate(EnvelopeSuite::Hpk1)
+            .public_key()
+            .to_raw();
+        assert!(matches!(
+            seal_research_query(&classical, "t", "g", b"{}".to_vec()),
+            Err(CryptoError::SuiteRefused)
+        ));
+    }
+
+    #[test]
+    fn research_query_seal_refuses_bad_fields() {
+        let key = TenantKeypair::generate(EnvelopeSuite::Hpk2)
+            .public_key()
+            .to_raw();
+        for (tenant, grant) in [("", "g"), ("t", "a|b")] {
+            assert!(matches!(
+                seal_research_query(&key, tenant, grant, b"{}".to_vec()),
+                Err(CryptoError::InvalidInfoField)
+            ));
+        }
     }
 
     #[test]
