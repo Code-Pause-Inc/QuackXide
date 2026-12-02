@@ -1,7 +1,8 @@
-// The device's tenant HPKE private key, held as ADR 0007 ("Browser
-// private-key storage") describes. Web Crypto cannot run the envelope
-// suite's KEM, so the raw key has to reach the wasm module. It is therefore:
-// * generated here (32 random bytes; the KEM clamps any value), with its
+// The device's tenant HPKE private key, an `HPK2` (X-Wing) seed, held as
+// ADR 0007 ("Browser private-key storage") describes. Web Crypto cannot run
+// the envelope suite's KEM, so the seed has to reach the wasm module. It is
+// therefore:
+// * generated here (32 random bytes; X-Wing expands any seed), with its
 //   public key derived by the wasm module for enrollment;
 // * stored only encrypted under the device's non-extractable seed key, with
 //   AAD binding the tenant and the public key (`privateKeyAad`);
@@ -14,8 +15,11 @@ import { decryptPayload, encryptPayload, generateSeedKey, privateKeyAad } from "
 import { openWithPrivateKey, publicKeyOf } from "./envelope";
 import type { EncryptedPayload } from "./types";
 
-/** Raw X25519 private key length for the `HPK1` suite. */
+/** X-Wing seed length for the `HPK2` suite. */
 export const PRIVATE_KEY_BYTES = 32;
+
+/** X-Wing public key length for the `HPK2` suite. */
+export const PUBLIC_KEY_BYTES = 1216;
 
 export interface DeviceHpkeKey {
   /** Non-extractable AES-256-GCM key that encrypts `sealedPrivateKey`. */
@@ -24,6 +28,12 @@ export interface DeviceHpkeKey {
   readonly publicKeyRaw: ArrayBuffer;
   /** The private key, AES-GCM under `seedKey` with `privateKeyAad`. */
   readonly sealedPrivateKey: EncryptedPayload;
+}
+
+/** Whether `key` is an `HPK2` key. A stored `HPK1` (X25519) key, from
+ *  before the browser moved to the hybrid suite, is not. */
+export function isHybridKey(key: DeviceHpkeKey): boolean {
+  return key.publicKeyRaw.byteLength === PUBLIC_KEY_BYTES;
 }
 
 /** A new device HPKE key for `tenantId`. No plaintext copy of the private

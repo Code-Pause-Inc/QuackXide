@@ -157,11 +157,13 @@ describe("seed key and private-key AAD", () => {
   });
 
   it("binds the tenant and the full public-key digest", async () => {
-    const publicKey = new Uint8Array(32).fill(7).buffer;
+    const publicKey = new Uint8Array(1216).fill(7).buffer;
     const aad = new TextDecoder().decode(await privateKeyAad(TENANT, publicKey));
-    expect(aad).toMatch(new RegExp(`^x25519-key-v1\\|${TENANT}\\|[0-9a-f]{64}$`));
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey));
+    const hex = [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+    expect(aad).toBe(`xwing-seed-v1|${TENANT}|${hex}`);
     const other = new TextDecoder().decode(
-      await privateKeyAad(TENANT, new Uint8Array(32).fill(8).buffer),
+      await privateKeyAad(TENANT, new Uint8Array(1216).fill(8).buffer),
     );
     expect(other).not.toBe(aad);
   });
