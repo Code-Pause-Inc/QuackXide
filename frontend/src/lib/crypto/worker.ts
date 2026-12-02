@@ -99,8 +99,7 @@ function respond(msg: WorkerResponse): void {
 
 /** Give `keys` an `HPK2` key if it has none: on first setup, after the
  *  envelope module failed to load before, for a record saved before ADR
- *  0007's key storage, or in place of a stored `HPK1` key (enrollment then
- *  moves the account to the new key in development). The master key is
+ *  0007's key storage, or in place of a stored `HPK1` key. The master key is
  *  kept, so no file is lost. Without the module the drive still works, the
  *  stored record is left as it is, and the next call tries again. */
 async function withHpkeKey(keys: DeviceKeys): Promise<DeviceKeys> {
