@@ -133,6 +133,15 @@ and `two_n_columns` remains the one `Unplannable` case.
   (`PutMode::Update`) as the object's generation, and the in-memory store
   enforces both. The simple upload (`PUT /{bucket}/{object}`) is also
   unchanged, so `fake-gcs-server` still refuses it (#153).
+* parquet 60 converts a file's embedded `ARROW:schema` with arrow-ipc's
+  `try_fb_to_schema`, which returns an error where 59's `fb_to_schema`
+  panicked on a schema it could not convert (a list without its child, an
+  unknown time unit, a decimal out of range). `QueryScope` therefore
+  refuses such an upload as a stored fault (`QueryError::Parquet`, 502)
+  instead of panicking (#303). The schema vector
+  `hint-list-without-child.parquet` and
+  `an_embedded_schema_the_reader_cannot_convert_is_refused_in_the_enclave`
+  hold it; on parquet 59 the same footer read panics.
 * The engine benchmarks (`docs/BENCHMARKS.md`) are within the 10 % rule on
   one machine (Apple M4, `scripts/bench-compare.sh`): `filter` is 3 to 4 %
   faster at every size, `count` 4.6 % faster at 10 000 rows and within

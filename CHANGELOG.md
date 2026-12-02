@@ -546,6 +546,14 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+* An uploaded file whose embedded Arrow schema the Parquet reader cannot
+  convert, such as a list field without a child, is refused at query as a
+  stored fault (502, `backend`) instead of panicking the engine, which the
+  edge answered with its generic 500 (#303, P69). parquet 60 converts the
+  `ARROW:schema` with arrow-ipc's `try_fb_to_schema`, which returns an
+  error where 59's `fb_to_schema` panicked. The shared schema vector
+  `hint-list-without-child.parquet`, which the browser also refuses, and
+  an upload test hold it.
 * A steward's uploads take turns (P62, #179): an upload holds a lock per
   steward from reading the enrolled key to its commit, and enrollment
   takes it too, so two uploads to one dataset can no longer both pass the

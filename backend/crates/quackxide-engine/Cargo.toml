@@ -28,7 +28,10 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Build and encode the schema vectors' hand-made Arrow IPC message (#303).
+base64.workspace = true
 criterion.workspace = true
+flatbuffers.workspace = true
 # Seeded synthetic tables, including the wide one, for the decode tests.
 synth-data.workspace = true
 tokio.workspace = true
