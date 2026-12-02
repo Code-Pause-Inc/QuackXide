@@ -3,30 +3,46 @@
 //!
 //! It is `platform-crypto`'s own envelope code, so the browser and the
 //! enclave share one implementation. Sealing needs only the recipient's
-//! public key. Opening takes the device's raw private key, which the worker
-//! decrypts just before the call (ADR 0007, "Browser private-key storage");
-//! this module zeroizes its copy before returning. The drive KEK and
-//! per-file keys never enter this module's memory.
+//! public key. Opening takes the device's 32-byte X-Wing seed, which the
+//! worker decrypts just before the call (ADR 0007, "Browser private-key
+//! storage"); this module zeroizes its copies before returning. The drive KEK
+//! and per-file keys never enter this module's memory.
 //!
-//! The browser stays on `HPK1` (X25519) until P36 (#186): this module accepts
-//! only 32-byte X25519 recipient keys and builds `-v1` info strings, so it
-//! never produces an `HPK2` envelope with a mismatched info string.
+//! The browser is on the hybrid suite (`HPK2`, ADR 0007): this module accepts
+//! only `HPK2` recipient keys, refuses `HPK1` frames, and builds `-v2` info
+//! strings, so it never pairs an envelope with another suite's info string.
 //!
 //! The functions without `wasm_bindgen` hold the logic and are tested
 //! natively; the exported wrappers only convert errors.
 
 use platform_crypto::{
-    CryptoError, EnvelopeSuite, SuitePolicy, TenantPublicKey, hpk1_open_with_private_key,
-    hpk1_public_key_from_private, hpke_seal_to_tenant, info,
+    CryptoError, EnvelopeSuite, SuitePolicy, TenantKeypair, TenantPublicKey, hpke_seal_to_tenant,
+    info,
 };
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroize;
 
-/// The one suite the browser seals with until P36.
-const SUITE: EnvelopeSuite = EnvelopeSuite::Hpk1;
+/// The one suite the browser seals and opens with.
+const SUITE: EnvelopeSuite = EnvelopeSuite::Hpk2;
+/// An X-Wing private key is a 32-byte seed (ADR 0007).
+const SEED_BYTES: usize = 32;
 
-/// Seal `plaintext` to a raw X25519 tenant public key under `info`,
-/// returning the framed `HPK1` envelope. A hybrid (`HPK2`) key is refused.
+/// The `HPK2` keypair of a raw X-Wing seed. The framed copy is zeroized
+/// here; the caller zeroizes `seed`.
+fn hpk2_keypair(seed: &[u8]) -> Result<TenantKeypair, CryptoError> {
+    if seed.len() != SEED_BYTES {
+        return Err(CryptoError::InvalidKeyLength);
+    }
+    let mut framed = Vec::with_capacity(4 + SEED_BYTES);
+    framed.extend_from_slice(&SUITE.magic());
+    framed.extend_from_slice(seed);
+    let keypair = TenantKeypair::from_private_key_bytes(&framed, SuitePolicy::only(SUITE));
+    framed.zeroize();
+    keypair
+}
+
+/// Seal `plaintext` to a raw `HPK2` tenant public key under `info`,
+/// returning the framed `HPK2` envelope. A classical (`HPK1`) key is refused.
 pub fn seal_envelope(
     recipient_public_key: &[u8],
     info: &[u8],
@@ -40,15 +56,16 @@ pub fn seal_envelope(
     sealed
 }
 
-/// Open an `HPK1` envelope with the device's raw X25519 private key; an
-/// `HPK2` frame is refused until P36. The key is zeroized here whether or not
-/// the open succeeds; the JavaScript caller zeroizes its own copy.
+/// Open an `HPK2` envelope with the device's X-Wing seed; an `HPK1` frame is
+/// refused. The seed is zeroized here whether or not the open succeeds; the
+/// JavaScript caller zeroizes its own copy.
 pub fn open_envelope(
     mut private_key: Vec<u8>,
     info: &[u8],
     envelope: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let opened = hpk1_open_with_private_key(&private_key, info, envelope);
+    let opened =
+        hpk2_keypair(&private_key).and_then(|keypair| keypair.open_envelope(info, envelope));
     private_key.zeroize();
     // `SecretBytes` zeroizes its buffer on drop, but the `Vec` returned to
     // JavaScript is a plain copy: wasm-bindgen copies it out and frees it
@@ -57,10 +74,10 @@ pub fn open_envelope(
     opened.map(|plaintext| plaintext.expose().to_vec())
 }
 
-/// The raw `HPK1` public key of a raw X25519 private key, for enrollment.
-/// The key is zeroized here; the caller zeroizes its own copy.
+/// The raw `HPK2` public key (1216 bytes) of an X-Wing seed, for enrollment.
+/// The seed is zeroized here; the caller zeroizes its own copy.
 pub fn public_key_from_private_key(mut private_key: Vec<u8>) -> Result<Vec<u8>, CryptoError> {
-    let public = hpk1_public_key_from_private(&private_key);
+    let public = hpk2_keypair(&private_key).map(|keypair| keypair.public_key());
     private_key.zeroize();
     public.map(|key| key.to_raw())
 }
@@ -224,61 +241,97 @@ mod tests {
     use super::*;
     use platform_crypto::{EnvelopeSuite, TenantKeypair};
 
+    /// The 32-byte X-Wing seed: the framed export without its 4-byte magic.
+    fn seed_of(keypair: &TenantKeypair) -> Vec<u8> {
+        keypair.to_private_key_bytes().expose()[4..].to_vec()
+    }
+
     #[test]
     fn sealed_envelope_opens_with_the_recipient_key() {
-        let keypair = TenantKeypair::generate(EnvelopeSuite::Hpk1);
+        let keypair = TenantKeypair::generate(EnvelopeSuite::Hpk2);
         let info = steward_upload_info("t", "d", "o").expect("info");
-        assert!(info.starts_with(b"steward-upload-v1|"));
         let envelope =
             seal_envelope(&keypair.public_key().to_raw(), &info, b"rows".to_vec()).expect("seal");
-        assert_eq!(envelope[..4], *b"HPK1");
+        assert_eq!(envelope[..4], *b"HPK2");
         let opened = keypair.open_envelope(&info, &envelope).expect("open");
         assert_eq!(opened.expose(), b"rows");
     }
 
     #[test]
-    fn open_round_trips_with_the_raw_private_key() {
-        let keypair = TenantKeypair::generate(EnvelopeSuite::Hpk1);
-        // The raw key is the framed export without its 4-byte magic.
-        let raw = keypair.to_private_key_bytes().expose()[4..].to_vec();
-        let public = public_key_from_private_key(raw.clone()).expect("public key");
+    fn open_round_trips_with_the_raw_seed() {
+        let keypair = TenantKeypair::generate(EnvelopeSuite::Hpk2);
+        let seed = seed_of(&keypair);
+        assert_eq!(seed.len(), 32);
+        let public = public_key_from_private_key(seed.clone()).expect("public key");
+        assert_eq!(public.len(), 1216);
         assert_eq!(public, keypair.public_key().to_raw());
         let info = research_result_info("t", "q").expect("info");
         let envelope = seal_envelope(&public, &info, b"result".to_vec()).expect("seal");
         assert_eq!(
-            open_envelope(raw.clone(), &info, &envelope).expect("open"),
+            open_envelope(seed.clone(), &info, &envelope).expect("open"),
             b"result"
         );
         assert!(matches!(
-            open_envelope(raw, b"other", &envelope),
+            open_envelope(seed, b"other", &envelope),
             Err(CryptoError::OpenFailed)
         ));
     }
 
     #[test]
-    fn seal_refuses_hybrid_recipient() {
-        // The browser stays on HPK1 until P36 (#186).
-        let hybrid = TenantKeypair::generate(EnvelopeSuite::Hpk2)
+    fn seal_refuses_a_classical_recipient() {
+        let classical = TenantKeypair::generate(EnvelopeSuite::Hpk1)
             .public_key()
             .to_raw();
         assert!(matches!(
-            seal_envelope(&hybrid, b"i", b"x".to_vec()),
+            seal_envelope(&classical, b"i", b"x".to_vec()),
             Err(CryptoError::SuiteRefused)
         ));
     }
 
     #[test]
-    fn open_refuses_a_malformed_private_key() {
-        for raw in [vec![], vec![1u8; 31], vec![1u8; 33]] {
+    fn open_refuses_an_hpk1_frame() {
+        let classical = TenantKeypair::generate(EnvelopeSuite::Hpk1);
+        let info = research_result_info("t", "q").expect("info");
+        let envelope = platform_crypto::hpke_seal_to_tenant(&classical.public_key(), &info, b"old")
+            .expect("seal");
+        assert_eq!(envelope[..4], *b"HPK1");
+        let seed = seed_of(&TenantKeypair::generate(EnvelopeSuite::Hpk2));
+        assert!(open_envelope(seed, &info, &envelope).is_err());
+    }
+
+    #[test]
+    fn open_refuses_a_malformed_seed() {
+        for seed in [vec![], vec![1u8; 31], vec![1u8; 33]] {
             assert!(matches!(
-                open_envelope(raw.clone(), b"i", b"HPK1"),
+                open_envelope(seed.clone(), b"i", b"HPK2"),
                 Err(CryptoError::InvalidKeyLength)
             ));
             assert!(matches!(
-                public_key_from_private_key(raw),
+                public_key_from_private_key(seed),
                 Err(CryptoError::InvalidKeyLength)
             ));
         }
+    }
+
+    #[test]
+    fn info_builders_use_the_hybrid_version() {
+        let starts = |info: Vec<u8>, prefix: &str| assert!(info.starts_with(prefix.as_bytes()));
+        starts(
+            steward_upload_info("t", "d", "o").expect("info"),
+            "steward-upload-v2|",
+        );
+        starts(
+            connector_object_info("t", "c", "o").expect("info"),
+            "tenant-envelope-v2|",
+        );
+        starts(
+            snapshot_manifest_info("t", "c", "v").expect("info"),
+            "tenant-snapshot-manifest-v2|",
+        );
+        starts(
+            research_result_info("t", "q").expect("info"),
+            "research-result-v2|",
+        );
     }
 
     #[test]
