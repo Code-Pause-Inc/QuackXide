@@ -8,6 +8,15 @@ import {
   isRowCap,
   type DeclaredColumn,
 } from "../datasets/schema";
+import type { ResearchQueryFields } from "./researchQuery";
+
+/** A tenant id as the API spells it; an `info` string binds this spelling. */
+export const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** `platform_core::ConnectorSlug`'s rule. */
+const CONNECTOR_SLUG = /^[a-z0-9_-]{1,64}$/;
+const MAX_GRANT_ID_CHARS = 128;
+/** ADR 0010's sealed plaintext limit; the SQL alone can't be longer. */
+const MAX_SQL_BYTES = 64 * 1024;
 
 export interface InitResult {
   /** True when device keys were generated for the first time in this call. */
@@ -72,7 +81,9 @@ export type WorkerRequest =
   | { id: number; op: "invalidateEnclave" }
   /** Deliver or replace the session bearer token. Held in worker memory only. */
   | { id: number; op: "session"; token: string }
-  | ({ id: number; op: "uploadDataset" } & DatasetUploadFields);
+  | ({ id: number; op: "uploadDataset" } & DatasetUploadFields)
+  /** Seal a research query to the verified enclave and send it. */
+  | ({ id: number; op: "researchQuery" } & ResearchQueryFields);
 
 function parseDatasetUpload(req: Record<string, unknown>): DatasetUploadFields | null {
   const { file, dataset, schema, rowCap, currentVersion, maxBytes } = req;
@@ -99,6 +110,23 @@ function parseDatasetUpload(req: Record<string, unknown>): DatasetUploadFields |
   };
 }
 
+function parseResearchQuery(req: Record<string, unknown>): ResearchQueryFields | null {
+  const { grantId, steward, connector, sql } = req;
+  const ok =
+    typeof grantId === "string" &&
+    grantId.length > 0 &&
+    grantId.length <= MAX_GRANT_ID_CHARS &&
+    !grantId.includes("|") &&
+    typeof steward === "string" &&
+    CANONICAL_UUID.test(steward) &&
+    typeof connector === "string" &&
+    CONNECTOR_SLUG.test(connector) &&
+    typeof sql === "string" &&
+    sql.length > 0 &&
+    new TextEncoder().encode(sql).length <= MAX_SQL_BYTES;
+  return ok ? { grantId, steward, connector, sql } : null;
+}
+
 /** Validate an untrusted message as a `WorkerRequest`; anything else is null. */
 export function parseWorkerRequest(data: unknown): WorkerRequest | null {
   if (typeof data !== "object" || data === null) return null;
@@ -109,6 +137,10 @@ export function parseWorkerRequest(data: unknown): WorkerRequest | null {
     case "uploadDataset": {
       const fields = parseDatasetUpload(req);
       return fields ? { id, op: "uploadDataset", ...fields } : null;
+    }
+    case "researchQuery": {
+      const fields = parseResearchQuery(req);
+      return fields ? { id, op: "researchQuery", ...fields } : null;
     }
     case "init":
     case "list":
