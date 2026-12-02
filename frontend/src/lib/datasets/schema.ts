@@ -38,11 +38,11 @@ export const UPLOAD_DATASET = /^upload_[a-z0-9_-]{1,57}$/;
  *  Unix nanoseconds, a hyphen, then 32 lowercase hex digits. */
 export const SNAPSHOT_VERSION = /^\d{20}-[0-9a-f]{32}$/;
 
-/** What the browser's envelope suite (`HPK1`, until #186) adds to a file it
- *  seals: the magic, the encapsulated X25519 key and the AES-GCM tag
+/** What the browser's envelope suite (`HPK2`) adds to a file it seals: the
+ *  magic, the encapsulated X-Wing key and the AES-GCM tag
  *  (`docs/BENCHMARKS.md`). An upload's sealed object, not the file, must
  *  fit the upload limit. */
-export const ENVELOPE_OVERHEAD_BYTES = 4 + 32 + 16;
+export const ENVELOPE_OVERHEAD_BYTES = 4 + 1120 + 16;
 
 /** Largest Parquet footer the browser reads before it refuses the file
  *  (ADR 0014). A real file's footer grows with its row groups and columns,

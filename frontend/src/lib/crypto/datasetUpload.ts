@@ -14,10 +14,11 @@
 //   byte comparison with its enrollment check.
 // * Bindings: the session's `tid`, the dataset, and an object id and
 //   snapshot version drawn here, in the `info` strings
-//   `steward-upload-v1|{tid}|{dataset}|{object}` and
-//   `tenant-snapshot-manifest-v1|{tid}|{dataset}|{version}`, both built by
+//   `steward-upload-v2|{tid}|{dataset}|{object}` and
+//   `tenant-snapshot-manifest-v2|{tid}|{dataset}|{version}`, both built by
 //   the wasm module from the backend's own definitions.
-// * Suite: `HPK1`, the browser's suite until #186. Production refuses it.
+// * Suite: `HPK2`, the hybrid suite (ADR 0007). A device still holding an
+//   `HPK1` key is refused as having no data key.
 //
 // Nothing is sealed until every check that does not need the plaintext has
 // passed, and the worker's copy of the plaintext is zeroed once sealed.
@@ -31,6 +32,7 @@ import {
   isRowCap,
   type DeclaredColumn,
 } from "../datasets/schema";
+import { isHybridKey } from "./devicekey";
 import { envelopeInfo, sealToTenant } from "./envelope";
 import type { DeviceKeys } from "./keystore";
 import type { SessionClaims } from "./protocol";
@@ -40,8 +42,6 @@ const UPLOAD_MAGIC = "DSU1";
 /** Largest header and sealed manifest the route accepts. */
 export const MAX_HEADER_BYTES = 128 * 1024;
 export const MAX_MANIFEST_BYTES = 16 * 1024;
-/** Raw X25519 public key length: the only recipient the module seals to. */
-const HPK1_PUBLIC_KEY_BYTES = 32;
 
 /** A tenant id as the API spells it; an `info` string binds this spelling. */
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -213,11 +213,9 @@ async function checkEnrolledKey(
   const response = await fetch(`${apiBaseUrl}/api/v1/drive/enrollment`, { headers: bearer(token) });
   if (response.status === 401 || response.status === 403) throw await refusalFor(response, "");
   if (response.status === 404) {
-    // The drive enrolls this key on its next load wherever the deployment
-    // accepts the key's suite; production accepts only the hybrid suite,
-    // which this browser cannot create until P36.
+    // The drive enrolls this key on its next load.
     throw new UploadRefused(
-      "This browser's data key is not enrolled for your tenant, so a query could never open an upload sealed here. Opening the Drive tab enrolls it if this deployment accepts the browser's key suite.",
+      "This browser's data key is not enrolled for your tenant, so a query could never open an upload sealed here. Opening the Drive tab enrolls it.",
     );
   }
   if (!response.ok) throw new UploadRefused(`Could not read the enrolled key (${response.status}); try again later.`);
@@ -258,13 +256,10 @@ export async function uploadDataset(
     throw new UploadRefused("The session's tenant id is not one the API issues.");
   }
   const key = ctx.keys?.hpke;
-  if (!key) {
+  if (!key || !isHybridKey(key)) {
     throw new UploadRefused(
       "This browser has no data key yet. Open the Drive tab once to create and enroll it, then upload.",
     );
-  }
-  if (key.publicKeyRaw.byteLength !== HPK1_PUBLIC_KEY_BYTES) {
-    throw new UploadRefused("This browser's data key is not one it can seal uploads to.");
   }
   if (!Number.isSafeInteger(maxBytes) || file.size + ENVELOPE_OVERHEAD_BYTES > maxBytes) {
     throw new UploadRefused("The file is larger than this deployment's upload limit.");

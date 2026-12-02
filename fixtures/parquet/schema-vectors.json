@@ -550,7 +550,7 @@
       "file": "control-name.parquet"
     },
     {
-      "about": "The synthetic cohort the browser seals in the cross-implementation upload vector (fixtures/envelope/hpk1-browser-upload.json): six rows of one condition and one of another, in four row groups.",
+      "about": "The synthetic cohort the browser seals in the cross-implementation upload vector (fixtures/envelope/hpk2-browser-upload.json): six rows of one condition and one of another, in four row groups.",
       "browser": "declares",
       "declared": [
         {

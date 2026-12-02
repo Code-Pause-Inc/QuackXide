@@ -3,7 +3,7 @@
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import vectors from "../../../../fixtures/envelope/hpk1.json";
+import vectors from "../../../../fixtures/envelope/hpk2.json";
 import { parquetFixture } from "../../test/parquetFixtures";
 import { ENVELOPE_OVERHEAD_BYTES, type DeclaredColumn } from "../datasets/schema";
 import { fromB64, toB64 } from "../encoding";
@@ -91,7 +91,7 @@ function storedAs(body: Uint8Array): Response {
     dataset: DATASET,
     version: header.version,
     object: header.object,
-    suite: "HPK1",
+    suite: "HPK2",
     ciphertext_bytes: parseBody(body).object.length,
   });
 }
@@ -102,7 +102,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   sent = [];
-  enrollment = json({ hpke_public_key_b64: recipient.public_b64, suite: "HPK1" });
+  enrollment = json({ hpke_public_key_b64: recipient.public_b64, suite: "HPK2" });
   stored = storedAs;
   vi.mocked(envelope.sealToTenant).mockClear();
   vi.stubGlobal(
@@ -157,6 +157,8 @@ describe("a sealed upload", () => {
 
     const body = parseBody(put.body!);
     expect(body.magic).toBe("DSU1");
+    expect(text(body.manifest.slice(0, 4).buffer)).toBe("HPK2");
+    expect(text(body.object.slice(0, 4).buffer)).toBe("HPK2");
     expect(Object.keys(body.header)).toEqual(["version", "object", "row_cap", "schema"]);
     expect(body.header).toEqual({
       version: result.version,
@@ -168,7 +170,7 @@ describe("a sealed upload", () => {
 
     // Both open with the recipient's key under the bindings the enclave uses.
     const objectInfo = await envelope.envelopeInfo.stewardUpload(TENANT, DATASET, result.object);
-    expect(text(objectInfo.buffer as ArrayBuffer)).toBe(`steward-upload-v1|${TENANT}|${DATASET}|${result.object}`);
+    expect(text(objectInfo.buffer as ArrayBuffer)).toBe(`steward-upload-v2|${TENANT}|${DATASET}|${result.object}`);
     const parquet = await envelope.openWithPrivateKey(privateKey(), objectInfo, body.object.slice().buffer);
     expect(new Uint8Array(parquet)).toEqual(parquetFixture("upload-cohort.parquet"));
     expect(body.object.length).toBe(parquet.byteLength + ENVELOPE_OVERHEAD_BYTES);
@@ -180,7 +182,7 @@ describe("a sealed upload", () => {
     // Under another object id, the object does not open.
     const wrong = await envelope.envelopeInfo.stewardUpload(TENANT, DATASET, crypto.randomUUID());
     await expect(envelope.openWithPrivateKey(privateKey(), wrong, body.object.slice().buffer)).rejects.toThrow();
-    expect(result).toMatchObject({ dataset: DATASET, suite: "HPK1" });
+    expect(result).toMatchObject({ dataset: DATASET, suite: "HPK2" });
   });
 
   it("checks the enrolled key before it seals, with the session's token", async () => {
@@ -205,7 +207,7 @@ describe("a sealed upload", () => {
   });
 
   it("refuses a response that names another upload", async () => {
-    stored = () => json({ dataset: DATASET, version: "x", object: "y", suite: "HPK1", ciphertext_bytes: 1 });
+    stored = () => json({ dataset: DATASET, version: "x", object: "y", suite: "HPK2", ciphertext_bytes: 1 });
     await expect(uploadDataset(context(), request())).rejects.toThrow("another upload");
   });
 });
@@ -254,13 +256,9 @@ describe("refusals before anything is sealed", () => {
       "no data key",
     ],
     [
-      "a hybrid key, which the module does not seal to yet",
-      () =>
-        uploadDataset(
-          context({ keys: keysFor(toB64(new Uint8Array(1216).buffer)) }),
-          request(),
-        ),
-      "cannot|can seal|not one",
+      "a device whose key is an HPK1 key, which opening the Drive tab replaces",
+      () => uploadDataset(context({ keys: keysFor(toB64(new Uint8Array(32).fill(9).buffer)) }), request()),
+      "no data key",
     ],
     [
       "a file over the size limit",
@@ -325,6 +323,11 @@ describe("refusals before anything is sealed", () => {
   const keyCases: Array<[string, () => Response, string]> = [
     ["no enrolled key", () => json({ error: "not found" }, 404), "not enrolled"],
     ["another enrolled key", () => json({ hpke_public_key_b64: otherRecipient.public_b64 }), "not this browser's key"],
+    [
+      "an enrolled HPK1 key",
+      () => json({ hpke_public_key_b64: toB64(new Uint8Array(32).fill(9).buffer), suite: "HPK1" }),
+      "not this browser's key",
+    ],
     ["a session the API rejects", () => json({ error: "unauthorized" }, 401), "Not authenticated"],
     ["a malformed enrollment record", () => json({ key: "x" }), "malformed"],
     ["an enrollment it cannot read", () => json({ error: "storage" }, 502), "Could not read the enrolled key"],
