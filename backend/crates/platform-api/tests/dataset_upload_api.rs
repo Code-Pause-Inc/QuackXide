@@ -911,6 +911,31 @@ async fn with_no_enrolled_key_an_upload_must_use_the_current_snapshots_suite() {
     assert_eq!(snapshot_paths(&*vault, tenant).await, (1, 1, 1));
 }
 
+/// With an `HPK2` key enrolled, a dataset whose snapshot is `HPK1` (stored
+/// before every mode refused the suite) takes the next upload.
+#[tokio::test]
+async fn with_an_enrolled_key_an_upload_replaces_an_hpk1_snapshot() {
+    let vault = in_memory();
+    let app = build_app(app_state(SECRET, vault.clone()));
+    let tenant = TenantId::generate();
+    let token = token_for(tenant);
+    let key = TenantKeypair::generate(platform_crypto::EnvelopeSuite::Hpk2).public_key();
+    assert_eq!(
+        common::enroll_key(&app, &token, &key).await,
+        StatusCode::NO_CONTENT
+    );
+    let first = cohorts_upload(tenant, &key, DATASET, None);
+    let (status, body) = put_upload(&app, Some(&token), DATASET, first.body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    common::relabel_snapshot_as_hpk1(&*vault, tenant, DATASET).await;
+
+    let second = cohorts_upload(tenant, &key, DATASET, Some(&first.version));
+    let (status, body) = put_upload(&app, Some(&token), DATASET, second.body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["suite"], "HPK2");
+    assert_eq!(snapshot_paths(&*vault, tenant).await, (1, 1, 1));
+}
+
 // ── A steward's uploads take turns ──
 
 /// An in-memory vault whose next manifest write, once armed, signals

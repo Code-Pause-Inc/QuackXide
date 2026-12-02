@@ -106,9 +106,8 @@ fn audit_refusal(steward: TenantId, dataset: &str, outcome: &str, reason: &str) 
 /// enrolled. [`enrolled_key`] reads the record through
 /// [`crate::verify_enrollment_record`], like every other reader, so a record
 /// enrollment would refuse (one written before create-once enrollment, say)
-/// is refused here too: an internal fault (500). The development policy
-/// accepts every suite; the upload's own suite is checked against the
-/// deployment's policy separately.
+/// is refused here too: an internal fault (500). The upload's own suite is
+/// checked against the suite policy separately.
 async fn enrolled_suite(
     state: &AppState,
     steward: TenantId,

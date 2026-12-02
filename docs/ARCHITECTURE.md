@@ -88,7 +88,7 @@ Client key architecture:
   409 and a `crypto.key_enrollment` denial, which the browser shows as a
   second-device refusal (v1 has no multi-device keys or recovery). A
   stored record that fails `verify_enrollment_record` is a backend fault
-  (502, audited "failed"), as `enrolled_suite` treats one.
+  (500, audited "failed"), as `enrolled_suite` treats one.
   `POST /api/v1/drive/enrollment/rotate` is the only way to replace a key;
   it refuses (403, audited) until it requires a fresh second factor (P30).
   An `HPK1` key is refused in every mode (`crypto.suite_refused`), and a
