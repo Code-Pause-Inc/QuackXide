@@ -214,14 +214,7 @@ impl KeyReleaseRelyingParty {
     ) -> Result<(), platform_crypto::CryptoError> {
         SuitePolicy::only(EnvelopeSuite::Hpk2)
             .check(keypair.suite())
-            .inspect_err(|_| {
-                security_audit_event(
-                    AuditKind::SuiteRefused,
-                    Some(tenant),
-                    "denied",
-                    "refused a tenant private key that is not HPK2",
-                );
-            })?;
+            .inspect_err(|_| audit_refused_suite(tenant))?;
         let mut keys = self
             .keys
             .write()
@@ -484,10 +477,14 @@ impl KeyReleaseRelyingParty {
                         let raw = B64
                             .decode(req.private_key_b64.trim())
                             .map_err(|_| ApiError::BadRequest("invalid base64 private key"))?;
-                        // Any framed key parses; `insert_tenant_key` then
-                        // refuses every suite but HPK2, in every mode.
+                        // Only an HPK2 key parses, in every mode.
                         let invalid = |_| ApiError::BadRequest("invalid tenant private key");
-                        let kp = TenantKeypair::from_private_key_bytes(&raw, SuitePolicy::DEVELOPMENT)
+                        let kp = TenantKeypair::from_private_key_bytes(&raw, SuitePolicy::PRODUCTION)
+                            .inspect_err(|err| {
+                                if matches!(err, platform_crypto::CryptoError::SuiteRefused) {
+                                    audit_refused_suite(tenant);
+                                }
+                            })
                             .map_err(invalid)?;
                         rp.insert_tenant_key(tenant, &kp).map_err(invalid)?;
                         let public_key_b64 = B64.encode(kp.public_key().to_raw());
@@ -755,4 +752,13 @@ pub fn sim_attestation_router(signer: Arc<TokenSigner>) -> Router {
             get(|State(signer): State<Arc<TokenSigner>>| async move { Json(signer.jwks()) }),
         )
         .with_state(signer)
+}
+/// Audits a tenant private key refused for its suite.
+fn audit_refused_suite(tenant: TenantId) {
+    security_audit_event(
+        AuditKind::SuiteRefused,
+        Some(tenant),
+        "denied",
+        "refused a tenant private key that is not HPK2",
+    );
 }
