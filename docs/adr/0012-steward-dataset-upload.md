@@ -201,9 +201,7 @@ complete frames of one suite this build reads
 (`platform_crypto::check_envelope_frame`: a known magic and at least the
 encapsulated key and tag). The route then checks the suite against the
 deployment's policy and the tenant's enrolled key, if any (the table
-below). In development an `HPK1` upload opens only under the test key
-providers (`DevKeyProvider`, `MultiTenantDevKeyProvider`), because
-development key release is `HPK2`-only. The parser lives outside `platform-api`, so
+below). The parser lives outside `platform-api`, so
 the `upload_body` fuzz target does not build DataFusion.
 
 The route has its own body limit: `DATASET_MAX_MIB` plus the most a body
@@ -225,7 +223,7 @@ not what the API stores.
 | Dataset id outside the upload namespace | 404 | denied, `not_upload_dataset` |
 | Body or object over the limit | 413 | denied, `too_large` |
 | Malformed body, header, or envelope frame | 422 | denied, with the reason |
-| Frame of a suite the deployment refuses (`HPK1` in production, ADR 0007) | 422 | denied, `suite_refused`, and `crypto.suite_refused` |
+| Frame of a refused suite (`HPK1`, ADR 0007) | 422 | denied, `suite_refused`, and `crypto.suite_refused` |
 | Frame of another suite than the tenant's enrolled key | 422 | denied, `enrolled_suite_mismatch`, and `crypto.suite_refused` |
 | With no enrolled key, frame of another suite than the current snapshot's | 422 | denied, `snapshot_suite_mismatch`, and `crypto.suite_refused` |
 | Version more than five minutes ahead | 422 | denied, `version_ahead` |
