@@ -966,7 +966,7 @@ fn no_rows() -> Vec<u8> {
 }
 
 /// The cohort the browser seals for the cross-implementation upload vector
-/// (`fixtures/envelope/hpk1-browser-upload.json`): the rows
+/// (`fixtures/envelope/hpk2-browser-upload.json`): the rows
 /// `platform-api`'s upload tests query, six of one condition and one of
 /// another.
 fn upload_cohort() -> Vec<u8> {
@@ -1277,7 +1277,7 @@ fn cases() -> Vec<Case> {
         Case {
             file: "upload-cohort.parquet",
             about: "The synthetic cohort the browser seals in the cross-implementation upload vector \
-                    (fixtures/envelope/hpk1-browser-upload.json): six rows of one condition and one of \
+                    (fixtures/envelope/hpk2-browser-upload.json): six rows of one condition and one of \
                     another, in four row groups.",
             enclave: Enclave::Declares,
             declared: vec![("condition", String), ("age", Int64)],

@@ -165,10 +165,11 @@ async fn an_upload_is_stored_sealed_and_queryable() {
 }
 
 /// The upload the browser's own code sealed
-/// (`fixtures/envelope/hpk1-browser-upload.json`, written by
+/// (`fixtures/envelope/hpk2-browser-upload.json`, written by
 /// `frontend/src/lib/crypto/datasetUpload.vectors.test.ts`): stored through
 /// the route, its object and manifest open with the backend's open path and
-/// its declared schema and row cap match the Parquet in the enclave.
+/// its declared schema and row cap match the Parquet in the enclave. It is
+/// `HPK2`, so production stores it.
 #[tokio::test]
 async fn a_browser_sealed_upload_opens_in_the_enclave() {
     use base64::Engine as _;
@@ -179,8 +180,8 @@ async fn a_browser_sealed_upload_opens_in_the_enclave() {
         serde_json::from_slice(&std::fs::read(fixtures.join(path)).expect("read fixture"))
             .expect("json")
     };
-    let vector = read("envelope/hpk1-browser-upload.json");
-    let recipients = read("envelope/hpk1.json");
+    let vector = read("envelope/hpk2-browser-upload.json");
+    let recipients = read("envelope/hpk2.json");
     let recipient = recipients["recipients"]
         .as_array()
         .expect("recipients")
@@ -188,7 +189,7 @@ async fn a_browser_sealed_upload_opens_in_the_enclave() {
         .find(|r| r["name"] == vector["recipient"])
         .expect("the vector's recipient");
     let seed = recipient["seed_utf8"].as_str().expect("seed");
-    let keypair = TenantKeypair::derive(platform_crypto::EnvelopeSuite::Hpk1, seed.as_bytes());
+    let keypair = TenantKeypair::derive(platform_crypto::EnvelopeSuite::Hpk2, seed.as_bytes());
     assert_eq!(
         B64.encode(keypair.public_key().to_raw()),
         recipient["public_b64"].as_str().expect("public key")
@@ -207,21 +208,16 @@ async fn a_browser_sealed_upload_opens_in_the_enclave() {
     let parsed = parse_upload_body(Bytes::from(body.clone()), u64::MAX).expect("a valid body");
     assert_eq!(parsed.header.schema, cohorts_schema());
     assert_eq!(parsed.header.row_cap, 7);
-    assert_eq!(parsed.suite, platform_crypto::EnvelopeSuite::Hpk1);
+    assert_eq!(parsed.suite, platform_crypto::EnvelopeSuite::Hpk2);
 
     let vault = in_memory();
-    let app = common::upload_research_app_with_config(
-        SECRET,
-        common::development_config(),
-        vec![(tenant, keypair)],
-        vault,
-    );
+    let app = common::upload_research_app(SECRET, vec![(tenant, keypair)], vault);
     let token = token_for(tenant);
     let (status, stored) = put_upload(&app, Some(&token), DATASET, body).await;
     assert_eq!(status, StatusCode::OK, "{stored}");
     assert_eq!(stored["version"], vector["version"]);
     assert_eq!(stored["object"], vector["object"]);
-    assert_eq!(stored["suite"], "HPK1");
+    assert_eq!(stored["suite"], "HPK2");
 
     // A query opens the manifest and the object under the upload bindings
     // and checks the declaration: 6 "flu", the single row suppressed.
