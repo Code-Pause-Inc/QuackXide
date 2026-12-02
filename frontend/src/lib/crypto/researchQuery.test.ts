@@ -73,6 +73,7 @@ async function harness(answers: Answer[], options: StubOptions = {}, refusal?: s
     now: Date.now,
   }));
   const sealTenants: string[] = [];
+  const sealPlaintexts: string[] = [];
   const ctx: ResearchQueryContext = {
     keys: KEYS,
     session: SESSION,
@@ -81,11 +82,12 @@ async function harness(answers: Answer[], options: StubOptions = {}, refusal?: s
     fetch: fetchFn,
     seal: (key, tenant, grantId, plaintext) => {
       sealTenants.push(tenant);
+      sealPlaintexts.push(new TextDecoder().decode(plaintext));
       return sealResearchQuery(key, tenant, grantId, plaintext);
     },
   };
   const attestations = () => s.calls.filter((c) => c.url.startsWith(`${API}/api/v1/attestation?`)).length;
-  return { ctx, calls: s.calls, posts, sealTenants, attestations };
+  return { ctx, calls: s.calls, posts, sealTenants, sealPlaintexts, attestations };
 }
 
 const bodyOf = (post: Post) => JSON.parse(post.body) as Record<string, unknown>;
@@ -116,6 +118,24 @@ describe("sendSealedQuery", () => {
     const h = await harness([ok]);
     await sendSealedQuery(h.ctx, FIELDS);
     expect(h.sealTenants).toEqual([SESSION.claims.tid]);
+  });
+
+  it.each([
+    [32, "HPK1"],
+    [1216, "HPK2"],
+  ])("names_a_%i_byte_recipient_key_%s", async (bytes, suite) => {
+    const h = await harness([ok]);
+    const keys = { hpke: { publicKeyRaw: new Uint8Array(bytes).fill(9).buffer } } as unknown as DeviceKeys;
+    await sendSealedQuery({ ...h.ctx, keys }, FIELDS);
+    const sent = JSON.parse(h.sealPlaintexts[0]!) as { recipient_key: { suite: string } };
+    expect(sent.recipient_key.suite).toBe(suite);
+  });
+
+  it("refuses_a_recipient_key_of_no_suite", async () => {
+    const h = await harness([ok]);
+    const keys = { hpke: { publicKeyRaw: new Uint8Array(33).buffer } } as unknown as DeviceKeys;
+    await expect(sendSealedQuery({ ...h.ctx, keys }, FIELDS)).rejects.toThrow("data key");
+    expect(h.calls).toHaveLength(0);
   });
 
   it("builds_the_fixture_plaintext", () => {
