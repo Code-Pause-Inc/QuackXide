@@ -16,7 +16,7 @@
     "bench:browser": "vitest bench --project 'browser*' --reporter=default --reporter=json --outputFile.json=.vitest/bench.json"
   },
   "dependencies": {
-    "hyparquet": "1.33.1",
+    "hyparquet": "1.33.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
@@ -31,12 +31,12 @@
     "@testing-library/react": "^16.3.3",
     "@testing-library/user-event": "^14.6.13",
     "@types/node": "^22.20.5",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
     "@vitest/browser-playwright": "^5.1.1",
     "@vitest/coverage-v8": "^5.1.0",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "fake-indexeddb": "^6.2.8",
     "fast-check": "^4.11.0",
@@ -45,9 +45,9 @@
     "playwright": "^1.65.1",
     "tailwindcss": "^4.1.11",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-eslint": "^8.73.0",
+    "typescript-eslint": "^8.74.0",
     "typescript7": "npm:typescript@^7.0.2",
-    "vite": "^8.3.8",
+    "vite": "^8.4.0",
     "vitest": "^5.0.3"
   },
   "engines": {
