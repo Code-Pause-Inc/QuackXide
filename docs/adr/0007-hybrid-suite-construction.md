@@ -131,8 +131,7 @@ An X-Wing private key is a 32-byte seed. The browser holds it as follows:
 This applies to the steward's upload key (ADR 0004) and the researcher's
 result key (P55). A key that HPKE opens with cannot stay in Web Crypto's
 non-extractable store, so ADR 0004 says the result key is held as this
-section describes. The current `HPK1` X25519 private key is held the same
-way, with AAD `x25519-key-v1|{tenant}|{fingerprint of the public key}`.
+section describes.
 
 Residual risk, as ADR 0001 requires: a copy of the IndexedDB records is
 useless off the device, but code running in the worker during an open
@@ -202,9 +201,11 @@ classical ciphertext needs an audited, time-limited migration mode. If
 data is ever deployed under `HPK1` before the hybrid suite ships, a new
 record reinstates it.
 
-Development (`APP_ENV=development`) also accepts `HPK1` keys and frames,
-because the browser still enrolls and seals X25519 keys until P36 (#186),
-which removes `HPK1`. This is not a migration mode: no production path
+The browser creates, seals and opens only `HPK2` (#186). Development
+(`APP_ENV=development`) still accepts `HPK1` keys and frames, and its
+enrollment replaces an enrolled `HPK1` key with an `HPK2` one, audited, so
+an account enrolled before the browser moved keeps working. This is not a
+migration mode: no production path
 reads `HPK1`, and nothing is re-sealed. The enclave's own request key,
 which development key release also wraps to, is `HPK2`: ADR 0010's
 binding v2 binds a key of any length.

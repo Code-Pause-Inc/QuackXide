@@ -78,8 +78,8 @@ describe("wasm envelope seal in the browser", () => {
           url: file.url,
           iterations: file.iterations,
         });
-        // HPK1: 4-byte magic, 32-byte encapsulated key, 16-byte tag.
-        expect(result.envelopeBytes).toBe(result.plaintextBytes + 52);
+        // HPK2: 4-byte magic, 1120-byte encapsulated key, 16-byte tag.
+        expect(result.envelopeBytes).toBe(result.plaintextBytes + 1140);
         expect(result.sealMs).toHaveLength(file.iterations);
         results.seals.push({ ...file, ...result });
       },

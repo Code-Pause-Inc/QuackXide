@@ -64,13 +64,16 @@ Client key architecture:
 * **HPKE private key** — the device's tenant key, which envelopes are sealed
   to. Web Crypto cannot run the envelope suite's KEM, so this key is the
   exception to the KEK note above (ADR 0007, "Browser private-key
-  storage"). It is 32 random bytes, stored only AES-256-GCM-encrypted under
-  a separate non-extractable **seed key** (encrypt/decrypt only), with AAD
-  `x25519-key-v1|{tenant}|{SHA-256 of the public key}`
+  storage"). It is a 32-byte X-Wing seed (`HPK2`), stored only
+  AES-256-GCM-encrypted under a separate non-extractable **seed key**
+  (encrypt/decrypt only), with AAD
+  `xwing-seed-v1|{tenant}|{SHA-256 of the public key}`
   (`lib/crypto/devicekey.ts`). The worker decrypts it immediately before an
   open, hands it to wasm, and both copies are zeroed when the open ends.
   Device records saved before this scheme held a Web Crypto key that could
-  never open anything; the worker replaces it with a new key in this form.
+  never open anything, and older records an `HPK1` (X25519) key; the worker
+  replaces either with a new key in this form and keeps the KEK, and
+  enrollment moves the account to the new key in development (below).
 * **Keys per identity** — the IndexedDB key store (`lib/crypto/keystore.ts`,
   database version 2) holds one row per verified identity (`iss`, `sub`,
   `tid`), and the tenant id bound into every AAD is the session's `tid`.
@@ -322,9 +325,8 @@ from `GET /api/v1/datasets` and publishes listings for them only:
 * **Sealed in the crypto worker.** The upload operation uses the device's
   existing key and never creates one, and refuses before reading the file
   unless the tenant's enrolled key is that key. It draws the object id and
-  version, binds the session's `tid`, seals the object and the manifest
-  (`HPK1` until P36, so an upload opens only under development's test key
-  providers until then), zeroes its copy of the plaintext and sends the body
+  version, binds the session's `tid`, seals the object and the manifest in
+  `HPK2`, zeroes its copy of the plaintext and sends the body
   under the session's token. Refusals are shown in the form, 401 and 403
   included. The form says, before the upload, that column names and types
   are stored in plaintext.
@@ -1107,12 +1109,12 @@ falls.
 
 The release target is hybrid post-quantum cryptography, so ciphertext
 stored today stays protected against a future quantum adversary ("harvest
-now, decrypt later"). Tenant envelopes are hybrid on the backend; the
-browser and signatures are still classical.
+now, decrypt later"). Tenant envelopes are hybrid on the backend and in the
+browser; signatures are still classical.
 
 | Use | Current | Target |
 | --- | --- | --- |
-| Key encapsulation (envelopes, enrollment) | HPKE base mode, X-Wing (X25519 + ML-KEM-768, KEM 0x647a, draft-06) with HKDF-SHA256 and AES-256-GCM, frame `HPK2`, on the backend. The enclave's request key is `HPK2` too. The browser (`envelope-wasm`) is still X25519, frame `HPK1`, accepted in development only | `HPK2` everywhere (browser: P36, #186) |
+| Key encapsulation (envelopes, enrollment) | HPKE base mode, X-Wing (X25519 + ML-KEM-768, KEM 0x647a, draft-06) with HKDF-SHA256 and AES-256-GCM, frame `HPK2`, on the backend and in the browser (`envelope-wasm`). The enclave's request key is `HPK2` too. Development still accepts X25519, frame `HPK1` | `HPK2` only, in every mode (#186) |
 | Bulk encryption | AES-256-GCM | AES-256-GCM |
 | Signatures (tokens, attestation-bound material) | RS256 (RSA); HS256 for local development | Hybrid Ed25519 + ML-DSA-65 for keys only an attested workload holds; tokens per ADR 0006 |
 
@@ -1129,13 +1131,12 @@ Migration rules:
 * The suite changes at the existing seams — `EnvelopeSuite` (add a suite
   and move `CURRENT`), the `JwtVerifier` construction site, the browser
   crypto core — with a new frame version alongside `HPK1`.
-* Every key loader takes a `SuitePolicy`, except the raw `hpk1_*` loaders:
-  they are the browser's `HPK1` path and go away with P36 (#186). Tenant
-  enrollment and the demo tenant build it from `APP_ENV` (ADR 0009):
-  production accepts only `HPK2` keys, development also `HPK1`, so the
-  browser works until P36. The enclave's request key, the key-release
-  stand-in and released keys accept only `HPK2` in every mode; the browser
-  build accepts only `HPK1` until P36. A key opens only frames of its own
+* Every key loader takes a `SuitePolicy`. Tenant enrollment and the demo
+  tenant build it from `APP_ENV` (ADR 0009): production accepts only `HPK2`
+  keys, development also `HPK1`, so an account enrolled with an `HPK1` key
+  can move to the browser's `HPK2` key. The enclave's request key, the
+  key-release stand-in, released keys and the browser build accept only
+  `HPK2` in every mode. A key opens only frames of its own
   suite, and a query opens only a snapshot whose record names its key's
   suite. Refusals at enrollment, upload, key release, query and open emit
   `crypto.suite_refused`.

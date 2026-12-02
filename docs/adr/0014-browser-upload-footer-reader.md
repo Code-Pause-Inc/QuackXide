@@ -159,7 +159,7 @@ The crypto worker's `uploadDataset` operation:
    under the session's token.
 
 Every refusal before step 4 happens before the file is read. The suite is
-`HPK1`, the browser's until P36 (#186).
+`HPK2` (#186).
 
 ## Consequences
 
@@ -191,12 +191,9 @@ Every refusal before step 4 happens before the file is read. The suite is
   (a recorded manual run; `docs/BENCHMARKS.md` has the method). The
   browser envelope seal benchmark tracks the seal, and its target, 100 MiB
   in under 3 s, leaves room at 64 MiB, so the default stands.
-* Production refuses `HPK1` keys and uploads, so until P36 a browser upload
-  is stored and listed only in development, and it opens only under the
-  test key providers (`DevKeyProvider`, `MultiTenantDevKeyProvider`),
-  since development key release is `HPK2`-only (ADR 0012). Until P32, the
-  research portal's pasted development token is the crypto worker's
-  session for the upload.
+* A browser upload is `HPK2`, so production stores and lists it as
+  development does. Until P32, the research portal's pasted development
+  token is the crypto worker's session for the upload.
 
 ## Open questions
 
