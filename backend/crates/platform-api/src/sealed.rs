@@ -157,6 +157,18 @@ fn open_checked(
         .decode(&request.envelope)
         .map_err(|_| does_not_open(()))?;
     let suite = EnvelopeSuite::of_envelope(&frame).map_err(|_| does_not_open(()))?;
+    if SuitePolicy::PRODUCTION.check(suite).is_err() {
+        security_audit_event(
+            AuditKind::SuiteRefused,
+            Some(researcher),
+            "denied",
+            "refused a sealed query frame of a suite no deployment accepts",
+        );
+        return Err((
+            "suite_refused",
+            ApiError::BadRequest("sealed query suite not accepted"),
+        ));
+    }
     let info = info::research_query(suite, &researcher.to_string(), &request.grant_id)
         .map_err(|_| does_not_open(()))?;
     let opened = identity
@@ -843,6 +855,33 @@ mod tests {
             assert!(matches!(
                 open_sealed(&identity, researcher, &request),
                 Err(ApiError::BadRequest("recipient key suite not accepted"))
+            ));
+            assert!(
+                capture.contains("crypto.suite_refused", "denied"),
+                "{:?}",
+                capture.events()
+            );
+        }
+
+        #[test]
+        fn an_hpk1_frame_is_refused_as_its_suite() {
+            let capture = platform_telemetry::capture::AuditCapture::install();
+            let identity = EnclaveIdentity::generate();
+            let researcher = TenantId::generate();
+            let hpk1 = TenantKeypair::generate(EnvelopeSuite::Hpk1).public_key();
+            let frame = platform_crypto::hpke_seal_to_tenant(&hpk1, b"i", b"x").expect("seal");
+            let request = SealedQueryRequest {
+                envelope: URL_SAFE_NO_PAD.encode(frame),
+                ..seal(
+                    &identity,
+                    researcher,
+                    GRANT,
+                    &plaintext(TenantId::generate()),
+                )
+            };
+            assert!(matches!(
+                open_sealed(&identity, researcher, &request),
+                Err(ApiError::BadRequest("sealed query suite not accepted"))
             ));
             assert!(
                 capture.contains("crypto.suite_refused", "denied"),

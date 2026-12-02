@@ -224,7 +224,7 @@ issuer, the key-set URL (over `https`) and the image digests.
     "connector": "…",
     "sql": "…",
     "request_nonce": "<32 bytes>",
-    "recipient_key": { "suite": "HPK1", "public_key": "…" }
+    "recipient_key": { "suite": "HPK2", "public_key": "…" }
   }
   ```
 
@@ -241,6 +241,7 @@ budget:
 | --- | --- |
 | Unknown `key_id` | 409, `reattest` |
 | Frame does not open, or plaintext malformed | 400 |
+| Frame or `recipient_key` of a refused suite (`HPK1`) | 400, and `crypto.suite_refused` |
 | `recipient_key` differs from the researcher's enrolled key | 403 |
 | Grant missing, revoked, or not `grant_id` | as today |
 | `request_nonce` already recorded with another envelope, its query still running, or its stored response expired | 409, `nonce_used`, `query_running` or `response_expired` |
