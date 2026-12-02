@@ -3,8 +3,8 @@
 // Node cannot fetch the module by URL, so the tests load it inline.
 
 import { beforeAll, describe, expect, it } from "vitest";
-import vectors from "../../../../fixtures/envelope/hpk1.json";
-import browserSealed from "../../../../fixtures/envelope/hpk1-browser-sealed.json";
+import vectors from "../../../../fixtures/envelope/hpk2.json";
+import browserSealed from "../../../../fixtures/envelope/hpk2-browser-sealed.json";
 import { fromB64 } from "../encoding";
 import { decryptPayload, privateKeyAad } from "./core";
 import { createDeviceHpkeKey, openWithDeviceKey, PRIVATE_KEY_BYTES } from "./devicekey";
@@ -78,17 +78,17 @@ describe("query bindings", () => {
 });
 
 describe("enrollment keys", () => {
-  it.each(vectors.enrollment)("$name", async ({ public_b64: b64, valid }) => {
+  it.each(vectors.enrollment)("$name", async ({ public_b64: b64, error }) => {
     let raw: ArrayBuffer;
     try {
       raw = fromB64(b64);
     } catch {
-      expect(valid).toBe(false);
+      expect(error).toBe("bad base64");
       return;
     }
     const seal = sealToTenant(raw, new Uint8Array([105]), utf8("x"));
-    if (valid) await expect(seal).resolves.toBeInstanceOf(ArrayBuffer);
-    else await expect(seal).rejects.toThrow("invalid public key");
+    if (error === null) await expect(seal).resolves.toBeInstanceOf(ArrayBuffer);
+    else await expect(seal).rejects.toThrow(error);
   });
 
   it.each(vectors.recipients)("derives recipient $name's public key", async (r) => {
@@ -133,7 +133,8 @@ describe("seal", () => {
 
 describe("open", () => {
   // Rust-sealed vectors, opened by the wasm build: the reverse of
-  // hpk1-browser-sealed.json, which Rust opens.
+  // hpk2-browser-sealed.json, which Rust opens. One is a real HPK1
+  // envelope, which the module refuses.
   it.each(vectors.envelopes)("$name", async ({ recipient: name, info, envelope_b64, plaintext, error }) => {
     const open = openWithPrivateKey(
       privateKeyOf(name),
