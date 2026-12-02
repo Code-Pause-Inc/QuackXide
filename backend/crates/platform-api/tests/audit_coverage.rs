@@ -467,6 +467,59 @@ async fn an_enrollment_record_that_fails_verification_is_a_backend_fault() {
     );
 }
 
+/// An `HPK1` key enrolled before development refused the suite is never
+/// replaced by enrolling an `HPK2` one: the record fails verification (500)
+/// and stays as it was, to be cleared by hand.
+#[tokio::test]
+async fn an_enrolled_hpk1_key_is_not_replaced_in_development() {
+    use base64::Engine as _;
+    let capture = AuditCapture::install();
+    let tenant = TenantId::generate();
+    let vault = Arc::new(ObjectStoreVault::new_in_memory());
+    let mut state = common::app_state(SECRET, vault.clone());
+    state.config = Arc::new(common::development_config());
+    let app = build_app(state);
+    let b64 = |key: &platform_crypto::TenantPublicKey| {
+        base64::engine::general_purpose::STANDARD.encode(key.to_raw())
+    };
+    let old = TenantKeypair::generate(EnvelopeSuite::Hpk1).public_key();
+    let record = serde_json::to_vec(&serde_json::json!({
+        "hpke_public_key_b64": b64(&old),
+        "key_id": old.fingerprint(),
+        "suite": EnvelopeSuite::Hpk1.name(),
+        "created_at_unix": 1,
+    }))
+    .expect("json");
+    let path = TenantPaths::tenant_enrollment(tenant);
+    vault
+        .put(&path, record.clone().into())
+        .await
+        .expect("seed record");
+
+    let new = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
+    let body = format!(r#"{{"hpke_public_key_b64":"{}"}}"#, b64(&new));
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/api/v1/drive/enrollment",
+        &[bearer(&token_for(tenant)), json_header()],
+        body.into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        capture.events().iter().any(|e| {
+            e.audit_kind == "crypto.key_enrollment"
+                && e.outcome == "failed"
+                && e.detail.contains("fails verification")
+        }),
+        "{:?}",
+        capture.events()
+    );
+    let stored = vault.get(&path).await.expect("record");
+    assert_eq!(stored.as_ref(), record.as_slice());
+}
+
 #[tokio::test]
 async fn query_path_audits_attestation_and_execution_including_refusal() {
     let capture = AuditCapture::install();
