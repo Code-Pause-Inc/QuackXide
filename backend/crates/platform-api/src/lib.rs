@@ -1477,9 +1477,8 @@ pub fn verify_enrollment_record(
 /// Enroll the tenant's HPKE public key. Enrollment is create-once: the
 /// first key wins, re-sending the same key is an idempotent success, and a
 /// different key is refused with 409 (only an explicit rotation replaces
-/// it). The one exception is the development-only P36 migration from an
-/// X25519 key to an X-Wing key. The key's length names its suite, the deployment's suite policy
-/// decides whether that suite is accepted, and every attempt is audited.
+/// it). The key's length names its suite, the suite policy decides whether
+/// that suite is accepted, and every attempt is audited.
 async fn put_enrollment(
     State(state): State<AppState>,
     Extension(AuthedTenant(tenant)): Extension<AuthedTenant>,
@@ -1565,35 +1564,6 @@ async fn put_enrollment(
                     );
                     Ok(StatusCode::NO_CONTENT)
                 }
-                // The P36 migration: a development-only X25519 key moves to
-                // X-Wing. Allowed only where X25519 is still accepted, so
-                // never in production, which refuses `HPK1` keys outright.
-                //
-                // Known race, development only: this reads the record and
-                // then writes it unconditionally. In one process the
-                // tenant's lock orders two devices migrating at once (the
-                // second finds the first's key and gets 409); on two
-                // instances both succeed and the last write wins.
-                // Production cannot reach this branch. A conditional write
-                // (`VaultStore::put_if_unchanged`) would close it if the
-                // migration outlives P36.
-                Ok(current)
-                    if current.suite == platform_crypto::EnvelopeSuite::Hpk1.name()
-                        && key.suite() == platform_crypto::EnvelopeSuite::Hpk2
-                        && policy.check(platform_crypto::EnvelopeSuite::Hpk1).is_ok() =>
-                {
-                    state.vault.put(&path, stored_again(&record)?).await?;
-                    security_audit_event(
-                        AuditKind::KeyEnrollment,
-                        Some(tenant),
-                        "ok",
-                        &format!(
-                            "migrated key from HPK1 to HPK2 key_id={key_id} previous={}",
-                            current.key_id
-                        ),
-                    );
-                    Ok(StatusCode::NO_CONTENT)
-                }
                 Ok(current) => {
                     denied(&format!(
                         "refused re-enrollment key_id={key_id} enrolled={}",
@@ -1619,12 +1589,6 @@ async fn put_enrollment(
         }
         Err(err) => Err(err.into()),
     }
-}
-
-fn stored_again(record: &EnrollmentRecord) -> Result<Bytes, ApiError> {
-    serde_json::to_vec(record)
-        .map(Into::into)
-        .map_err(|_| ApiError::Backend)
 }
 
 /// Replace the enrolled key. Rotation needs a fresh second factor (P30);
