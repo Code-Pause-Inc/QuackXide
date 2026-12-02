@@ -109,11 +109,14 @@ impl AttestationBundle {
         if self.version != 1 {
             return Err(BundleError::Version(self.version));
         }
-        // Either suite parses here; `verify_evidence` refuses all but HPK2.
+        // An `HPK1` key is refused as its suite, as `verify_evidence` would.
         let request_key = self
             .request_key
-            .to_public_key(SuitePolicy::DEVELOPMENT)
-            .map_err(|_| BundleError::Malformed("request key"))?;
+            .to_public_key(SuitePolicy::PRODUCTION)
+            .map_err(|err| match err {
+                CryptoError::SuiteRefused => EvidenceError::RequestKeySuite.into(),
+                _ => BundleError::Malformed("request key"),
+            })?;
         let signing = self
             .signing_keys
             .to_verifying_keys()
@@ -277,6 +280,17 @@ mod tests {
         let err = verify(&bundle, &verifier).unwrap_err();
         assert_eq!(err, BundleError::Malformed("request key"));
         assert_eq!(err.to_string(), "malformed request key in the bundle");
+    }
+
+    #[test]
+    fn an_hpk1_request_key_is_refused_as_its_suite() {
+        let (mut bundle, _, _) = fixture(SIMULATED_IMAGE_DIGEST);
+        let hpk1 = TenantKeypair::generate(EnvelopeSuite::Hpk1).public_key();
+        bundle.request_key = KeyWire::from_public_key(&hpk1);
+        assert_eq!(
+            bundle.bound_keys().unwrap_err(),
+            BundleError::Evidence(EvidenceError::RequestKeySuite)
+        );
     }
 
     #[test]

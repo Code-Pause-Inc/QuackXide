@@ -50,7 +50,7 @@ pub const BLIND_INDEX_BYTES: usize = 16;
 /// stays `HPK2`'s. Together with [`TenantKdf`] and [`TenantAead`] it pins the
 /// wire suite for every producer and consumer.
 type Hpk2Kem = hpke::kem::XWing;
-/// HPKE KEM of the `HPK1` suite, accepted only in development.
+/// HPKE KEM of the `HPK1` suite, which no mode accepts.
 type Hpk1Kem = hpke::kem::X25519HkdfSha256;
 type TenantKdf = HkdfSha256;
 type TenantAead = AesGcm256;
@@ -237,7 +237,7 @@ const MAGIC_BYTES: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopeSuite {
     /// `HPK1`: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM.
-    /// Development only.
+    /// Refused in every mode; recognised so the refusal names its suite.
     Hpk1,
     /// `HPK2`: X-Wing (draft-connolly-cfrg-xwing-kem-06), HKDF-SHA256,
     /// AES-256-GCM (ADR 0007).
@@ -330,15 +330,10 @@ pub struct SuitePolicy {
 }
 
 impl SuitePolicy {
-    /// Production (ADR 0009's default): `HPK2` only.
+    /// `HPK2` only: production's policy, and development's too. `HPK1`
+    /// stays recognised so that it is refused as its suite.
     pub const PRODUCTION: Self = Self {
         hpk1: false,
-        hpk2: true,
-    };
-    /// Development: also `HPK1`, so an account enrolled with an `HPK1` key
-    /// can move to an `HPK2` one (`put_enrollment`).
-    pub const DEVELOPMENT: Self = Self {
-        hpk1: true,
         hpk2: true,
     };
 
@@ -348,14 +343,6 @@ impl SuitePolicy {
         Self {
             hpk1: matches!(suite, EnvelopeSuite::Hpk1),
             hpk2: matches!(suite, EnvelopeSuite::Hpk2),
-        }
-    }
-
-    pub fn for_env(production: bool) -> Self {
-        if production {
-            Self::PRODUCTION
-        } else {
-            Self::DEVELOPMENT
         }
     }
 
@@ -894,18 +881,30 @@ mod tests {
     }
 
     #[test]
+    fn an_hpk1_frame_is_refused_as_its_suite() {
+        let hpk1 = TenantKeypair::generate(EnvelopeSuite::Hpk1);
+        let envelope = hpke_seal_to_tenant(&hpk1.public_key(), b"i", b"x").expect("seal");
+        let suite = check_envelope_frame(&envelope).expect("a complete HPK1 frame");
+        assert_eq!(suite, EnvelopeSuite::Hpk1);
+        assert!(matches!(
+            SuitePolicy::PRODUCTION.check(suite),
+            Err(CryptoError::SuiteRefused)
+        ));
+    }
+
+    #[test]
     fn from_raw_accepts_only_suite_lengths() {
         for suite in SUITES {
             let raw = TenantKeypair::generate(suite).public_key().to_raw();
             assert_eq!(raw.len(), suite.public_key_len());
-            let parsed = TenantPublicKey::from_raw(&raw, SuitePolicy::DEVELOPMENT).expect("raw");
+            let parsed = TenantPublicKey::from_raw(&raw, SuitePolicy::only(suite)).expect("raw");
             assert_eq!(parsed.suite(), suite);
         }
         assert_eq!(EnvelopeSuite::Hpk1.public_key_len(), 32);
         assert_eq!(EnvelopeSuite::Hpk2.public_key_len(), 1216);
         for len in [0usize, 31, 33, 1215, 1217, 2432] {
             assert!(matches!(
-                TenantPublicKey::from_raw(&vec![7u8; len], SuitePolicy::DEVELOPMENT),
+                TenantPublicKey::from_raw(&vec![7u8; len], SuitePolicy::PRODUCTION),
                 Err(CryptoError::InvalidPublicKey)
             ));
         }
@@ -933,10 +932,10 @@ mod tests {
         let mut raw = TenantKeypair::generate(EnvelopeSuite::Hpk2)
             .public_key()
             .to_raw();
-        assert!(TenantPublicKey::from_raw(&raw, SuitePolicy::DEVELOPMENT).is_ok());
+        assert!(TenantPublicKey::from_raw(&raw, SuitePolicy::PRODUCTION).is_ok());
         raw[..2].copy_from_slice(&[0xFF, 0xFF]);
         assert!(matches!(
-            TenantPublicKey::from_raw(&raw, SuitePolicy::DEVELOPMENT),
+            TenantPublicKey::from_raw(&raw, SuitePolicy::PRODUCTION),
             Err(CryptoError::InvalidPublicKey)
         ));
     }
@@ -973,8 +972,6 @@ mod tests {
         assert!(
             TenantPublicKey::from_raw(&hpk2_raw, SuitePolicy::only(EnvelopeSuite::Hpk2)).is_ok()
         );
-        assert_eq!(SuitePolicy::for_env(true), SuitePolicy::PRODUCTION);
-        assert_eq!(SuitePolicy::for_env(false), SuitePolicy::DEVELOPMENT);
     }
 
     #[test]
@@ -985,7 +982,7 @@ mod tests {
             assert_eq!(&framed.expose()[..4], &suite.magic());
             assert_eq!(framed.expose().len(), 36);
             let restored =
-                TenantKeypair::from_private_key_bytes(framed.expose(), SuitePolicy::DEVELOPMENT)
+                TenantKeypair::from_private_key_bytes(framed.expose(), SuitePolicy::only(suite))
                     .expect("framed key");
             assert_eq!(restored.suite(), suite);
             assert_eq!(
@@ -997,7 +994,7 @@ mod tests {
                 &[b"HPK3".as_slice(), &framed.expose()[4..]].concat()[..],
             ] {
                 assert!(matches!(
-                    TenantKeypair::from_private_key_bytes(bad, SuitePolicy::DEVELOPMENT),
+                    TenantKeypair::from_private_key_bytes(bad, SuitePolicy::only(suite)),
                     Err(CryptoError::InvalidEnvelope)
                 ));
             }
@@ -1115,7 +1112,7 @@ mod tests {
             let keypair = TenantKeypair::generate(suite);
             let raw = keypair.public_key().to_raw();
             let restored =
-                TenantPublicKey::from_raw(&raw, SuitePolicy::DEVELOPMENT).expect("valid raw key");
+                TenantPublicKey::from_raw(&raw, SuitePolicy::only(suite)).expect("valid raw key");
             let envelope = hpke_seal_to_tenant(&restored, b"i", b"x").expect("seal");
             assert_eq!(
                 keypair
@@ -1256,10 +1253,10 @@ mod tests {
         proptest! {
             #[test]
             fn arbitrary_public_keys_never_panic(raw in bytes(1300)) {
-                let parsed = TenantPublicKey::from_raw(&raw, SuitePolicy::DEVELOPMENT);
-                prop_assert!(parsed.is_err() || raw.len() == 32 || raw.len() == 1216);
+                let parsed = TenantPublicKey::from_raw(&raw, SuitePolicy::PRODUCTION);
+                prop_assert!(parsed.is_err() || raw.len() == 1216);
                 if raw.len() == 32 {
-                    prop_assert!(parsed.is_ok());
+                    prop_assert!(matches!(parsed, Err(CryptoError::SuiteRefused)));
                 }
             }
 

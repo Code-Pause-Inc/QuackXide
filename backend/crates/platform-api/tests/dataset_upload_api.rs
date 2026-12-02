@@ -815,81 +815,34 @@ async fn a_manifest_listing_an_object_that_was_not_uploaded_fails_closed() {
 }
 
 #[tokio::test]
-async fn production_refuses_an_upload_in_a_suite_it_does_not_accept() {
+async fn an_upload_in_the_classical_suite_is_refused_in_every_mode() {
     let capture = platform_telemetry::capture::AuditCapture::install();
-    let vault = in_memory();
-    // The default config is production, which accepts only HPK2.
-    let app = build_app(app_state(SECRET, vault.clone()));
-    let tenant = TenantId::generate();
-    let hpk1 = TenantKeypair::generate(platform_crypto::EnvelopeSuite::Hpk1);
-    let sealed = cohorts_upload(tenant, &hpk1.public_key(), DATASET, None);
-
-    let (status, body) = put_upload(&app, Some(&token_for(tenant)), DATASET, sealed.body).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["error"], "upload suite not accepted");
-    assert!(stored(&*vault, tenant).await.is_empty());
-    assert!(
-        capture.contains("crypto.suite_refused", "denied"),
-        "{:?}",
-        capture.events()
-    );
-}
-
-#[tokio::test]
-async fn development_accepts_an_hpk1_upload() {
-    // Development still accepts HPK1; production refuses it.
-    let vault = in_memory();
-    let app = build_app(AppState {
-        config: Arc::new(common::development_config()),
-        ..app_state(SECRET, vault.clone())
-    });
-    let tenant = TenantId::generate();
-    let hpk1 = TenantKeypair::generate(platform_crypto::EnvelopeSuite::Hpk1);
-    let sealed = cohorts_upload(tenant, &hpk1.public_key(), DATASET, None);
-    let (status, body) = put_upload(&app, Some(&token_for(tenant)), DATASET, sealed.body).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-}
-
-#[tokio::test]
-async fn an_upload_in_another_suite_than_the_enrolled_key_is_refused() {
-    use platform_crypto::EnvelopeSuite::{Hpk1, Hpk2};
-
-    let capture = platform_telemetry::capture::AuditCapture::install();
-    let vault = in_memory();
-    let app = build_app(AppState {
-        config: Arc::new(common::development_config()),
-        ..app_state(SECRET, vault.clone())
-    });
-    // Both suites pass the development policy; the enrolled key decides.
-    for (enrolled, sealed_as) in [(Hpk2, Hpk1), (Hpk1, Hpk2)] {
+    // The default config is production (APP_ENV unset, ADR 0009).
+    for config in [common::default_config(), common::development_config()] {
+        let vault = in_memory();
+        let app = build_app(AppState {
+            config: Arc::new(config),
+            ..app_state(SECRET, vault.clone())
+        });
         let tenant = TenantId::generate();
-        let token = token_for(tenant);
-        let enrolled_key = TenantKeypair::generate(enrolled).public_key();
-        assert_eq!(
-            common::enroll_key(&app, &token, &enrolled_key).await,
-            StatusCode::NO_CONTENT
-        );
-        // The same suite as the enrolled key is stored.
-        let first = cohorts_upload(tenant, &enrolled_key, DATASET, None);
-        let (status, body) = put_upload(&app, Some(&token), DATASET, first.body).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let hpk1 = TenantKeypair::generate(platform_crypto::EnvelopeSuite::Hpk1);
+        let sealed = cohorts_upload(tenant, &hpk1.public_key(), DATASET, None);
 
-        let other = TenantKeypair::generate(sealed_as).public_key();
-        let sealed = cohorts_upload(tenant, &other, DATASET, Some(&first.version));
-        let (status, body) = put_upload(&app, Some(&token), DATASET, sealed.body).await;
+        let (status, body) = put_upload(&app, Some(&token_for(tenant)), DATASET, sealed.body).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-        assert_eq!(
-            body["error"],
-            "upload suite does not match the enrolled key"
+        assert_eq!(body["error"], "upload suite not accepted");
+        assert!(stored(&*vault, tenant).await.is_empty());
+        assert!(
+            capture
+                .events()
+                .iter()
+                .any(|e| e.audit_kind == "crypto.suite_refused"
+                    && e.outcome == "denied"
+                    && e.tenant_id == tenant.to_string()),
+            "{:?}",
+            capture.events()
         );
-        // Nothing was committed: the previous snapshot is not pruned.
-        assert_eq!(snapshot_paths(&*vault, tenant).await, (1, 1, 1));
     }
-    assert!(
-        capture.contains("crypto.suite_refused", "denied"),
-        "{:?}",
-        capture.events()
-    );
 }
 
 #[tokio::test]
@@ -939,62 +892,23 @@ async fn an_unreadable_enrollment_record_fails_the_upload_closed() {
 
 #[tokio::test]
 async fn with_no_enrolled_key_an_upload_must_use_the_current_snapshots_suite() {
-    use platform_crypto::EnvelopeSuite::{Hpk1, Hpk2};
-
     let vault = in_memory();
-    let app = build_app(AppState {
-        config: Arc::new(common::development_config()),
-        ..app_state(SECRET, vault.clone())
-    });
+    let app = build_app(app_state(SECRET, vault.clone()));
     let tenant = TenantId::generate();
     let token = token_for(tenant);
-    // A first upload with nothing enrolled and no snapshot is accepted.
-    let key = TenantKeypair::generate(Hpk2).public_key();
+    let key = TenantKeypair::generate(platform_crypto::EnvelopeSuite::Hpk2).public_key();
     let first = cohorts_upload(tenant, &key, DATASET, None);
     let (status, body) = put_upload(&app, Some(&token), DATASET, first.body).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // A dataset uploaded in HPK1 before development refused the suite.
+    common::relabel_snapshot_as_hpk1(&*vault, tenant, DATASET).await;
 
-    let other = TenantKeypair::generate(Hpk1).public_key();
-    let second = cohorts_upload(tenant, &other, DATASET, Some(&first.version));
+    let second = cohorts_upload(tenant, &key, DATASET, Some(&first.version));
     let (status, body) = put_upload(&app, Some(&token), DATASET, second.body).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"], "upload suite does not match the dataset");
-    // The snapshot that opens is still the only one.
+    // The snapshot that was there is still the only one.
     assert_eq!(snapshot_paths(&*vault, tenant).await, (1, 1, 1));
-}
-
-#[tokio::test]
-async fn re_enrolling_in_another_suite_lets_the_next_upload_replace_the_snapshot() {
-    use platform_crypto::EnvelopeSuite::{Hpk1, Hpk2};
-
-    let vault = in_memory();
-    let app = build_app(AppState {
-        config: Arc::new(common::development_config()),
-        ..app_state(SECRET, vault.clone())
-    });
-    let tenant = TenantId::generate();
-    let token = token_for(tenant);
-    let old = TenantKeypair::generate(Hpk1).public_key();
-    assert_eq!(
-        common::enroll_key(&app, &token, &old).await,
-        StatusCode::NO_CONTENT
-    );
-    let first = cohorts_upload(tenant, &old, DATASET, None);
-    assert_eq!(
-        put_upload(&app, Some(&token), DATASET, first.body).await.0,
-        StatusCode::OK
-    );
-
-    // The P36 migration: the key moves to HPK2, and so does the next upload.
-    let new = TenantKeypair::generate(Hpk2).public_key();
-    assert_eq!(
-        common::enroll_key(&app, &token, &new).await,
-        StatusCode::NO_CONTENT
-    );
-    let second = cohorts_upload(tenant, &new, DATASET, Some(&first.version));
-    let (status, body) = put_upload(&app, Some(&token), DATASET, second.body).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["suite"], "HPK2");
 }
 
 // ── A steward's uploads take turns ──
