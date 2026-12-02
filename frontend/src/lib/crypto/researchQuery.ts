@@ -45,7 +45,8 @@ export interface QueryRefusal {
 }
 
 /** A sealed result with the nonce #222 needs to open it, or the API's
- *  refusal. `maybeCharged` is true only when the answer was lost twice. */
+ *  refusal. `maybeCharged` is true when the refusal answered the resend
+ *  after a lost answer, since the first send may have been charged. */
 export type ResearchQueryOutcome =
   | { sealed: SealedQueryResponse; requestNonce: string }
   | { refused: QueryRefusal; maybeCharged: boolean };
@@ -149,7 +150,7 @@ export async function sendSealedQuery(
   };
   const refused = async (response: Response, resent: boolean): Promise<ResearchQueryOutcome> => {
     const { status, code, reason, message } = await readRefusal(response, "query failed");
-    return { refused: { status, code, reason, message }, maybeCharged: resent && LOST_ANSWER.has(status) };
+    return { refused: { status, code, reason, message }, maybeCharged: resent };
   };
 
   let request = await seal(await ctx.enclave.current());
@@ -158,7 +159,7 @@ export async function sendSealedQuery(
     const refusal = await readRefusal(response, "query failed");
     if (refusal.code !== "reattest") {
       const { status, code, reason, message } = refusal;
-      return { refused: { status, code, reason, message }, maybeCharged: false };
+      return { refused: { status, code, reason, message }, maybeCharged: resent };
     }
     // The enclave no longer holds the key set: verify again and re-seal.
     ctx.enclave.invalidate();
