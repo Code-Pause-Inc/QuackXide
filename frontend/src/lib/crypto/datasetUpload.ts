@@ -227,11 +227,11 @@ async function checkEnrolledKey(
   } catch {
     throw new UploadRefused("The enrolled key record is malformed.");
   }
-  // An `HPK1` key, from before this browser moved to the hybrid suite: the
-  // Drive tab's enrollment replaces it in development.
+  // An `HPK1` key, enrolled before every mode refused the suite. Enrollment
+  // is create-once, so only clearing the record on the server removes it.
   if (enrolled.byteLength !== PUBLIC_KEY_BYTES) {
     throw new UploadRefused(
-      "The key enrolled for your tenant is an older HPK1 key, so a query could never open an upload sealed here. Open the Drive tab to enroll this browser's key, then upload.",
+      "The key enrolled for your tenant is an older HPK1 key, so a query could never open an upload sealed here. The server cannot replace it: ask its operator to clear your tenant's enrollment, then open the Drive tab to enroll this browser's key.",
     );
   }
   if (!sameBytes(enrolled, publicKeyRaw)) {
