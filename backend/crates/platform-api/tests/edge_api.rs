@@ -548,18 +548,34 @@ impl VaultStore for StallList {
 #[tokio::test]
 async fn hung_reads_on_upload_routers_time_out_with_503() {
     let vault: Arc<dyn VaultStore> = Arc::new(StallList(ObjectStoreVault::new_in_memory()));
-    let (app, _) = build_apps_with(app_state(SECRET, vault), SHORT);
+    // A deletion needs the research service before it reads anything.
+    let research = Arc::new(ResearchService::new(
+        ResearchStores::in_memory(),
+        vault.clone(),
+        5,
+        100,
+    ));
+    let state = AppState {
+        research: Some(research),
+        ..app_state(SECRET, vault)
+    };
+    let (app, _) = build_apps_with(state, SHORT);
     let token = common::token_for(SECRET, TenantId::generate());
-    // Only the upload PUTs go without a total timeout; every read gets one.
-    for uri in ["/api/v1/drive/objects", "/api/v1/datasets"] {
+    // Only the upload PUTs go without a total timeout; every read gets one,
+    // and so does a deletion.
+    for (method, uri) in [
+        ("GET", "/api/v1/drive/objects"),
+        ("GET", "/api/v1/datasets"),
+        ("DELETE", "/api/v1/datasets/upload_cohorts"),
+    ] {
         // Bounded here so a missing server timeout fails instead of hanging.
         let (status, headers, _) = tokio::time::timeout(
             Duration::from_secs(5),
-            send_with_headers(&app, "GET", uri, &[bearer(&token)], Vec::new()),
+            send_with_headers(&app, method, uri, &[bearer(&token)], Vec::new()),
         )
         .await
-        .unwrap_or_else(|_| panic!("GET {uri} never timed out"));
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "GET {uri}");
+        .unwrap_or_else(|_| panic!("{method} {uri} never timed out"));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
         assert_edge_headers(&headers, uri);
     }
 }

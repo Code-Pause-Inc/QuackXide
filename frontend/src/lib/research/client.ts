@@ -25,8 +25,21 @@ export interface DatasetView {
 
 export interface DatasetListingView {
   datasets: DatasetView[];
+  /** Deleted datasets with something still stored under them: the
+   *  deletion did not finish. None is readable; deleting again finishes it. */
+  unfinished_deletions: string[];
   /** The largest object an upload may store, in ciphertext bytes. */
   dataset_max_bytes: number;
+}
+
+/** What `DELETE /api/v1/datasets/{dataset}` withdrew and deleted. */
+export interface DeletedDatasetView {
+  dataset: string;
+  listings_withdrawn: number;
+  requests_denied: number;
+  grants_revoked: number;
+  manifests_deleted: number;
+  objects_deleted: number;
 }
 
 /** How to query a listed dataset: its SQL table name, quoted where SQL
@@ -157,6 +170,10 @@ export function requestResolvePath(requestId: string, action: "approve" | "deny"
   return `/api/v1/research/requests/${encodeURIComponent(requestId)}/${action}`;
 }
 
+export function datasetPath(dataset: string): string {
+  return `/api/v1/datasets/${encodeURIComponent(dataset)}`;
+}
+
 export interface PublishListingBody {
   connector: string;
   title: string;
@@ -257,6 +274,28 @@ export class ResearchClient {
     }
     if (!response.ok) throw new Error(`failed to load your datasets (${response.status})`);
     return (await response.json()) as DatasetListingView;
+  }
+
+  /** Deletes one of the caller's datasets: withdraws its listing, declines
+   *  pending requests, revokes every grant on it, then deletes what is
+   *  stored. A deletion that did not finish stays recorded, so nothing of
+   *  the dataset is readable, and the same call finishes it. */
+  async deleteDataset(dataset: string): Promise<DeletedDatasetView> {
+    const response = await fetch(this.url(datasetPath(dataset)), {
+      method: "DELETE",
+      headers: this.headers(),
+    });
+    if (response.ok) return (await response.json()) as DeletedDatasetView;
+    if (response.status === 401) throw new Error("not authenticated");
+    const { code } = await readRefusal(response, "delete failed");
+    if (code === "not_found") throw new Error(`${dataset} is not one of your stored datasets`);
+    if (code === "research_unavailable") {
+      throw new Error("research access is not enabled on this deployment");
+    }
+    if (response.status === 502 || response.status === 503) {
+      throw new Error(`the deletion did not finish (${response.status}); delete it again to finish it`);
+    }
+    throw new Error(`delete failed (${response.status})`);
   }
 
   /** The built-in connectors with their columns, for pre-filling a

@@ -39,7 +39,7 @@ use platform_storage::{SnapshotRecord, StorageError, TenantPaths, VaultStore};
 use platform_telemetry::{AuditKind, security_audit_event};
 use serde::{Deserialize, Serialize};
 
-use crate::snapshot::{commit_snapshot, newest_manifest};
+use crate::snapshot::{CommitError, commit_snapshot, deletion_recorded, newest_manifest};
 
 /// Names the body format; a new layout gets a new magic.
 pub const UPLOAD_MAGIC: [u8; 4] = *b"DSU1";
@@ -263,6 +263,9 @@ pub enum UploadCommitError {
     /// open it.
     #[error("upload suite differs from the enrolled key's")]
     EnrolledSuiteMismatch,
+    /// The steward deleted this dataset; its name is not used again.
+    #[error("the dataset was deleted")]
+    Deleted,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -278,6 +281,7 @@ impl UploadCommitError {
             UploadCommitError::RecordUnreadable => "record_unreadable",
             UploadCommitError::SuiteMismatch => "snapshot_suite_mismatch",
             UploadCommitError::EnrolledSuiteMismatch => "enrolled_suite_mismatch",
+            UploadCommitError::Deleted => "dataset_deleted",
             UploadCommitError::Storage(_) => "storage",
         }
     }
@@ -309,7 +313,9 @@ pub struct UploadReport {
 /// a record for it that differs from the upload's. A retry of an attempt
 /// that stopped before its manifest declares the same record and goes
 /// through. A failure before the manifest is written leaves the current
-/// snapshot as it was.
+/// snapshot as it was. A dataset the steward deleted is refused before
+/// anything is written, and again just before the commit: a deleted
+/// dataset's name is not used again.
 pub async fn commit_upload(
     vault: &dyn VaultStore,
     tenant: TenantId,
@@ -320,6 +326,9 @@ pub async fn commit_upload(
 ) -> Result<UploadReport, UploadCommitError> {
     if dataset.kind() != DatasetKind::Upload {
         return Err(UploadCommitError::NotUploadDataset);
+    }
+    if deletion_recorded(vault, tenant, dataset).await? {
+        return Err(UploadCommitError::Deleted);
     }
     let UploadBody {
         header,
@@ -394,8 +403,12 @@ pub async fn commit_upload(
     match commit_snapshot(vault, tenant, dataset, &record, manifest, &[object_id]).await {
         Ok(()) => {}
         // Another write took this version after the check above.
-        Err(StorageError::AlreadyExists) => return Err(UploadCommitError::StaleVersion),
-        Err(err) => return Err(err.into()),
+        Err(CommitError::Storage(StorageError::AlreadyExists)) => {
+            return Err(UploadCommitError::StaleVersion);
+        }
+        // Deleted while the object was written.
+        Err(CommitError::Deleted) => return Err(UploadCommitError::Deleted),
+        Err(CommitError::Storage(err)) => return Err(err.into()),
     }
     Ok(UploadReport {
         version,

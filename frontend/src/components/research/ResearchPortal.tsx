@@ -32,9 +32,9 @@ import { Meter, SectionLabel, StatusChip } from "./ui";
 // Research portal for both roles. Researchers see authorized datasets and the
 // priced catalog, each with its data dictionary, query what they are granted
 // (the plain query of `dev` builds), and can request access;
-// stewards review requests, manage listings, and top up or revoke issued
-// access. The token is pasted in (or prefilled from VITE_DEV_JWT) for
-// development.
+// stewards upload and delete datasets, review requests, manage listings, and
+// top up or revoke issued access. The token is pasted in (or prefilled from
+// VITE_DEV_JWT) for development.
 
 const NOTE_MAX = 1000;
 /** The query box sends the plaintext query, a development path: a release
@@ -578,10 +578,16 @@ export default function ResearchPortal() {
             {data.datasets && (
               <DatasetList
                 datasets={data.datasets.datasets}
+                unfinishedDeletions={data.datasets.unfinished_deletions}
+                busy={busy !== null}
+                deleting={busy?.startsWith("delete:") ? busy.slice("delete:".length) : null}
                 onReupload={(dataset) => {
                   setUploadTarget(dataset);
                   setShowUploadForm(true);
                 }}
+                onDelete={(dataset) =>
+                  act(`delete:${dataset}`, () => client().deleteDataset(dataset))
+                }
               />
             )}
           </div>
