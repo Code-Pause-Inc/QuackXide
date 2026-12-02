@@ -8,7 +8,7 @@
 
 import { test } from "vitest";
 
-import vectors from "../../../../fixtures/envelope/hpk1.json";
+import vectors from "../../../../fixtures/envelope/hpk2.json";
 import { fromB64 } from "../encoding";
 import { CHUNK_SIZE_BYTES, chunkAad, encryptPayload, generateFileKey } from "./core";
 import { sealToTenant } from "./envelope";
