@@ -3,8 +3,8 @@
 What QuackXide measures, how, and the recorded numbers. ADR 0001 requires
 benchmarks to track the cost of the hybrid post-quantum suites; this file
 holds the hybrid `HPK2` suite's numbers next to the classical `HPK1`
-baseline, both from one run, and the `HPK1` wasm build sealing in the
-browser ("Browser envelope seal" below).
+baseline, both from one run, and the wasm build sealing in the browser
+("Browser envelope seal" below; its recorded run is `HPK1`'s).
 
 ## Running
 
@@ -230,8 +230,8 @@ fresh crypto worker, so it includes the wasm module's cold start. The body
 crosses loopback, so the steward's uplink, which a real upload waits on, is
 not part of the measure.
 
-Whatever the machine, the sealed object is 66 969 030 bytes, 52 more than
-the file, and a file of 350 000 rows (67 691 400 bytes) is refused before
+Whatever the machine, the sealed object is 66 970 118 bytes, 1140 more
+than the file, and a file of 350 000 rows (67 691 400 bytes) is refused before
 anything is read, sealed or sent.
 
 The footer reader is a worker chunk of its own: 15 620 bytes minified,
@@ -352,7 +352,7 @@ The `wasm-seal` job of the `bench` workflow runs the same script on pull
 requests that touch the module, the script or the backend, and on demand,
 and writes the report to the job summary. Like the native benchmarks it
 reports only and never fails on the numbers; it fails only if a seal fails
-or an envelope is not 52 bytes longer than its plaintext.
+or an envelope is not 1140 bytes longer than its plaintext.
 
 ### Method
 
@@ -360,7 +360,7 @@ or an envelope is not 52 bytes longer than its plaintext.
   (`frontend/src/lib/crypto/sealBench.worker.ts`), so each starts from a new
   module instance. That worker runs `envelope.ts` as the crypto worker does,
   without its keys, vault or protocol, and seals to a throwaway key under a
-  `steward-upload-v1` `info` string.
+  `steward-upload-v2` `info` string.
 * **Seal time** is `sealToTenant` from call to resolved promise: copying the
   plaintext into wasm memory, the seal, framing, and copying the envelope
   out. The payload is fetched before timing starts. 30 seals at 1 MiB, 5 at

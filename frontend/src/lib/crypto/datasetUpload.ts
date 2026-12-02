@@ -32,7 +32,7 @@ import {
   isRowCap,
   type DeclaredColumn,
 } from "../datasets/schema";
-import { isHybridKey } from "./devicekey";
+import { PUBLIC_KEY_BYTES, isHybridKey } from "./devicekey";
 import { envelopeInfo, sealToTenant } from "./envelope";
 import type { DeviceKeys } from "./keystore";
 import type { SessionClaims } from "./protocol";
@@ -216,6 +216,13 @@ async function checkEnrolledKey(
     enrolled = fromB64(body.hpke_public_key_b64.trim());
   } catch {
     throw new UploadRefused("The enrolled key record is malformed.");
+  }
+  // An `HPK1` key, from before this browser moved to the hybrid suite: the
+  // Drive tab's enrollment replaces it in development.
+  if (enrolled.byteLength !== PUBLIC_KEY_BYTES) {
+    throw new UploadRefused(
+      "The key enrolled for your tenant is an older HPK1 key, so a query could never open an upload sealed here. Open the Drive tab to enroll this browser's key, then upload.",
+    );
   }
   if (!sameBytes(enrolled, publicKeyRaw)) {
     throw new UploadRefused(

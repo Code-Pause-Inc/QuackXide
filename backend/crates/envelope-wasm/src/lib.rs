@@ -296,7 +296,10 @@ mod tests {
             .expect("seal");
         assert_eq!(envelope[..4], *b"HPK1");
         let seed = seed_of(&TenantKeypair::generate(EnvelopeSuite::Hpk2));
-        assert!(open_envelope(seed, &info, &envelope).is_err());
+        assert!(matches!(
+            open_envelope(seed, &info, &envelope),
+            Err(CryptoError::SuiteMismatch)
+        ));
     }
 
     #[test]

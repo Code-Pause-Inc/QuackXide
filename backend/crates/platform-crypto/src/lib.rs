@@ -237,7 +237,7 @@ const MAGIC_BYTES: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopeSuite {
     /// `HPK1`: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM.
-    /// Development only, until the browser moves to `HPK2` (P36).
+    /// Development only.
     Hpk1,
     /// `HPK2`: X-Wing (draft-connolly-cfrg-xwing-kem-06), HKDF-SHA256,
     /// AES-256-GCM (ADR 0007).

@@ -165,9 +165,11 @@ describe("open", () => {
   it("refuses a private key of the wrong length", async () => {
     const envelope = fromB64(vectors.envelopes[0]!.envelope_b64);
     for (const length of [0, 31, 33]) {
-      await expect(
-        openWithPrivateKey(new Uint8Array(length), new Uint8Array([105]), envelope),
-      ).rejects.toThrow("invalid key length");
+      const key = new Uint8Array(length).fill(7);
+      await expect(openWithPrivateKey(key, new Uint8Array([105]), envelope)).rejects.toThrow(
+        "invalid key length",
+      );
+      expect(key.every((b) => b === 0)).toBe(true);
     }
   });
 });
