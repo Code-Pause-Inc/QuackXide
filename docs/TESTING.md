@@ -257,19 +257,20 @@ in `docs/BENCHMARKS.md`, which also says how a new benchmark joins it).
 ### Envelope vectors
 
 `fixtures/envelope/` holds the vectors that keep the browser and the backend
-on one envelope format. `hpk1.json` (test-only recipient keys derived from
+on one envelope format. `hpk2.json` (test-only recipient keys derived from
 published seeds, enrollment keys, `info` strings, research-query bindings,
-and envelopes that open or must fail) is written by `backend/crates/envelope-wasm/tests/vectors.rs`,
+and envelopes that open or must fail, among them a real `HPK1` envelope)
+is written by `backend/crates/envelope-wasm/tests/vectors.rs`,
 which fails when the file and its generator disagree; regenerate with
 `UPDATE_ENVELOPE_VECTORS=1 cargo test -p envelope-wasm --test vectors`.
-`hpk1-browser-sealed.json` holds envelopes sealed by the wasm module
+`hpk2-browser-sealed.json` holds envelopes sealed by the wasm module
 (`node scripts/browser-sealed-vectors.mjs` from `frontend/`, after
 `scripts/build-wasm.sh`), which the Rust test must open.
 `frontend/src/lib/crypto/envelope.test.ts` checks the same files against the
 wasm module, and `platform-api/tests/envelope_vectors.rs` runs the
 enrollment cases through the enrollment route and the badly framed
 envelopes through the upload route.
-`hpk1-browser-upload.json` is a whole upload body sealed by the browser's
+`hpk2-browser-upload.json` is a whole upload body sealed by the browser's
 upload code (`WRITE_UPLOAD_VECTORS=1 npx vitest run --project node
 src/lib/crypto/datasetUpload.vectors.test.ts` from `frontend/`), which
 `platform-api/tests/dataset_upload_api.rs` stores through the upload route
