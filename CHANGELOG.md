@@ -8,6 +8,14 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* Sealed research queries from the browser (#239; ADR 0010). The crypto
+  worker's `researchQuery` operation verifies the enclave, seals the query
+  to its `HPK2` request key under the session's tenant and a fresh request
+  nonce, and sends it; it re-attests once on 409 `reattest` and resends the
+  identical body once when an answer is lost. The seal module's
+  `sealResearchQuery` refuses any key but `HPK2`. Opening the result is
+  P56 (#222).
+
 * A query budget on own-data queries (#298; ADR 0018). In ZK mode, each
   `POST /api/v1/query` spends one unit of the tenant's budget for the
   dataset, after the attestation gate and before key release, so
