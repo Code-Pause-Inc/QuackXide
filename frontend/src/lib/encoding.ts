@@ -21,3 +21,13 @@ export function fromB64(b64: string): ArrayBuffer {
   }
   return out.buffer;
 }
+
+/** Base64url without padding (RFC 4648 §5), as the API's binary fields use. */
+export function toB64url(buf: ArrayBuffer | Uint8Array): string {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  return toB64(bytes.slice().buffer).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+export function fromB64url(b64url: string): ArrayBuffer {
+  return fromB64(b64url.replaceAll("-", "+").replaceAll("_", "/"));
+}
