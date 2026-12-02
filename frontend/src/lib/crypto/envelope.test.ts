@@ -7,7 +7,13 @@ import vectors from "../../../../fixtures/envelope/hpk2.json";
 import browserSealed from "../../../../fixtures/envelope/hpk2-browser-sealed.json";
 import { fromB64 } from "../encoding";
 import { decryptPayload, privateKeyAad } from "./core";
-import { createDeviceHpkeKey, openWithDeviceKey, PRIVATE_KEY_BYTES } from "./devicekey";
+import {
+  createDeviceHpkeKey,
+  isHybridKey,
+  openWithDeviceKey,
+  PRIVATE_KEY_BYTES,
+  PUBLIC_KEY_BYTES,
+} from "./devicekey";
 import {
   envelopeInfo,
   loadEnvelopeModule,
@@ -205,6 +211,14 @@ describe("device HPKE key (ADR 0007 storage)", () => {
     await expect(
       openWithDeviceKey(TENANT, { ...key, seedKey: other.seedKey }, info, envelope),
     ).rejects.toThrow();
+  });
+
+  it("is an HPK2 key, and a 32-byte HPK1 key is not", async () => {
+    const key = await createDeviceHpkeKey(TENANT);
+    expect(PUBLIC_KEY_BYTES).toBe(1216);
+    expect(key.publicKeyRaw.byteLength).toBe(PUBLIC_KEY_BYTES);
+    expect(isHybridKey(key)).toBe(true);
+    expect(isHybridKey({ ...key, publicKeyRaw: new Uint8Array(32).buffer })).toBe(false);
   });
 
   it("generates a distinct key each time", async () => {

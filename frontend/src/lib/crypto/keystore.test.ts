@@ -52,7 +52,7 @@ describe("keystore", () => {
       kek: await generateMasterKey(),
       hpke: {
         seedKey: await generateSeedKey(),
-        publicKeyRaw: new Uint8Array(32).fill(3).buffer,
+        publicKeyRaw: new Uint8Array(1216).fill(3).buffer,
         sealedPrivateKey: { iv: new Uint8Array(12).buffer, data: new Uint8Array(48).buffer },
       },
       createdAtIso: "2026-11-04T00:00:00.000Z",
@@ -60,7 +60,7 @@ describe("keystore", () => {
     await saveDeviceKeys(keys);
     const loaded = await loadDeviceKeys(alice);
     expect(loaded?.tenantId).toBe(alice.tid);
-    expect(loaded?.hpke?.publicKeyRaw.byteLength).toBe(32);
+    expect(new Uint8Array(loaded!.hpke!.publicKeyRaw)).toEqual(new Uint8Array(1216).fill(3));
   });
 
   it("stores keys per verified identity", async () => {
