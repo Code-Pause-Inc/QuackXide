@@ -915,8 +915,7 @@ uses [Semantic Versioning](https://semver.org/).
   `xwing-seed-v1|{tenant}|{SHA-256 of the public key}`, and the envelope
   module seals, opens and derives keys in `HPK2` only, refusing `HPK1` keys
   and frames. A stored `HPK1` device key is replaced on the next load,
-  keeping the drive KEK, and development's enrollment moves the account to
-  the new key. Steward uploads are sealed `HPK2`, so production stores
+  keeping the drive KEK. Steward uploads are sealed `HPK2`, so production stores
   them. The envelope vectors are `hpk2.json`, `hpk2-browser-sealed.json`
   and `hpk2-browser-upload.json`, and `platform-crypto`'s raw-key
   `hpk1_*` helpers are gone.
@@ -1084,6 +1083,15 @@ uses [Semantic Versioning](https://semver.org/).
 * Every cargo build, check, clippy, test and coverage command in
   `scripts/check.sh` and CI runs with `--locked`, and the weekly fuzz run
   refuses a stale `backend/fuzz/Cargo.lock`, which is brought up to date.
+
+### Removed
+
+* Development's acceptance of the classical suite (#186). Every key loader
+  and frame reader refuses `HPK1` in every mode, with a
+  `crypto.suite_refused` event, so `SuitePolicy::DEVELOPMENT`,
+  `SuitePolicy::for_env` and enrollment's development-only `HPK1` to
+  `HPK2` migration are gone. An `HPK1` key enrolled in development before
+  this fails verification (500) until its record is deleted.
 
 ## [0.1.0] - 2026-09-30
 

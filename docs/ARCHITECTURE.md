@@ -72,8 +72,7 @@ Client key architecture:
   open, hands it to wasm, and both copies are zeroed when the open ends.
   Device records saved before this scheme held a Web Crypto key that could
   never open anything, and older records an `HPK1` (X25519) key; the worker
-  replaces either with a new key in this form and keeps the KEK, and
-  enrollment moves the account to the new key in development (below).
+  replaces either with a new key in this form and keeps the KEK.
 * **Keys per identity** — the IndexedDB key store (`lib/crypto/keystore.ts`,
   database version 2) holds one row per verified identity (`iss`, `sub`,
   `tid`), and the tenant id bound into every AAD is the session's `tid`.
@@ -92,8 +91,8 @@ Client key architecture:
   (502, audited "failed"), as `enrolled_suite` treats one.
   `POST /api/v1/drive/enrollment/rotate` is the only way to replace a key;
   it refuses (403, audited) until it requires a fresh second factor (P30).
-  In development only, an `HPK1` key may be replaced by an `HPK2` key (the
-  P36 migration), audited as a migration. Anything that seals to an
+  An `HPK1` key is refused in every mode (`crypto.suite_refused`), and a
+  stored `HPK1` record fails verification. Anything that seals to an
   enrolled key reads it through `verify_enrollment_record`.
 * **Worker isolation** — all key handling, encryption, and vault I/O run in a
   dedicated Web Worker (`lib/crypto/worker.ts`). The DOM/UI thread exchanges
@@ -240,16 +239,13 @@ header: version, obj, row cap,
   before reading past it, bounds the header, and requires both envelopes
   to be complete frames of one suite it reads (`HPK1` or `HPK2`). The route
   then refuses an upload whose suite the deployment does not accept
-  (`HPK1` in production, 422), and `commit_upload` one that differs from
+  (`HPK1`, 422), and `commit_upload` one that differs from
   the suite of the tenant's enrolled key (422), since neither could ever
   open; each is also a `crypto.suite_refused` event. With no enrolled key
   to name the suite, `commit_upload` refuses (422) an upload whose suite
   differs from the current snapshot's, the same way; with one, a previous
-  snapshot in
-  another suite does not block it, so re-enrolling in `HPK2` (P36) lets the
-  next upload replace an `HPK1` snapshot. In development an `HPK1` upload opens only under the test
-  key providers (`DevKeyProvider`, `MultiTenantDevKeyProvider`):
-  development key release is `HPK2`-only. A declared schema
+  snapshot in another suite (`HPK1`, stored before every mode refused it)
+  does not block it. A declared schema
   unlike the dataset's recorded one is refused (422). Every refusal after
   authentication, except a malformed dataset id (400), is an audited
   `data.access` denial with a fixed reason.
@@ -1006,7 +1002,7 @@ browser; signatures are still classical.
 
 | Use | Current | Target |
 | --- | --- | --- |
-| Key encapsulation (envelopes, enrollment) | HPKE base mode, X-Wing (X25519 + ML-KEM-768, KEM 0x647a, draft-06) with HKDF-SHA256 and AES-256-GCM, frame `HPK2`, on the backend and in the browser (`envelope-wasm`). The enclave's request key is `HPK2` too. Development still accepts X25519, frame `HPK1` | `HPK2` only, in every mode (#186) |
+| Key encapsulation (envelopes, enrollment) | HPKE base mode, X-Wing (X25519 + ML-KEM-768, KEM 0x647a, draft-06) with HKDF-SHA256 and AES-256-GCM, frame `HPK2`, on the backend and in the browser (`envelope-wasm`). The enclave's request key is `HPK2` too. No mode accepts X25519 (frame `HPK1`) | Same |
 | Bulk encryption | AES-256-GCM | AES-256-GCM |
 | Signatures (tokens, attestation-bound material) | RS256 (RSA); HS256 for local development | Hybrid Ed25519 + ML-DSA-65 for keys only an attested workload holds; tokens per ADR 0006 |
 
@@ -1023,16 +1019,13 @@ Migration rules:
 * The suite changes at the existing seams — `EnvelopeSuite` (add a suite
   and move `CURRENT`), the `JwtVerifier` construction site, the browser
   crypto core — with a new frame version alongside `HPK1`.
-* Every key loader takes a `SuitePolicy`. Tenant enrollment and the demo
-  tenant build it from `APP_ENV` (ADR 0009): production accepts only `HPK2`
-  keys, development also `HPK1`, so an account enrolled with an `HPK1` key
-  can move to the browser's `HPK2` key. The enclave's request key, the
-  key-release stand-in, released keys and the browser build accept only
-  `HPK2` in every mode. A key opens only frames of its own
+* Every key loader takes a `SuitePolicy`, and every one accepts only
+  `HPK2`, in every mode. `HPK1` stays recognised so that its keys and
+  frames are refused as their suite. A key opens only frames of its own
   suite, and a query opens only a snapshot whose record names its key's
   suite. Refusals at enrollment, upload, key release, query and open emit
   `crypto.suite_refused`.
-* No silent downgrade: production refuses `HPK1` frames and X25519
+* No silent downgrade: no mode accepts `HPK1` frames or X25519
   enrollment keys. v1 has no migration mode or re-seal tool (ADR 0007):
   nothing has been sealed under `HPK1` outside development.
 
@@ -1059,7 +1052,7 @@ record per security-relevant action, `target: SECURITY_AUDIT_EVENT`, fields
 | `research.budget` | Budget top-ups, exhaustion refusals, refused top-ups and budget reads, and a research query's charge that the ledger could not make ("failed") |
 | `research.catalog` | Listing and access-request lifecycle, including a refused publish |
 | `research.replay` | A sealed research query's envelope sent again: its stored response ("replayed") or a retry while it runs or after that response expired ("retry"). Never charged, so never `engine.query` |
-| `crypto.suite_refused` | A key or envelope of a suite the deployment refuses (`HPK1` in production), or an envelope, upload or snapshot record whose suite does not match its key |
+| `crypto.suite_refused` | A key or envelope of a refused suite (`HPK1`), or an envelope, upload or snapshot record whose suite does not match its key |
 
 Grant events stay under `tenant.provisioned` rather than a `research.grant`
 kind of their own: a grant is the steward provisioning access to its own

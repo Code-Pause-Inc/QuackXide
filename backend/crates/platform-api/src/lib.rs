@@ -1348,8 +1348,8 @@ async fn delete_object(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrollmentBody {
-    /// Base64 raw tenant HPKE public key: X-Wing (`HPK2`, 1216 bytes), or
-    /// X25519 (`HPK1`, 32 bytes) in development only.
+    /// Base64 raw tenant HPKE public key: X-Wing (`HPK2`, 1216 bytes). An
+    /// X25519 (`HPK1`, 32-byte) key is refused as its suite.
     pub hpke_public_key_b64: String,
 }
 

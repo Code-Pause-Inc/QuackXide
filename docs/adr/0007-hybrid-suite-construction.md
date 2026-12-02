@@ -193,20 +193,16 @@ is an accepted risk:
 ### Migration
 
 v1 ships no `HPK1`-reading migration mode and no re-seal tool: nothing is
-deployed and only synthetic data exists. In production (ADR 0009's
-default, `APP_ENV` unset) a reader refuses `HPK1` frames and X25519-only
-enrollment keys, with negative tests and a `crypto.suite_refused` audit
+deployed and only synthetic data exists. In every mode a reader refuses
+`HPK1` frames and X25519-only enrollment keys, with negative tests and a `crypto.suite_refused` audit
 event (P35). This supersedes, for v1, ADR 0001's consequence that existing
 classical ciphertext needs an audited, time-limited migration mode. If
 data is ever deployed under `HPK1` before the hybrid suite ships, a new
 record reinstates it.
 
-The browser creates, seals and opens only `HPK2` (#186). Development
-(`APP_ENV=development`) still accepts `HPK1` keys and frames, and its
-enrollment replaces an enrolled `HPK1` key with an `HPK2` one, audited, so
-an account enrolled before the browser moved keeps working. This is not a
-migration mode: no production path
-reads `HPK1`, and nothing is re-sealed. The enclave's own request key,
+The browser creates, seals and opens only `HPK2` (#186). An `HPK1` key
+enrolled in development before then is not replaced: enrollment stays
+create-once, and its record is cleared by hand. The enclave's own request key,
 which development key release also wraps to, is `HPK2`: ADR 0010's
 binding v2 binds a key of any length.
 
