@@ -303,7 +303,8 @@ identities.
 
 The request key is hybrid (`HPK2`) from the first build, and so are the
 signatures. The browser's device key and its uploads are `HPK2` too
-(#186); browser sealed queries wait on P85. In production every step
+(#186), and the browser seals a research query to the request key
+with `HPK2` only (`sealResearchQuery` refuses any other key). In production every step
 refuses the classical one, as ADR 0007 requires for stored data: the
 browser refuses an evidence bundle whose request key is `HPK1`, and the
 enclave refuses an `HPK1` envelope and an X25519-only recipient key.
