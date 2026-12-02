@@ -1,0 +1,12 @@
+{
+  "note": "A sealed research query's plaintext as the browser's crypto worker builds it (ADR 0010 \"Sealed request\"). frontend/src/lib/crypto/researchQuery.test.ts checks the worker builds exactly `plaintext` from `inputs`; platform-api's sealed.rs parses it with SealedQueryPlaintext. Test-only values (docs/DATA_POLICY.md).",
+  "inputs": {
+    "steward": "6f2c8a2e-1111-4222-8333-444455556666",
+    "connector": "upload-cohort",
+    "sql": "SELECT 'café' AS c, COUNT(*) AS n FROM t GROUP BY c",
+    "request_nonce_b64": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+    "recipient_suite": "HPK1",
+    "recipient_public_key_b64": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk"
+  },
+  "plaintext": "{\"steward_tenant\":\"6f2c8a2e-1111-4222-8333-444455556666\",\"connector\":\"upload-cohort\",\"sql\":\"SELECT 'café' AS c, COUNT(*) AS n FROM t GROUP BY c\",\"request_nonce\":\"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\",\"recipient_key\":{\"suite\":\"HPK1\",\"public_key\":\"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk\"}}"
+}
