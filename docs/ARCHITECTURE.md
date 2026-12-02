@@ -672,10 +672,11 @@ reuses the verified enclave) before anything about the query leaves it,
 seals under the session's tenant and a fresh request nonce, and sends.
 On 409 `reattest` it verifies again, re-seals and sends once more. When no
 answer arrives, or a 502, 503 or 504 does, it sends the identical body
-once more, never a new nonce, which would be a second charged query; a
-second lost answer is reported as possibly charged. It returns the sealed
-result and its request nonce as received; opening it is P56 (#222), so
-the portal still sends development's plaintext body.
+once more, never a new nonce, which would be a second charged query;
+whatever answers that resend, short of a result, is reported as possibly
+charged. It returns the sealed result and its request nonce as received;
+opening it is P56 (#222), so the portal still sends development's
+plaintext body.
 A sealed query runs in a task of its own, so a client that
 disconnects does not cancel it: its response is stored for an hour, and
 the same envelope sent again gets it with no new charge. A stored error

@@ -207,6 +207,19 @@ describe("sendSealedQuery", () => {
     });
   });
 
+  it("a_refusal_after_a_resend_says_maybe_charged", async () => {
+    // The first send may have started the charged query: a 409 `query_running`
+    // (or any refusal) to the resend must not read as "not charged".
+    const running = json(409, { error: "still running", code: "query_running" });
+    const h = await harness([offline, running]);
+    const outcome = await sendSealedQuery(h.ctx, FIELDS);
+    expect(h.posts).toHaveLength(2);
+    expect(outcome).toEqual({
+      refused: { status: 409, code: "query_running", reason: null, message: "still running" },
+      maybeCharged: true,
+    });
+  });
+
   it("other_statuses_are_refusals", async () => {
     const h = await harness([json(429, { error: "budget", code: "budget_exhausted" })]);
     const outcome = await sendSealedQuery(h.ctx, FIELDS);
