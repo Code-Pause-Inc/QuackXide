@@ -837,7 +837,7 @@ async fn production_refuses_an_upload_in_a_suite_it_does_not_accept() {
 
 #[tokio::test]
 async fn development_accepts_an_hpk1_upload() {
-    // The browser seals HPK1 until P36, which development still accepts.
+    // Development still accepts HPK1; production refuses it.
     let vault = in_memory();
     let app = build_app(AppState {
         config: Arc::new(common::development_config()),

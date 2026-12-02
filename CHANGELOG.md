@@ -948,6 +948,16 @@ uses [Semantic Versioning](https://semver.org/).
   (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`). Full debug info in
   `platform-api`'s DataFusion-sized test binaries outgrew the arm64 runner
   while GNU ld linked them, and the runner shut down mid-build.
+* The browser is on the hybrid suite (P36, #186). Its device key is an
+  X-Wing seed (`HPK2`), stored under the seed key with AAD
+  `xwing-seed-v1|{tenant}|{SHA-256 of the public key}`, and the envelope
+  module seals, opens and derives keys in `HPK2` only, refusing `HPK1` keys
+  and frames. A stored `HPK1` device key is replaced on the next load,
+  keeping the drive KEK, and development's enrollment moves the account to
+  the new key. Steward uploads are sealed `HPK2`, so production stores
+  them. The envelope vectors are `hpk2.json`, `hpk2-browser-sealed.json`
+  and `hpk2-browser-upload.json`, and `platform-crypto`'s raw-key
+  `hpk1_*` helpers are gone.
 * The grant paths act on what their own writes report (P62, #179):
   `BudgetLedger::open` says whether it inserted, `top_up` and
   `top_up_once` return the limit before them (`ToppedUp`), so the raise a
