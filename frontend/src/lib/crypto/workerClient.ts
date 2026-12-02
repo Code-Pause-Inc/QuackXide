@@ -3,6 +3,7 @@
 
 import { resolveVaultConfig } from "../../config/vault";
 import type { DatasetUploadResult } from "./datasetUpload";
+import type { ResearchQueryFields, ResearchQueryOutcome } from "./researchQuery";
 import type {
   DatasetUploadFields,
   DownloadResult,
@@ -87,6 +88,12 @@ export class DriveWorkerClient {
 
   invalidateEnclave(): Promise<void> {
     return this.call<void>({ op: "invalidateEnclave" });
+  }
+
+  /** Seal a research query to the verified enclave and send it. Resolves
+   *  with the sealed result and its request nonce, or the API's refusal. */
+  researchQuery(fields: ResearchQueryFields): Promise<ResearchQueryOutcome> {
+    return this.call<ResearchQueryOutcome>({ op: "researchQuery", ...fields });
   }
 
   init(): Promise<InitResult> {
