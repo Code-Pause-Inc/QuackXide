@@ -15,6 +15,7 @@ import { generateMasterKey, keyFingerprint } from "./core";
 import { uploadDataset } from "./datasetUpload";
 import { createDeviceHpkeKey, isHybridKey } from "./devicekey";
 import { downloadFile, listFiles, removeFile, uploadFile, type DriveContext } from "./drive";
+import { sealResearchQuery } from "./envelope";
 import {
   identityKey,
   LOCAL_IDENTITY,
@@ -26,6 +27,7 @@ import {
 } from "./keystore";
 import { decodeSessionClaims, parseWorkerRequest } from "./protocol";
 import type { EnclaveStatus, InitResult, SessionClaims, WorkerRequest, WorkerResponse } from "./protocol";
+import { sendSealedQuery } from "./researchQuery";
 
 type WorkerScope = {
   addEventListener(type: "message", cb: (ev: MessageEvent) => void): void;
@@ -255,6 +257,18 @@ async function dispatch(req: WorkerRequest): Promise<unknown> {
           keys: await existingKeys(),
           session: session ? { token: session.token, claims: { ...session.claims } } : null,
           apiBaseUrl: resolveBrand(import.meta.env).apiBaseUrl.replace(/\/$/, ""),
+        },
+        req,
+      );
+    case "researchQuery":
+      return sendSealedQuery(
+        {
+          keys: await existingKeys(),
+          session: session ? { token: session.token, claims: { ...session.claims } } : null,
+          apiBaseUrl: resolveBrand(import.meta.env).apiBaseUrl.replace(/\/$/, ""),
+          enclave,
+          fetch: (input, init) => fetch(input, init),
+          seal: sealResearchQuery,
         },
         req,
       );

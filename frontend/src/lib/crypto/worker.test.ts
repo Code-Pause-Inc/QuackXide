@@ -53,7 +53,10 @@ vi.mock("./datasetUpload", async (importOriginal) => {
 });
 
 // The envelope WebAssembly is a build artifact; sealing is not under test.
-vi.mock("./envelope", () => ({ loadEnvelopeModule: vi.fn(async () => undefined) }));
+vi.mock("./envelope", () => ({
+  loadEnvelopeModule: vi.fn(async () => undefined),
+  sealResearchQuery: vi.fn(),
+}));
 
 // Stand-in drive layer: makes one vault request and reports the session
 // claims the worker handed to the crypto core.
@@ -366,6 +369,19 @@ describe("crypto worker enclave operations", () => {
       type: "error",
       message: "attestation signature invalid",
     });
+  });
+
+  it("refuses a research query without a session and sends nothing", async () => {
+    const res = await send({
+      op: "researchQuery",
+      grantId: "grant-1",
+      steward: "6f2c8a2e-1111-4222-8333-444455556666",
+      connector: "upload-cohort",
+      sql: "SELECT 1",
+    });
+    expect(res).toMatchObject({ type: "error", message: "not signed in" });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(cache.current).not.toHaveBeenCalled();
   });
 
   it("invalidates the cache on request", async () => {

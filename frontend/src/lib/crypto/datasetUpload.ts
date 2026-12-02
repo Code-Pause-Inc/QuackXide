@@ -35,16 +35,13 @@ import {
 import { PUBLIC_KEY_BYTES, isHybridKey } from "./devicekey";
 import { envelopeInfo, sealToTenant } from "./envelope";
 import type { DeviceKeys } from "./keystore";
-import type { SessionClaims } from "./protocol";
+import { CANONICAL_UUID, type SessionClaims } from "./protocol";
 
 /** Names the body format (`platform_connectors::upload::UPLOAD_MAGIC`). */
 const UPLOAD_MAGIC = "DSU1";
 /** Largest header and sealed manifest the route accepts. */
 export const MAX_HEADER_BYTES = 128 * 1024;
 export const MAX_MANIFEST_BYTES = 16 * 1024;
-
-/** A tenant id as the API spells it; an `info` string binds this spelling. */
-const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export interface DatasetUploadRequest {
   file: File;
