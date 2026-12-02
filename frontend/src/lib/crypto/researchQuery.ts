@@ -15,8 +15,13 @@ import type { SessionClaims } from "./protocol";
 
 /** ADR 0010's limit on the plaintext the enclave parses. */
 export const MAX_SEALED_QUERY_PLAINTEXT_BYTES = 64 * 1024;
-/** The device key's suite id until P36 (#186) moves it to HPK2. */
-export const HPK1_SUITE_ID = "HPK1";
+/** A raw public key's length names its suite (`EnvelopeSuite::id()`), so the
+ *  recipient key keeps the right suite while the device key moves from HPK1
+ *  to HPK2 (P36, #186). */
+const SUITE_BY_KEY_BYTES = new Map([
+  [32, "HPK1"],
+  [1216, "HPK2"],
+]);
 const REQUEST_NONCE_BYTES = 32;
 /** Statuses that may have come after the enclave charged the query, so the
  *  same envelope is sent once more (the replay store answers it free). */
@@ -107,7 +112,9 @@ export async function sendSealedQuery(
   if (!session) throw new Error("not signed in");
   if (!hpke) throw new Error("this browser has no data key");
   const { token, claims } = session;
-  const recipient = { suite: HPK1_SUITE_ID, publicKeyRaw: hpke.publicKeyRaw };
+  const suite = SUITE_BY_KEY_BYTES.get(hpke.publicKeyRaw.byteLength);
+  if (!suite) throw new Error("this browser's data key has no known suite");
+  const recipient = { suite, publicKeyRaw: hpke.publicKeyRaw };
   // The nonce has a fixed length, so the size is known before attesting.
   const size = encoder.encode(
     researchRequestPlaintext(fields, new Uint8Array(REQUEST_NONCE_BYTES), recipient),
