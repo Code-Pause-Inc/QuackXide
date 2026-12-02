@@ -176,9 +176,9 @@ async function handleInit(): Promise<InitResult> {
   const hpkePublicKeyB64 = publicKeyRaw ? toB64(publicKeyRaw) : null;
 
   // Enroll the public key. Enrollment is create-once on the server, so this
-  // never replaces an `HPK2` key: a different key already enrolled for the
+  // never replaces a key: a different key already enrolled for the
   // account (another device, or a cleared browser) is refused, and the UI
-  // says so. Development alone replaces an enrolled `HPK1` key.
+  // says so.
   // An unreachable backend does not block the drive; the next init retries.
   let enrollment: InitResult["enrollment"] = "unavailable";
   const vault = vaultFor(keys);

@@ -326,7 +326,7 @@ describe("refusals before anything is sealed", () => {
     [
       "an enrolled HPK1 key",
       () => json({ hpke_public_key_b64: toB64(new Uint8Array(32).fill(9).buffer), suite: "HPK1" }),
-      "older HPK1 key, so a query could never open an upload sealed here. Open the Drive tab",
+      "older HPK1 key, so a query could never open an upload sealed here. The server cannot replace it",
     ],
     ["a session the API rejects", () => json({ error: "unauthorized" }, 401), "Not authenticated"],
     ["a malformed enrollment record", () => json({ key: "x" }), "malformed"],
