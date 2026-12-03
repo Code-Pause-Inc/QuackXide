@@ -129,7 +129,9 @@ jobs:
   e2e:
     name: e2e (chromium)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The image build alone takes about 20 minutes when backend/ changes,
+    # as in ci.yml's simulated-tee job, then devtoken's cargo build.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The script builds the wasm modules and runs `devtoken`.

@@ -72,13 +72,15 @@ echo "==> [3/6] Minting the steward's token..."
 # cannot change them.
 TOKEN=$(cd backend && JWT_HS256_SECRET="simulated-tee-local-jwt-secret-32b!!" \
   JWT_ISSUER="quackxide.local" JWT_AUDIENCE="quackxide-api" \
-  cargo run -q -p platform-api --features dev --bin devtoken "${TENANT_ID}" 2>/dev/null)
+  cargo run --locked -q -p platform-api --features dev --bin devtoken "${TENANT_ID}")
 
 echo "==> [4/6] Building the frontend and serving it with vite preview..."
 # Set here, so a frontend/.env cannot change them: Vite prefers the
 # environment to .env files.
 (cd frontend && VITE_VAULT_MODE=http VITE_DEV_JWT="${TOKEN}" VITE_API_BASE_URL="" npm run build)
-(cd frontend && exec npx vite preview --host 127.0.0.1 --port 4173 --strictPort) &
+# The preview forwards /api to API_PROXY_TARGET, which a .env file could
+# otherwise point elsewhere.
+(cd frontend && API_PROXY_TARGET="http://127.0.0.1:8080" exec npx vite preview --host 127.0.0.1 --port 4173 --strictPort) &
 PREVIEW_PID=$!
 wait_for_http "http://127.0.0.1:4173/"
 
