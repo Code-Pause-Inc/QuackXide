@@ -117,6 +117,18 @@ export default defineConfig(({ mode }) => {
           },
         },
         {
+          // Browser end to end against the simulated TEE (#223 stage B). Run
+          // with scripts/test-browser-e2e.sh, which starts the stack.
+          extends: true,
+          test: {
+            name: "e2e",
+            environment: "node",
+            include: ["e2e/**/*.e2e.ts"],
+            testTimeout: 120_000,
+            fileParallelism: false,
+          },
+        },
+        {
           // Wasm envelope seal benchmark in Chromium (docs/BENCHMARKS.md).
           // Run with scripts/bench-wasm-seal.sh, which generates its data.
           extends: true,
