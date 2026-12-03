@@ -133,6 +133,7 @@ frontend/src/
 Dockerfile                Dev-only simulated TEE images (enclave-api, key-release, sim-attestation, seal-upload), built with feature "dev"
 docker-compose.simulated-tee.yml  Local simulated TEE stack (dev only)
 scripts/test-simulated-tee.sh     End-to-end Docker verification: steward upload, research lifecycle, tamper refusal
+scripts/test-browser-e2e.sh       Browser end to end on the simulated TEE: the steward's upload, stored as ciphertext
 scripts/check.sh          Validation gate — run before every push
 scripts/hooks/            Git hooks
 ```
