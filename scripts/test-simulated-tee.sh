@@ -194,53 +194,18 @@ expect_tamper_refused() {
 
 # check_vault NAME [PATH...]: copies enclave-api's vault (a directory in the
 # enclave_vault volume, #153) to WORK_DIR/NAME and requires exactly what the
-# upload stores (ADR 0012), at the version and object id the steward
-# declared (DECLARED, the upload header): the object and the manifest as
-# HPK2 envelopes, and the plaintext record, plus each PATH given. Any other
-# file in the vault fails the check.
+# upload stores, at the version and object id the steward declared
+# (DECLARED, the upload header), plus each PATH given: scripts/check-vault.sh.
 check_vault() {
-  local vault="${WORK_DIR}/$1"
+  local vault="${WORK_DIR}/$1" path
   shift
-  local version object dataset stored expected envelope
-  version=$(printf '%s' "${DECLARED}" | jq -r .version)
-  object=$(printf '%s' "${DECLARED}" | jq -r .object)
-  dataset="tenants/${TENANT_ID}/connectors/${DATASET}"
-  local snapshot="${dataset}/snapshots/${version}/${object}.parquet"
-  local manifest="${dataset}/manifests/${version}.manifest"
-  local record="${dataset}/records/${version}.json"
+  local also=()
+  for path in "$@"; do
+    also+=(--also "${path}")
+  done
   mkdir "${vault}"
   docker compose -f "${COMPOSE_FILE}" cp enclave-api:/var/lib/quackxide/vault/. "${vault}"
-  stored=$(cd "${vault}" && find . ! -type d | sed 's|^\./||' | sort)
-  expected=$(printf '%s\n' "${snapshot}" "${manifest}" "${record}" "$@" | sort)
-  if [[ "${stored}" != "${expected}" ]]; then
-    printf 'ERROR: the vault should hold exactly\n%s\nbut it holds\n%s\n' "${expected}" "${stored}" >&2
-    exit 1
-  fi
-  # The record must hold its suite and what the steward declared, and nothing
-  # else (`docs/THREAT_MODEL.md`, "Metadata").
-  if ! jq -e --argjson declared "${DECLARED}" \
-      '. == ($declared | {version, suite: "HPK2", row_cap, schema})' \
-      "${vault}/${record}" >/dev/null 2>&1; then
-    echo "ERROR: ${record} holds more or other than its suite and what the steward declared" >&2
-    exit 1
-  fi
-  # An HPK2 envelope (platform-crypto's frame, ADR 0007): the magic, a
-  # 1120-byte X-Wing encapsulated key, then ciphertext ending in a 16-byte
-  # GCM tag.
-  for envelope in "${snapshot}" "${manifest}"; do
-    if ! cmp -s -n 4 <(printf 'HPK2') "${vault}/${envelope}" \
-        || (( $(wc -c < "${vault}/${envelope}") < 1140 )); then
-      echo "ERROR: ${envelope} is not an HPK2 envelope" >&2
-      exit 1
-    fi
-  done
-  # The magic bytes that open and close every Parquet file, whatever its
-  # compression. (A cell value would be found only while the Parquet is
-  # uncompressed.)
-  if grep -rlF -- "PAR1" "${vault}" >&2; then
-    echo "ERROR: plaintext Parquet stored in the vault (files above)" >&2
-    exit 1
-  fi
+  scripts/check-vault.sh "${vault}" "${TENANT_ID}" "${DATASET}" "${DECLARED}" ${also[@]+"${also[@]}"}
 }
 
 echo "==> [1/10] Building all images; starting sim-attestation and key-release-service..."
