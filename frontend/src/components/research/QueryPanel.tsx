@@ -1,60 +1,136 @@
-import { useState } from "react";
-import { errorMessage } from "../../lib/format";
-import { ApiRefusal, type ResearchResultView } from "../../lib/research/client";
+import { useId, useState } from "react";
+import { ApiRefusal, type BudgetView, type ResearchResultView } from "../../lib/research/client";
+import QueryResultView from "./QueryResultView";
 import { inputCls, primaryBtnCls } from "./styles";
 
-/** What a refused run shows: the API's fixed message and, for a refused
- *  query or a size limit, the reason code, which the researcher guide
- *  explains. */
-interface Refusal {
-  message: string;
-  status: number | null;
-  reason: string | null;
-}
+// Query box and result for one granted dataset. Refusals are told apart by
+// the API's stable `code` (P60, docs/RESEARCHER_GUIDE.md), never by the
+// status or message alone.
 
-function refusalOf(err: unknown): Refusal {
-  if (err instanceof ApiRefusal) {
-    return { message: err.message, status: err.status, reason: err.reason };
+/** The researcher-facing message for a refusal. `grant_refused` has one
+ *  message whatever its cause, so missing, revoked, unknown and foreign
+ *  grants cannot be told apart. */
+export function refusalMessage(err: unknown): string {
+  if (!(err instanceof ApiRefusal)) {
+    return "The query could not be sent. Check your connection and try again.";
   }
-  return { message: errorMessage(err, "query failed"), status: null, reason: null };
+  switch (err.code) {
+    case "unauthorized":
+      return "Your session is not authenticated. Enter a valid token and open the portal again.";
+    case "grant_refused":
+      return "You do not have active access to this dataset.";
+    case "query_rejected":
+      return "Disclosure control refused this query.";
+    case "query_limit":
+      return "The query exceeded a size limit.";
+    case "budget_exhausted":
+      return "This dataset’s query allowance is used up. Ask the steward for a top-up.";
+    case "malformed_request":
+      return "The request was malformed (an invalid steward or dataset, or a body the API could not read) and was not run.";
+    case "query_invalid":
+      return "The SQL could not be planned: check the table and column names and the syntax.";
+    case "query_failed":
+      return "The query failed while it ran.";
+    case "backend":
+    case "dataset_mismatch":
+    case "internal":
+      return "The service hit a backend error. Try again later.";
+    case "attestation_unavailable":
+      return "The secure enclave could not be verified (enclave attestation unavailable). Try again later.";
+    case "query_unavailable":
+      return "Confidential queries are not available on this deployment.";
+    case "research_unavailable":
+      return "Research access is not configured on this deployment.";
+    case "query_busy":
+    case "storage_unavailable":
+      return "The service is busy. Try again shortly.";
+    default:
+      return err.message;
+  }
 }
 
-/** Query box and result table for one granted dataset. Every run, refused or
- *  not, may spend a unit, so the caller reloads the allowance afterwards. */
+/** Codes that cost a unit, and codes that never do, from the researcher
+ *  guide's table. Anything else (no code, or one charged before or after
+ *  the charge point) makes no claim: the re-fetched allowance says. */
+const CHARGED = new Set(["query_invalid", "query_failed", "query_rejected", "query_limit", "dataset_mismatch", "query_busy"]);
+const FREE = new Set([
+  "malformed_request",
+  "unauthorized",
+  "grant_refused",
+  "budget_exhausted",
+  "attestation_unavailable",
+  "query_unavailable",
+  "research_unavailable",
+  "unsupported_media_type",
+  "payload_too_large",
+]);
+
+export function chargeLine(err: unknown): string | null {
+  if (!(err instanceof ApiRefusal) || !err.code) return null;
+  if (CHARGED.has(err.code)) return "This attempt was charged against your allowance.";
+  if (FREE.has(err.code)) return "This attempt was not charged.";
+  return null;
+}
+
 export default function QueryPanel({
   initialSql,
+  table,
+  budget,
   run,
   onRan,
 }: {
   initialSql: string;
+  /** The SQL table name, shown beside the box. */
+  table: string;
+  /** The grant's allowance as last loaded: undefined while unavailable. */
+  budget: BudgetView | undefined;
   run: (sql: string) => Promise<ResearchResultView>;
-  onRan: () => void;
+  /** Every run, refused or not, may spend a unit: reload the allowance.
+   *  A refusal's allowance line waits for this, so it shows the figure the
+   *  API reports after the run, never one inferred from the status. */
+  onRan: () => Promise<void> | void;
 }) {
+  const ids = useId();
   const [sql, setSql] = useState(initialSql);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<ResearchResultView | null>(null);
-  const [error, setError] = useState<Refusal | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [refused, setRefused] = useState(false);
 
   const submit = async () => {
     setRunning(true);
+    setRefused(false);
     setError(null);
     setResult(null);
     try {
       setResult(await run(sql));
     } catch (err) {
-      setError(refusalOf(err));
+      setError(err);
+      setRefused(true);
     } finally {
-      setRunning(false);
-      onRan();
+      try {
+        await onRan();
+      } finally {
+        setRunning(false);
+      }
     }
   };
 
-  const columns = result?.rows[0] ? Object.keys(result.rows[0]) : [];
+  const reason = error instanceof ApiRefusal ? error.reason : null;
+  const charge = chargeLine(error);
 
   return (
     <div className="mt-3 space-y-2 rounded-lg bg-slate-50 p-3 ring-1 ring-slate-100">
+      <label htmlFor={`${ids}-sql`} className="block text-xs font-medium text-slate-600">
+        SQL query
+      </label>
+      <p id={`${ids}-hint`} className="text-[11px] text-slate-500">
+        Table <code>{table}</code>. Aggregate results only, with <code>COUNT(*) AS n</code>; groups
+        under the minimum cohort are suppressed.
+      </p>
       <textarea
-        aria-label="SQL query"
+        id={`${ids}-sql`}
+        aria-describedby={`${ids}-hint`}
         value={sql}
         onChange={(ev) => setSql(ev.target.value)}
         rows={3}
@@ -69,53 +145,25 @@ export default function QueryPanel({
       >
         {running ? "Running…" : "Run query"}
       </button>
-      {error && (
-        <p role="alert" className="text-xs text-rose-600">
-          {error.message}
-          {error.status !== null && ` (${error.status})`}
-          {error.reason && (
-            <>
-              {" · reason "}
-              <code className="font-mono">{error.reason}</code>
-            </>
+      {refused && (
+        <div role="alert" className="space-y-1 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          <p>{refusalMessage(error)}</p>
+          {reason && (
+            <p>
+              Reason <code className="font-mono">{reason}</code> (see the researcher guide).
+            </p>
           )}
-        </p>
-      )}
-      {result && (
-        <div className="space-y-1.5">
-          {result.rows.length > 0 ? (
-            <table className="w-full text-left text-xs tabular-nums">
-              <thead>
-                <tr className="text-slate-500">
-                  {columns.map((c) => (
-                    <th key={c} className="py-1 pr-4 font-medium">
-                      {c}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {result.rows.map((row, i) => (
-                  <tr key={i} className="border-t border-slate-200">
-                    {columns.map((c) => (
-                      <td key={c} className="py-1 pr-4">
-                        {row[c] === null ? "—" : String(row[c])}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <p className="text-xs text-slate-500">No groups released.</p>
+          {charge && <p>{charge}</p>}
+          {!running && (
+            <p>
+              {budget
+                ? `Allowance: ${budget.remaining} of ${budget.limit} queries left.`
+                : "Your remaining allowance could not be loaded."}
+            </p>
           )}
-          <p className="text-[11px] text-slate-500">
-            {result.suppressed_rows} group{result.suppressed_rows === 1 ? "" : "s"} suppressed
-            below {result.min_cohort} · {result.budget_remaining} queries left · TEE:{" "}
-            {result.tee_platform}
-          </p>
         </div>
       )}
+      {result && <QueryResultView result={result} />}
     </div>
   );
 }
