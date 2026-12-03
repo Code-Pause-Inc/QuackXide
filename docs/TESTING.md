@@ -220,7 +220,23 @@ wasm envelope seal benchmark, which needs generated data, so run it through
 `scripts/bench-wasm-seal.sh` (`docs/BENCHMARKS.md`). `npm test`,
 `npm run test:browser` and `npm run bench:browser` never run it.
 
-The full browser lifecycle against the API is not covered yet; see
+The `e2e` project runs `e2e/**/*.e2e.ts` in Node, driving Chromium with
+Playwright against the production build and a real API. Run it through
+`scripts/test-browser-e2e.sh` from the repository root, with Docker and
+Playwright's Chromium: the script starts `sim-attestation`,
+`key-release-service` and `enclave-api` from
+`docker-compose.simulated-tee.yml`, mints a steward token with `devtoken`,
+builds the frontend in `http` vault mode with that token and serves it with
+`vite preview`. The spec enrolls the browser's key from the Drive tab and
+uploads `fixtures/parquet/upload-cohort.parquet` from the steward's upload
+form. The script then copies `enclave-api`'s vault and requires exactly the
+upload's object and manifest as `HPK2` envelopes, its record, and the
+enrolled key, with no Parquet anywhere (`scripts/check-vault.sh`, shared with
+`scripts/test-simulated-tee.sh`). The `e2e (chromium)` job of the `browser`
+workflow runs it and keeps the Playwright trace from `frontend/.vitest/e2e/`
+when it fails. `npm test` never runs it.
+
+The researcher's lifecycle in the browser is not covered yet; see
 [Acceptance tests](#acceptance-tests-for-definition-of-done-items-1-3).
 
 ### Browser timings
@@ -413,8 +429,10 @@ registry backend or the `object_store` version changes:
 ## Acceptance tests for definition-of-done items 1-3
 
 * **P72:** browser end-to-end tests in CI. Stage A runs the crypto worker
-  and keystore in real browsers. Stage B runs the steward and researcher
-  lifecycles against the local stack on the simulated TEE.
+  and keystore in real browsers. Stage B runs the lifecycles against the
+  simulated TEE: so far the steward's upload, stored as ciphertext; the
+  researcher's request, query and sealed result join it as their browser
+  flows land.
 * **P82:** the v1.0 acceptance run. It runs P72's specs once against staging
   on genuine Intel TDX hardware, and records the evidence in the acceptance
   checklist.
