@@ -15,9 +15,9 @@ import init, {
   openEnvelope,
   publicKeyFromPrivateKey,
   researchQueryBinding,
-  researchQueryInfo,
   researchResultInfo,
   sealEnvelope,
+  sealResearchQuery as sealResearchQueryWasm,
   snapshotManifestInfo,
   stewardUploadInfo,
 } from "./wasm/envelope";
@@ -65,6 +65,19 @@ export async function sealToTenant(
   return envelope.buffer as ArrayBuffer;
 }
 
+/** Seal a research query's plaintext to the enclave's `HPK2` request key
+ *  (ADR 0010 "Sealed request"). The module builds the `info` string for the
+ *  researcher `tenant` and `grantId` itself and refuses an `HPK1` key. */
+export async function sealResearchQuery(
+  requestKeyRaw: Uint8Array,
+  tenant: string,
+  grantId: string,
+  plaintext: Uint8Array,
+): Promise<Uint8Array> {
+  await loadEnvelopeModule();
+  return sealResearchQueryWasm(requestKeyRaw, tenant, grantId, plaintext);
+}
+
 /** Open an `HPK1` envelope with a raw X25519 private key under `info`; an
  *  `HPK2` frame is refused until P36. `privateKey` is overwritten with zeros
  *  before this returns, whether or not the open succeeds. Rejects on
@@ -110,10 +123,6 @@ export const envelopeInfo = {
   async researchResult(researcherTenant: string, query: string): Promise<Uint8Array> {
     await loadEnvelopeModule();
     return researchResultInfo(researcherTenant, query);
-  },
-  async researchQuery(tenant: string, grantId: string): Promise<Uint8Array> {
-    await loadEnvelopeModule();
-    return researchQueryInfo(tenant, grantId);
   },
   /** The `query` field of `researchResult` for a request (ADR 0010). The
    *  request nonce is 32 bytes; an empty schema version is refused. */

@@ -31,7 +31,6 @@ const infoBuilders: Record<string, (...fields: string[]) => Promise<Uint8Array>>
   connector_object: (t, c, o) => envelopeInfo.connectorObject(t!, c!, o!),
   snapshot_manifest: (t, c, v) => envelopeInfo.snapshotManifest(t!, c!, v!),
   research_result: (t, q) => envelopeInfo.researchResult(t!, q!),
-  research_query: (t, g) => envelopeInfo.researchQuery(t!, g!),
 };
 
 beforeAll(async () => {
