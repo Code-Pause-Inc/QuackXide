@@ -9,6 +9,7 @@
 //! tenants/{tenant_id}/connectors/{slug}/snapshots/{version}/{object_id}.parquet
 //! tenants/{tenant_id}/connectors/{slug}/records/{version}.json
 //! tenants/{tenant_id}/connectors/{slug}/manifests/{version}.manifest
+//! tenants/{tenant_id}/dataset-deletions/{slug}
 //! control/enrollments/{tenant_id}.json
 //! control/registry/schema.json
 //! control/registry/tenants/{tenant_id}.json
@@ -29,7 +30,10 @@
 //! complete snapshot (ADR 0003): its sealed objects, then its plaintext
 //! [`SnapshotRecord`], then the sealed manifest that commits it.
 //! `connectors/{slug}/keys/{version}/` is reserved for the snapshot's wrapped
-//! data keys (ADR 0004); nothing writes there yet. `control/registry/` holds
+//! data keys (ADR 0004); nothing writes there yet. A dataset's deletion
+//! marker (`dataset-deletions/{slug}`, empty) is written when its steward
+//! deletes it and kept after everything under `connectors/{slug}/` is gone,
+//! so nothing writes or reads that dataset again. `control/registry/` holds
 //! the durable registries' records (ADR 0016), changed only by create-only
 //! and update-if-unchanged writes.
 //!
@@ -228,6 +232,31 @@ impl TenantPaths {
     /// (the steward's dataset listing).
     pub fn connectors_root(tenant: TenantId) -> VaultPath {
         VaultPath(format!("tenants/{tenant}/connectors"))
+    }
+
+    /// Marks `tenant`'s dataset `connector` as deleted by its steward. The
+    /// object holds nothing; its path is the mark. It sits outside
+    /// [`connector_prefix`](Self::connector_prefix), so it outlives the
+    /// dataset's objects.
+    pub fn dataset_deletion(tenant: TenantId, connector: &ConnectorSlug) -> VaultPath {
+        VaultPath(format!("tenants/{tenant}/dataset-deletions/{connector}"))
+    }
+
+    /// Every dataset deletion marker of one tenant (the steward's dataset
+    /// listing).
+    pub fn dataset_deletions(tenant: TenantId) -> VaultPath {
+        VaultPath(format!("tenants/{tenant}/dataset-deletions"))
+    }
+
+    /// The dataset a [`dataset_deletion`](Self::dataset_deletion) path of
+    /// `tenant` names; `None` for any other path.
+    pub fn dataset_deletion_of(tenant: TenantId, path: &VaultPath) -> Option<ConnectorSlug> {
+        let prefix = Self::dataset_deletions(tenant);
+        let slug = path
+            .as_str()
+            .strip_prefix(prefix.as_str())?
+            .strip_prefix('/')?;
+        ConnectorSlug::new(slug).ok()
     }
 
     /// The registry store's schema version (ADR 0016). Nothing under
@@ -1055,6 +1084,45 @@ mod tests {
             VaultPath(format!("tenants/{a}/connectorsx/{slug}/records/x.json")),
         ] {
             assert_eq!(TenantPaths::connector_of(a, &outside), None, "{outside}");
+        }
+    }
+
+    #[test]
+    fn a_deletion_marker_names_its_dataset_outside_the_datasets_prefix() {
+        let slug = ConnectorSlug::new("upload_cohorts").expect("valid slug");
+        let marker = TenantPaths::dataset_deletion(tenant_a(), &slug);
+        assert_eq!(
+            marker.as_str(),
+            "tenants/6f2c8a2e-1111-4222-8333-444455556666/dataset-deletions/upload_cohorts"
+        );
+        assert_eq!(
+            TenantPaths::dataset_deletion_of(tenant_a(), &marker),
+            Some(slug.clone())
+        );
+        assert_eq!(TenantPaths::dataset_deletion_of(tenant_b(), &marker), None);
+        // Outside every dataset's paths, so deleting those keeps it, and
+        // the datasets listing never reads it as a dataset.
+        assert!(
+            !marker
+                .as_str()
+                .starts_with(TenantPaths::connectors_root(tenant_a()).as_str())
+        );
+        assert_eq!(TenantPaths::connector_of(tenant_a(), &marker), None);
+        assert!(
+            marker
+                .as_str()
+                .starts_with(&format!("{}/", TenantPaths::dataset_deletions(tenant_a())))
+        );
+        let a = tenant_a();
+        for other in [
+            TenantPaths::dataset_deletions(a),
+            TenantPaths::connector_prefix(a, &slug),
+            VaultPath(format!("tenants/{a}/dataset-deletions/Upload_Cohorts")),
+            VaultPath(format!("tenants/{a}/dataset-deletions/")),
+            VaultPath(format!("tenants/{a}/dataset-deletions/{slug}/x")),
+            VaultPath(format!("tenants/{a}/dataset-deletionsx/{slug}")),
+        ] {
+            assert_eq!(TenantPaths::dataset_deletion_of(a, &other), None, "{other}");
         }
     }
 

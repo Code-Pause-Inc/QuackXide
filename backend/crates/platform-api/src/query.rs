@@ -31,6 +31,12 @@
 //! A gated query's memory and time refusals depend on rows that suppression
 //! withholds, so the caller gets them as a disclosure-control refusal
 //! ([`ApiError::GatedQueryLimit`]); only the audit event names the limit.
+//!
+//! A research query reads no dataset whose deletion its steward recorded
+//! (`snapshot::record_deletion`): until its charge it is refused exactly as
+//! a query without a grant, and once charged it fails closed (502) when it
+//! resolves the snapshot it would read, so it never answers with an empty
+//! or stale result.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -39,7 +45,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use bytes::Bytes;
 use platform_connectors::snapshot::{
-    SnapshotManifest, manifest_info, newest_manifest, object_info,
+    SnapshotManifest, deletion_recorded, manifest_info, newest_manifest, object_info,
 };
 use platform_connectors::upload::MAX_MANIFEST_BYTES;
 use platform_core::{
@@ -635,17 +641,36 @@ impl ConnectorQueryService {
     /// fit the upload route's manifest bound. Both input limits are checked
     /// again on what the manifest lists, cumulatively, before each object
     /// is opened.
+    ///
+    /// A researcher's query then refuses a dataset whose deletion is
+    /// recorded (502). The marker is read after the snapshot is resolved:
+    /// a deletion records it before it deletes any manifest, so a snapshot
+    /// a deletion has already removed is never taken for one that was never
+    /// committed, which would answer with an empty result. A deletion
+    /// recorded after this check deletes the objects this then reads, which
+    /// fails closed (502), or lands after they are read.
     async fn decrypt_dataset(
         &self,
         owner: TenantId,
         dataset: &ConnectorSlug,
+        reader: Reader,
     ) -> Result<DecryptedDataset, ApiError> {
+        let current = self.current_snapshot(owner, dataset).await?;
+        if reader == Reader::Researcher && deletion_recorded(&*self.vault, owner, dataset).await? {
+            security_audit_event(
+                AuditKind::DataAccess,
+                Some(owner),
+                "denied",
+                &format!("research query refused dataset={dataset} reason=dataset_deleted"),
+            );
+            return Err(ApiError::Backend);
+        }
         let Some(CurrentSnapshot {
             version,
             manifest: path,
             suite,
             declared,
-        }) = self.current_snapshot(owner, dataset).await?
+        }) = current
         else {
             return Ok(DecryptedDataset::default());
         };
@@ -725,6 +750,7 @@ impl ConnectorQueryService {
         &self,
         owner: TenantId,
         dataset: &ConnectorSlug,
+        reader: Reader,
         settings: EngineSettings,
         disclosure: Option<Disclosure>,
         sql: &str,
@@ -736,7 +762,7 @@ impl ConnectorQueryService {
         let timeout = settings.limits.timeout;
         let work = async {
             let decrypted = self
-                .decrypt_dataset(owner, dataset)
+                .decrypt_dataset(owner, dataset, reader)
                 .await
                 .map_err(Stopped::before_engine)?;
             let objects = decrypted.blobs.len();
@@ -774,7 +800,14 @@ impl ConnectorQueryService {
         let zk_mode = self.settings.zk.is_enabled();
         let disclosure = zk_mode.then(|| self.disclosure());
         let ran = self
-            .decrypt_and_run(tenant, connector, self.settings.clone(), disclosure, sql)
+            .decrypt_and_run(
+                tenant,
+                connector,
+                Reader::Owner,
+                self.settings.clone(),
+                disclosure,
+                sql,
+            )
             .await
             .map_err(|stopped| {
                 let err = stopped.audit(
@@ -824,6 +857,29 @@ impl ConnectorQueryService {
             .ok_or(ApiError::ResearchUnavailable)
     }
 
+    /// Refuse `researcher`'s query on `steward`'s `connector` exactly as a
+    /// query without a grant is refused (403, an `auth.decision` denial) if
+    /// the steward deleted the dataset. Free: it runs before the charge.
+    async fn refuse_deleted(
+        &self,
+        researcher: TenantId,
+        steward: TenantId,
+        connector: &ConnectorSlug,
+    ) -> Result<(), ApiError> {
+        if !deletion_recorded(&*self.vault, steward, connector).await? {
+            return Ok(());
+        }
+        security_audit_event(
+            AuditKind::AuthDecision,
+            Some(researcher),
+            "denied",
+            &format!(
+                "grant refused steward={steward} connector={connector} reason=dataset_deleted"
+            ),
+        );
+        Err(ApiError::GrantRefused)
+    }
+
     /// Run a disclosure-controlled aggregate query by `researcher` over
     /// `request`'s dataset and return the JSON response body. Requires an
     /// active grant, for a sealed request the one it names; aggregate-only
@@ -861,6 +917,10 @@ impl ConnectorQueryService {
             );
             return Err(ApiError::GrantRefused);
         };
+        // A grant on a dataset its steward deleted grants nothing: the same
+        // refusal, byte for byte, as no grant at all. Read only for a
+        // granted researcher, so an ungranted probe touches no storage.
+        self.refuse_deleted(researcher, steward, connector).await?;
 
         let tee_platform = platform_label(self.gate(researcher, "research query").await?);
 
@@ -868,6 +928,9 @@ impl ConnectorQueryService {
         // the steward's key can never open costs no budget. Only a check:
         // the query reads the snapshot that is current once it holds a slot.
         self.current_snapshot(steward, connector).await?;
+        // Checked again once the snapshot is resolved, so a deletion that
+        // landed since the grant check is refused before the charge too.
+        self.refuse_deleted(researcher, steward, connector).await?;
 
         let guard = match &sealed {
             None => None,
@@ -985,6 +1048,7 @@ impl ConnectorQueryService {
                 .decrypt_and_run(
                     steward,
                     connector,
+                    Reader::Researcher,
                     research_settings,
                     Some(self.disclosure()),
                     &sql,
@@ -1102,6 +1166,19 @@ fn platform_label(platform: platform_enclave::TeePlatform) -> &'static str {
 /// Decrypted dataset objects. Each element zeroizes on drop, so no exit
 /// path (error, early return, or cancellation) leaves plaintext behind.
 type DecryptedObjects = Vec<SecretBytes>;
+
+/// Whose query reads a dataset, which decides whether its deletion stops
+/// the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    /// The tenant's own query (`POST /api/v1/query`), which reads what is
+    /// committed: a deleted dataset holds nothing once its manifests are
+    /// gone.
+    Owner,
+    /// A researcher's query under a grant, which reads nothing of a dataset
+    /// whose deletion is recorded.
+    Researcher,
+}
 
 /// A committed snapshot whose record [`ConnectorQueryService::current_snapshot`]
 /// has checked, not yet opened.
