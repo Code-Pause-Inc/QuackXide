@@ -423,7 +423,8 @@ POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none wit
                           result within its row and byte limits? (no ⇒ 422)
                           Drop releases the scope's copy and the Arrow frames
                                               │
-                                        JSON result rows
+                                        JSON result rows (unsealed: the own-data
+                                        route stays unsealed, ADR 0010)
 ```
 
 `quackxide-engine` + `platform-api::query`:
@@ -599,6 +600,7 @@ upload; the **researcher** may run aggregate queries but never read rows.
 Researcher ──▶ POST /api/v1/research/query {version, key_id, grant_id, envelope}
                  key_id names the enclave's key set?  ──no──▶ 409 reattest
                  open envelope with the request key (research-query info)  ──no──▶ 400
+                 recipient key = the researcher's enrolled key?  ──no──▶ 403 + audit
                  grant check (GrantRegistry): active steward→researcher grant,
                      the one grant_id names?  ──no──▶ 403 + audit
                  attestation gate
@@ -616,7 +618,11 @@ Researcher ──▶ POST /api/v1/research/query {version, key_id, grant_id, env
                      DataFusion decodes the columns the plan reads, and executes
                      DisclosurePolicy (result gate): drop rows where n < k
                  zeroize plaintext; Drop releases frames
-               ─▶ aggregate rows + suppressed_rows + budget_remaining + metering audit event
+                 result (rows, suppressed_rows, budget_remaining, …) sealed to the
+                     recipient key and signed with the result-signing key; the replay
+                     store keeps these bytes
+               ─▶ {version, key_id, sealed_result, signature} + metering audit event
+                  (cleartext: the status code and error bodies, which carry no result data)
 ```
 
 Before a research query, the browser's crypto worker verifies the enclave
@@ -747,12 +753,11 @@ query is charged, and the engine does not run, so the answer is the same
 whatever the SQL. A sealed request's result is this whole payload,
 serialized and sealed (ADR 0010), and its response carries only `version`
 (1), `key_id`, `sealed_result` and `signature` in the clear.
-`platform_api::sealed` builds that response, but the sealed research route
-does not use it yet (P55; "Read results at the API edge" in
-`docs/THREAT_MODEL.md`) and returns the payload as JSON. The payload has
-no `schema_version`, and the result's `info` binds an empty one, until a
-change to the payload would break its clients; the envelope's `version`
-stays as it is. `a_research_result_has_exactly_the_contract_fields`,
+The sealed research route builds that response with `platform_api::sealed`.
+The payload has no `schema_version`, and the result's `info` binds an
+empty one, until a change to the payload would break its clients; the
+envelope's `version` stays as it is.
+`a_research_result_has_exactly_the_contract_fields`,
 `a_dataset_with_no_data_objects_gives_an_empty_result_and_is_charged`
 (`research_api.rs`) and `only_the_envelope_fields_are_in_the_clear`
 (`platform_api::sealed`) pin the contract.
@@ -1100,8 +1105,9 @@ Rules, enforced by the capture tests:
    make (failed), and refused revokes, top-ups and
    budget reads of unknown, foreign and malformed grant ids, and sealed
    research queries refused (an unsupported version, an unknown key set, a
-   frame that does not open, a reused nonce), each an `auth.decision`
-   naming its reason, key release refusing a deployment's configuration
+   frame that does not open, a reused nonce, no enrolled key, a recipient
+   key other than the enrolled one, an enrollment record that does not
+   verify), each an `auth.decision` naming its reason, key release refusing a deployment's configuration
    (a digest the token does not carry, or a loosened control), each a
    `crypto.key_release` denial naming its reason, and a replayed stored
    response (`research.replay` "replayed", with no second `engine.query`).
@@ -1122,7 +1128,9 @@ cell values: `QueryError::Parquet` and `QueryError::Execution` hold a fixed
 stage, and planning and serialization failures hold nothing.
 `platform-api/tests/log_leak.rs` runs a research query at `RUST_LOG=trace`
 whose SQL literal and failing cell value are unique, and checks that
-neither reaches a log line, an audit record or the HTTP response.
+neither reaches a log line, an audit record or the HTTP response, including
+a sealed research query whose released cohort is that cell value: it opens
+only with the researcher's key.
 
 Readiness probes (`GET /readyz`) emit no events. They run every few
 seconds, touch no tenant data, and only list an empty control prefix and

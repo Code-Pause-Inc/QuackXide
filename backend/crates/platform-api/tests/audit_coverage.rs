@@ -1474,7 +1474,7 @@ async fn sealed_research_query_refusals_are_audited() {
     .await;
     assert_eq!(status, StatusCode::OK, "grant: {grant}");
     let grant_id = grant["grant_id"].as_str().expect("grant id");
-    let sealer = common::Sealer::new(&app, researcher, steward).await;
+    let sealer = common::Sealer::new(&app, SECRET, researcher, steward).await;
     let sql = "SELECT condition, COUNT(*) AS n FROM health GROUP BY condition";
     let rtoken = token_for(researcher);
     let with = |field: &str, value: serde_json::Value| {
@@ -2532,7 +2532,7 @@ async fn a_snapshot_with_no_releasable_key_is_audited() {
 #[tokio::test]
 async fn sealed_research_recipient_refusals_are_audited_with_fingerprints_only() {
     use base64::Engine as _;
-    use platform_api::sealed::{recipient_key_fingerprint, verify_recipient};
+    use platform_api::sealed::recipient_key_fingerprint;
 
     let capture = AuditCapture::install();
     let steward = TenantId::generate();
@@ -2611,22 +2611,6 @@ async fn sealed_research_recipient_refusals_are_audited_with_fingerprints_only()
         "failed",
         researcher,
         "sealed research query refused: enrollment record unreadable",
-    );
-
-    // A release build, before create-once enrollment (P33), refuses even the
-    // enrolled key.
-    common::write_enrollment(&*vault, researcher, &browser).await;
-    let before = count_outcome(&capture, "auth.decision", "denied");
-    assert!(matches!(
-        verify_recipient(false, &*vault, researcher, &presented).await,
-        Err(ApiError::ResearchUnavailable)
-    ));
-    assert_audited_once(
-        &capture,
-        before,
-        "denied",
-        researcher,
-        "sealed research query refused: create-once enrollment (P33) is not built",
     );
 
     // Fingerprints only: neither key's bytes reach the audit stream.

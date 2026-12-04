@@ -350,10 +350,11 @@ production release (details in `docs/PROJECT_SCOPE.md`):
   concurrent charges never pass a budget, and a restart loses nothing.
   GCS's conditional writes are checked by hand against a real bucket
   (`docs/TESTING.md`), and the identity and session stores follow in P63.
-* **Encrypted results** — results leave as JSON over TLS. The enclave's
-  seal to the researcher's enrolled key, its signature and the recipient-key
-  check are built (`platform_api::sealed`, ADR 0010) but not yet wired into
-  the sealed research route, which returns results as JSON.
+* **Encrypted results** — a sealed research query's result leaves sealed to
+  the researcher's enrolled key and signed by the enclave (ADR 0010), and
+  `enclave-check open-result` checks and opens it; the browser does not open
+  results yet (P56). The own-data endpoint (`POST /api/v1/query`) returns
+  JSON over TLS.
 * **Post-quantum cryptography** — target is X25519 + ML-KEM-768 and
   Ed25519 + ML-DSA-65. Backend tenant envelopes are X-Wing (`HPK2`); the
   browser is X25519 (`HPK1`, development only) and tokens are RS256.
