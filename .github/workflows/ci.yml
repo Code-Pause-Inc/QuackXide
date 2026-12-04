@@ -39,6 +39,11 @@ jobs:
   portability:
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      # Line tables keep test backtraces' file:line. Full debug info in
+      # platform-api's DataFusion-sized test binaries outgrows the arm64
+      # runner when GNU ld links them, and it shuts down mid-build.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     strategy:
       fail-fast: false
       matrix:

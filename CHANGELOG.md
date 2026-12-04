@@ -906,6 +906,10 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+* CI's test job on Linux ARM and macOS builds with line tables only
+  (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`). Full debug info in
+  `platform-api`'s DataFusion-sized test binaries outgrew the arm64 runner
+  while GNU ld linked them, and the runner shut down mid-build.
 * The grant paths act on what their own writes report (P62, #179):
   `BudgetLedger::open` says whether it inserted, `top_up` and
   `top_up_once` return the limit before them (`ToppedUp`), so the raise a
