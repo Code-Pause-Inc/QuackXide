@@ -121,7 +121,7 @@ arrow = "59"
 parquet = { version = "59", features = ["arrow"] }
 
 # ── query engine ─────────────────────────────────────────────────────────────
-datafusion = "55"                                                 # arrow/parquet 59 chosen to match
+datafusion = "56"                                                 # arrow/parquet 59 chosen to match
 
 # ── testing ─────────────────────────────────────────────────────────────────
 # Benchmarks only (docs/BENCHMARKS.md). No plotters or rayon; runs pass --noplot.
