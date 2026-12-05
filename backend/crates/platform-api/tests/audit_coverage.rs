@@ -2752,26 +2752,28 @@ async fn dataset_deletion_is_audited() {
         "deleted dataset=health manifests=1 objects=2",
     );
 
-    // Re-granted, the researcher still reads nothing: refused as without a
-    // grant, before the attestation gate and the charge.
+    // A deleted dataset takes no grant: a re-grant and an approval are
+    // refused and audited.
     let (status, _) = post(&app, "/api/v1/grants", &stoken, &grant_body(granted, 5)).await;
-    assert_eq!(status, StatusCode::OK);
-    let queries_before = count_kind(&capture, "engine.query");
-    let sql = "SELECT COUNT(*) AS n FROM health";
-    let body = format!(r#"{{"steward_tenant":"{steward}","connector":"health","sql":"{sql}"}}"#);
-    let (status, _) = post(&app, "/api/v1/research/query", &token_for(granted), &body).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_tenant_event(
         &capture,
-        "auth.decision",
+        "tenant.provisioned",
         "denied",
-        granted,
-        &format!("grant refused steward={steward} connector=health reason=dataset_deleted"),
+        steward,
+        &format!("grant refused researcher={granted} connector=health reason=dataset_deleted"),
     );
-    assert_eq!(
-        count_kind(&capture, "engine.query"),
-        queries_before,
-        "uncharged"
+    let approve = format!("/api/v1/research/requests/{request_id}/approve");
+    let (status, _) = post(&app, &approve, &stoken, "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_tenant_event(
+        &capture,
+        "research.catalog",
+        "denied",
+        steward,
+        &format!(
+            "approve refused request={request_id} researcher={pending} reason=dataset_deleted"
+        ),
     );
 
     // An upload to a deleted dataset's name is refused.
@@ -2909,6 +2911,111 @@ impl platform_tenancy::BudgetLedger for MarkDeletedAfterCharge {
     ) -> Result<Option<platform_tenancy::BudgetState>, platform_tenancy::TenancyError> {
         self.inner.state(grant_id).await
     }
+}
+
+/// A publish that raced a deletion, passing the "holds" check just before
+/// the marker was written, finds the marker once its listing is written:
+/// it withdraws the listing and the refusal is audited, naming it.
+#[tokio::test]
+async fn a_publish_racing_a_deletion_is_audited() {
+    let capture = AuditCapture::install();
+    let steward = TenantId::generate();
+    let vault = Arc::new(common::MarkerLandsAfterFirstRead::default());
+    let app = common::research_app_over(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        vault.clone(),
+        ResearchStores::in_memory(),
+        dev_attestation(),
+    )
+    .await;
+    vault.record_deletion_hidden_once(steward, "health").await;
+
+    let (status, _) = post(
+        &app,
+        "/api/v1/catalog",
+        &token_for(steward),
+        r#"{"connector":"health","title":"Cohorts","license_fee_cents":0,"compute_rate_cents":0}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(vault.revealed());
+    let tenant = steward.to_string();
+    let refused = capture
+        .events()
+        .into_iter()
+        .find(|e| {
+            e.audit_kind == "research.catalog"
+                && e.outcome == "denied"
+                && e.tenant_id == tenant
+                && e.detail.starts_with("publish refused listing=")
+        })
+        .expect("the refusal is audited");
+    assert!(
+        refused
+            .detail
+            .ends_with(" connector=health reason=dataset_deleted"),
+        "{}",
+        refused.detail
+    );
+}
+
+/// A grant the deletion did not revoke, such as one another instance made
+/// just as the deletion was recorded, still reads nothing: the query is
+/// refused as without a grant, audited, before the attestation gate and
+/// the charge.
+#[tokio::test]
+async fn a_query_through_a_grant_the_deletion_missed_is_audited() {
+    let capture = AuditCapture::install();
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let vault: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+    let app = common::research_app_over(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        vault.clone(),
+        ResearchStores::in_memory(),
+        dev_attestation(),
+    )
+    .await;
+    let (status, _) = post(
+        &app,
+        "/api/v1/grants",
+        &token_for(steward),
+        &grant_body(researcher, 5),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let slug = ConnectorSlug::new("health").expect("slug");
+    let _deletion = platform_connectors::snapshot::record_deletion(&*vault, steward, &slug)
+        .await
+        .expect("record deletion");
+
+    let queries_before = count_kind(&capture, "engine.query");
+    let sql = "SELECT COUNT(*) AS n FROM health";
+    let body = format!(r#"{{"steward_tenant":"{steward}","connector":"health","sql":"{sql}"}}"#);
+    let (status, _) = post(
+        &app,
+        "/api/v1/research/query",
+        &token_for(researcher),
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_tenant_event(
+        &capture,
+        "auth.decision",
+        "denied",
+        researcher,
+        &format!("grant refused steward={steward} connector=health reason=dataset_deleted"),
+    );
+    assert_eq!(
+        count_kind(&capture, "engine.query"),
+        queries_before,
+        "uncharged"
+    );
 }
 
 /// A charged research query whose dataset's deletion is recorded before it

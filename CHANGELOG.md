@@ -16,11 +16,15 @@ uses [Semantic Versioning](https://semver.org/).
   first. From the marker on, the steward no longer holds the dataset, a
   research query is refused as without a grant (403) before its charge and
   fails closed (502) after it, and syncs and uploads refuse it (an upload,
-  409 `dataset_deleted`). Budget entries are kept. A deletion that stops
+  409 `dataset_deleted`). Grants and approvals on it are refused (404,
+  an approval's retry included), and a publish that raced the deletion
+  withdraws its listing. Budget entries are kept. A deletion that stops
   partway is listed as unfinished in `GET /api/v1/datasets`
   (`unfinished_deletions`) and finished by the same request. The steward
-  console deletes a stored dataset after a confirming second click and
-  finishes an unfinished deletion.
+  console deletes a stored dataset after a confirming second click, warns
+  that a connector's dataset stops that connector syncing for the tenant,
+  and finishes an unfinished deletion. A development backend whose demo
+  dataset was deleted skips seeding it and still starts.
 
 * A durable catalog (P62, #179; ADR 0016). `VaultCatalogRegistry` keeps
   listings, with their data dictionaries, and access requests in the

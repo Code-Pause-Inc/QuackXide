@@ -302,7 +302,8 @@ impl ResearchService {
     /// an active grant if the grant already had a budget, and funds it
     /// otherwise. Nothing is added twice or dropped: whether the grant had a
     /// budget is what `open`'s own insert-if-absent write found, never an
-    /// earlier read. Approvals mint their grant in
+    /// earlier read. A dataset its steward deleted takes no grant (404,
+    /// audited). Approvals mint their grant in
     /// [`resolve_access_request`](Self::resolve_access_request).
     pub async fn grant(
         &self,
@@ -314,6 +315,17 @@ impl ResearchService {
         let _minting = self
             .lock_grant(steward, researcher, connector.as_str())
             .await;
+        if self.deleted(steward, connector).await? {
+            security_audit_event(
+                AuditKind::TenantProvisioned,
+                Some(steward),
+                "denied",
+                &format!(
+                    "grant refused researcher={researcher} connector={connector} reason=dataset_deleted"
+                ),
+            );
+            return Err(ApiError::NotFound);
+        }
         // Re-activate first: a failure after this changes no budget, so a
         // retry adds its own amount.
         let (grant, reactivated) = self
@@ -674,6 +686,18 @@ impl ResearchService {
 
     // ── Catalog and access requests ──
 
+    /// Whether `steward` deleted `dataset`
+    /// (`platform_connectors::snapshot::deletion_recorded`). A grant path
+    /// checks this under the grant's lock: a deletion records it before it
+    /// takes every grant lock, so a grant made before the check is revoked
+    /// by that deletion, and one after it is refused.
+    async fn deleted(&self, steward: TenantId, dataset: &ConnectorSlug) -> Result<bool, ApiError> {
+        Ok(
+            platform_connectors::snapshot::deletion_recorded(&*self.vault, steward, dataset)
+                .await?,
+        )
+    }
+
     /// Whether `owner` holds `dataset`: it has a committed snapshot
     /// (`platform_connectors::snapshot::holds`, the one definition).
     async fn holds(&self, owner: TenantId, dataset: &ConnectorSlug) -> Result<bool, ApiError> {
@@ -683,7 +707,9 @@ impl ResearchService {
     /// Publish or re-publish a catalog listing for one of the steward's
     /// datasets (upsert; the listing id is stable). A dataset the steward
     /// does not hold (no committed snapshot) is refused with 404 and a
-    /// `denied` event, so a listing never points at nothing. The listing's
+    /// `denied` event, so a listing never points at nothing. So is one whose
+    /// deletion is recorded while the listing is written: the listing is
+    /// withdrawn again. The listing's
     /// data dictionary names the dataset's SQL table, quoted where SQL needs
     /// it, beside the columns the request describes.
     pub async fn publish_listing(
@@ -727,6 +753,26 @@ impl ResearchService {
             .publish(steward, connector.as_str(), details)
             .await
             .map_err(|_| ApiError::Backend)?;
+        // A deletion writes its marker before it scans the listings, so a
+        // publish that passed `holds` just before the marker can land after
+        // the scan, on this instance or another. Checking the marker again
+        // after the write and withdrawing the listing closes that window.
+        if self.deleted(steward, connector).await? {
+            self.catalog
+                .unpublish(steward, &listing.listing_id)
+                .await
+                .map_err(|_| ApiError::Backend)?;
+            security_audit_event(
+                AuditKind::ResearchCatalog,
+                Some(steward),
+                "denied",
+                &format!(
+                    "publish refused listing={} connector={connector} reason=dataset_deleted",
+                    listing.listing_id
+                ),
+            );
+            return Err(ApiError::NotFound);
+        }
         security_audit_event(
             AuditKind::ResearchCatalog,
             Some(steward),
@@ -828,6 +874,9 @@ impl ResearchService {
     /// retry converges. A retry finishes the recorded decision: it adds the
     /// approved budget if the failed attempt did not, and a retry that names
     /// a different `query_budget` is refused (400) and audited as `denied`.
+    /// An approval of a request on a dataset its steward deleted, first or
+    /// retry, is refused under the grant's lock (audited, the same "not
+    /// found"), so it mints no grant.
     ///
     /// No approval undoes a revoke it did not see. A first approval
     /// re-activates a revoked grant only at the recorded generation
@@ -869,6 +918,19 @@ impl ResearchService {
         let _minting = self
             .lock_grant(steward, researcher, connector.as_str())
             .await;
+        // A deleted dataset takes no new grant: not a first decision, and not
+        // a retry whose first attempt failed before it made its grant.
+        if self.deleted(steward, &connector).await? {
+            security_audit_event(
+                AuditKind::ResearchCatalog,
+                Some(steward),
+                "denied",
+                &format!(
+                    "approve refused request={request_id} researcher={researcher} reason=dataset_deleted"
+                ),
+            );
+            return Err(ApiError::NotFound);
+        }
         // The generation the decision sees: the grant's, or 0 with no grant.
         let generation = self
             .grants

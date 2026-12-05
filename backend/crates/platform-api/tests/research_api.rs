@@ -3481,26 +3481,30 @@ async fn deleting_a_dataset_withdraws_every_access_and_deletes_its_snapshot() {
         "a deleted dataset is not held"
     );
 
-    // The spent unit stays spent, and a re-grant keeps it and reads nothing.
+    // The spent unit stays spent, and a re-grant is refused and changes
+    // nothing: a deleted dataset takes no grant.
     assert_eq!(budget_of(&app, steward, &grant_id).await["spent"], 1);
     assert_refused_as_unknown(&app, granted, steward).await;
-    let (status, regranted) = post(
-        &app,
-        "/api/v1/grants",
-        &token_for(steward),
-        &grant_body(granted, 5),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "re-grant: {regranted}");
-    assert_eq!(regranted["grant_id"], grant_id.as_str());
-    assert_eq!(regranted["budget"]["limit"], 105, "{regranted}");
-    assert_eq!(regranted["budget"]["spent"], 1, "{regranted}");
-    assert_refused_as_unknown(&app, granted, steward).await;
+    for researcher in [granted, TenantId::generate()] {
+        let (status, regranted) = post(
+            &app,
+            "/api/v1/grants",
+            &token_for(steward),
+            &grant_body(researcher, 5),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "re-grant: {regranted}");
+    }
+    let (_, grants) = call(&app, "GET", "/api/v1/grants", &token_for(steward), None).await;
+    let grants = grants["grants"].as_array().expect("grants");
+    assert_eq!(grants.len(), 2, "no grant made: {grants:?}");
+    assert!(grants.iter().all(|g| g["revoked"] == true), "{grants:?}");
+    let budget = budget_of(&app, steward, &grant_id).await;
     assert_eq!(
-        budget_of(&app, steward, &grant_id).await["spent"],
-        1,
-        "free"
+        (budget["limit"].as_u64(), budget["spent"].as_u64()),
+        (Some(100), Some(1))
     );
+    assert_refused_as_unknown(&app, granted, steward).await;
 
     // A repeat revokes both grants again and finds nothing to delete.
     let (status, body) = delete_dataset(&app, steward, "health").await;
@@ -3761,7 +3765,7 @@ impl VaultStore for DeletesFailAfter {
 }
 
 /// A deletion that a storage failure stops partway stays recorded: the
-/// dataset is never readable, even by a grant made after the failure,
+/// dataset is never readable and takes no new grant after the failure,
 /// whatever is left of it; the steward's listing shows it as unfinished;
 /// and the same request finishes it.
 #[tokio::test]
@@ -3797,7 +3801,7 @@ async fn a_deletion_stopped_by_a_storage_failure_is_never_readable_and_a_repeat_
             (Vec::new(), serde_json::json!(["health"])),
             "listed as unfinished after {allowed} deletes"
         );
-        // Not readable, not even under a grant made since.
+        // Not readable, and no new grant is made on it.
         assert_refused_as_unknown(&app, researcher, steward).await;
         let (status, _) = post(
             &app,
@@ -3806,7 +3810,7 @@ async fn a_deletion_stopped_by_a_storage_failure_is_never_readable_and_a_repeat_
             &grant_body(researcher, 1),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NOT_FOUND);
         assert_refused_as_unknown(&app, researcher, steward).await;
     }
 
@@ -3939,9 +3943,74 @@ async fn a_sync_after_deletion_does_not_restore_queryable_data() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["object_count"], 0, "nothing was restored: {body}");
     let (status, _) = post(&app, "/api/v1/grants", &token_for(steward), &grant).await;
-    assert_eq!(status, StatusCode::OK, "re-granted");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a deleted dataset takes no grant"
+    );
     let refused = count(researcher).await;
     let unknown = raw_research_query(&app, researcher, &steward.to_string(), "billing").await;
     assert_eq!(refused.0, StatusCode::FORBIDDEN, "{}", refused.2);
     assert_eq!(refused, unknown);
+}
+
+/// A publish that passed the "holds" check just before the dataset's
+/// deletion was recorded, and so can land after the deletion withdrew the
+/// listings, checks the marker again once its listing is written: it
+/// withdraws that listing and is refused as a dataset the steward does not
+/// hold, so no listing points at a deleted dataset.
+#[tokio::test]
+async fn a_publish_racing_a_deletion_leaves_no_listing() {
+    let steward = TenantId::generate();
+    let vault = Arc::new(common::MarkerLandsAfterFirstRead::default());
+    let app = common::research_app_over(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        vault.clone(),
+        ResearchStores::in_memory(),
+        dev_attestation(),
+    )
+    .await;
+    vault.record_deletion_hidden_once(steward, "health").await;
+
+    let (status, body) = post(&app, "/api/v1/catalog", &token_for(steward), PUBLISH_BODY).await;
+    assert!(
+        vault.revealed(),
+        "the publish read the marker before it wrote its listing"
+    );
+    assert_eq!(status, StatusCode::NOT_FOUND, "publish: {body}");
+    let researcher = TenantId::generate();
+    let (_, catalog) = call(&app, "GET", "/api/v1/catalog", &token_for(researcher), None).await;
+    assert_eq!(catalog["listings"], serde_json::json!([]), "{catalog}");
+}
+
+/// An approval whose first attempt failed before it made its grant leaves
+/// the request Approved with no grant, so the deletion has nothing to
+/// revoke. Its retry after the deletion is refused (404) and makes no
+/// grant, and a direct grant is refused the same way.
+#[tokio::test]
+async fn an_approval_retried_after_its_dataset_is_deleted_makes_no_grant() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let faults = Arc::new(RegistryFaults::default());
+    let app = durable_app(steward, faults.clone()).await;
+    let stoken = token_for(steward);
+    let request_id = pending_request(&app, steward, researcher).await;
+    let approve = format!("/api/v1/research/requests/{request_id}/approve");
+    faults.fail_writes(GRANT_RECORDS, 1);
+    let (status, _) = post(&app, &approve, &stoken, "{}").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+    let (status, body) = delete_dataset(&app, steward, "health").await;
+    assert_eq!(status, StatusCode::OK, "delete: {body}");
+    assert_eq!(body["grants_revoked"], 0, "{body}");
+
+    let (status, body) = post(&app, &approve, &stoken, "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "retry: {body}");
+    let (status, body) = post(&app, "/api/v1/grants", &stoken, &grant_body(researcher, 5)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "direct grant: {body}");
+    let (_, grants) = call(&app, "GET", "/api/v1/grants", &stoken, None).await;
+    assert_eq!(grants["grants"], serde_json::json!([]), "no grant made");
+    assert_refused_as_unknown(&app, researcher, steward).await;
 }

@@ -244,6 +244,8 @@ fn key_release_query_service(
 /// In simulated-TEE / dev mode (`TEE_ATTESTATION_REQUIRED=false`), optionally
 /// seal the synthetic QuickBooks fixture into the vault for `DEMO_TENANT_ID`
 /// using `DEMO_TENANT_PUBLIC_KEY_B64`.
+/// A demo dataset its steward deleted is not seeded again, and the backend
+/// still starts.
 async fn maybe_seed_demo_fixture(
     config: &PlatformConfig,
     vault: &Arc<dyn VaultStore>,
@@ -276,7 +278,16 @@ async fn maybe_seed_demo_fixture(
         tenant_public_key,
         source: Arc::new(platform_connectors::source::FixtureSource::quickbooks_demo()?),
     };
-    let report = pipeline.run_sync(&job).await?;
+    // A steward may delete the demo dataset; its name is final, so the seed
+    // is skipped and the backend still starts.
+    let report = match pipeline.run_sync(&job).await {
+        Ok(report) => report,
+        Err(platform_connectors::pipeline::PipelineError::DatasetDeleted) => {
+            tracing::warn!(%tenant, "demo dataset was deleted by its steward; not seeding it");
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
     tracing::info!(
         %tenant,
         objects_sealed = report.written.len(),
@@ -339,6 +350,35 @@ mod tests {
         assert_eq!(
             service.identity().binding().config_digest,
             platform_enclave::config::config_digest(|n| env.get(n).cloned())
+        );
+    }
+
+    /// Deleting the demo dataset does not stop the backend from starting: the
+    /// seed is skipped and nothing is written under the dataset.
+    #[tokio::test]
+    async fn a_deleted_demo_dataset_is_skipped_not_fatal() {
+        let vault: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+        let attestation: Arc<dyn platform_enclave::AttestationProvider> =
+            Arc::new(platform_enclave::DevAttestation::allow_insecure_dev());
+        let config = demo_config("development", platform_crypto::EnvelopeSuite::CURRENT);
+        let tenant: platform_core::TenantId =
+            "6f2c8a2e-1111-4222-8333-444455556666".parse().unwrap();
+        let slug = platform_core::ConnectorSlug::new("quickbooks").expect("slug");
+        let _deletion = platform_connectors::snapshot::record_deletion(&*vault, tenant, &slug)
+            .await
+            .expect("record deletion");
+
+        maybe_seed_demo_fixture(&config, &vault, &attestation)
+            .await
+            .expect("a deleted demo dataset is skipped");
+        assert!(
+            vault
+                .list(&platform_storage::TenantPaths::connector_prefix(
+                    tenant, &slug
+                ))
+                .await
+                .expect("list")
+                .is_empty()
         );
     }
 

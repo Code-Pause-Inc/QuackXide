@@ -1240,3 +1240,67 @@ impl Sealer {
         serde_json::to_string(&request).expect("json")
     }
 }
+
+/// An in-memory vault that hides a dataset-deletion marker from its first
+/// read: the deletion is recorded just after a publish checked that the
+/// steward holds the dataset, and before the publish writes its listing.
+pub struct MarkerLandsAfterFirstRead {
+    inner: ObjectStoreVault,
+    hidden: std::sync::atomic::AtomicBool,
+}
+
+impl Default for MarkerLandsAfterFirstRead {
+    fn default() -> Self {
+        Self {
+            inner: ObjectStoreVault::new_in_memory(),
+            hidden: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl MarkerLandsAfterFirstRead {
+    /// Records the deletion of `steward`'s `dataset`, hidden from the next
+    /// read of a deletion marker.
+    pub async fn record_deletion_hidden_once(&self, steward: TenantId, dataset: &str) {
+        let slug = ConnectorSlug::new(dataset).expect("slug");
+        let _deletion = platform_connectors::snapshot::record_deletion(&self.inner, steward, &slug)
+            .await
+            .expect("record deletion");
+        self.hidden.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a read has found the marker hidden since it was recorded.
+    pub fn revealed(&self) -> bool {
+        !self.hidden.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl VaultStore for MarkerLandsAfterFirstRead {
+    async fn put(&self, path: &VaultPath, bytes: Bytes) -> Result<(), StorageError> {
+        self.inner.put(path, bytes).await
+    }
+    async fn put_if_absent(&self, path: &VaultPath, bytes: Bytes) -> Result<(), StorageError> {
+        self.inner.put_if_absent(path, bytes).await
+    }
+    async fn get(&self, path: &VaultPath) -> Result<Bytes, StorageError> {
+        if path.as_str().contains("/dataset-deletions/")
+            && self.hidden.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StorageError::NotFound);
+        }
+        self.inner.get(path).await
+    }
+    async fn delete(&self, path: &VaultPath) -> Result<(), StorageError> {
+        self.inner.delete(path).await
+    }
+    async fn list(&self, prefix: &VaultPath) -> Result<Vec<VaultPath>, StorageError> {
+        self.inner.list(prefix).await
+    }
+    async fn list_entries(&self, prefix: &VaultPath) -> Result<Vec<VaultEntry>, StorageError> {
+        self.inner.list_entries(prefix).await
+    }
+    async fn usage(&self, prefix: &VaultPath) -> Result<StorageUsage, StorageError> {
+        self.inner.usage(prefix).await
+    }
+}
