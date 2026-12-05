@@ -74,13 +74,25 @@ fn development_with_demo_key(raw: &[u8]) -> anyhow::Result<startup::WorkerStartu
 }
 
 #[test]
-fn development_accepts_demo_keys_of_both_suites() {
+fn development_takes_only_a_hybrid_demo_key() {
     use platform_crypto::{EnvelopeSuite, TenantKeypair};
-    for suite in [EnvelopeSuite::Hpk1, EnvelopeSuite::Hpk2] {
-        let raw = TenantKeypair::generate(suite).public_key().to_raw();
-        let started = development_with_demo_key(&raw).expect("development boots");
-        assert_eq!(started.jobs[0].tenant_public_key.suite(), suite);
-    }
+    let raw = TenantKeypair::generate(EnvelopeSuite::Hpk2)
+        .public_key()
+        .to_raw();
+    let started = development_with_demo_key(&raw).expect("development boots");
+    assert_eq!(
+        started.jobs[0].tenant_public_key.suite(),
+        EnvelopeSuite::Hpk2
+    );
+
+    let raw = TenantKeypair::generate(EnvelopeSuite::Hpk1)
+        .public_key()
+        .to_raw();
+    let err = development_with_demo_key(&raw)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("DEMO_TENANT_PUBLIC_KEY_B64"), "{err}");
 }
 
 #[test]

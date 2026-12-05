@@ -299,9 +299,9 @@ pub struct UploadReport {
 /// attempt at the same version left. The first upload creates the dataset.
 /// A later one must carry a newer version and the schema already recorded.
 /// With a key `enrolled` for the tenant (its suite), the upload must be in
-/// that suite, which may differ from the previous snapshot's (a
-/// re-enrollment in another suite); with none, it must use the suite already
-/// recorded. The caller reads the enrollment and serializes the call with
+/// that suite, which may differ from the previous snapshot's (one stored in
+/// `HPK1` before any mode refused it); with none, it must use the suite
+/// already recorded. The caller reads the enrollment and serializes the call with
 /// the tenant's other uploads and enrollment changes, so the checks and the
 /// commit see one state.
 /// A version keeps the first record stored for it and commits once, so an

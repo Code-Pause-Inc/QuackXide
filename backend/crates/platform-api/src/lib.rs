@@ -1348,8 +1348,8 @@ async fn delete_object(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrollmentBody {
-    /// Base64 raw tenant HPKE public key: X-Wing (`HPK2`, 1216 bytes), or
-    /// X25519 (`HPK1`, 32 bytes) in development only.
+    /// Base64 raw tenant HPKE public key: X-Wing (`HPK2`, 1216 bytes). An
+    /// X25519 (`HPK1`, 32-byte) key is refused as its suite.
     pub hpke_public_key_b64: String,
 }
 
@@ -1416,9 +1416,8 @@ pub fn verify_enrollment_record(
 /// Enroll the tenant's HPKE public key. Enrollment is create-once: the
 /// first key wins, re-sending the same key is an idempotent success, and a
 /// different key is refused with 409 (only an explicit rotation replaces
-/// it). The one exception is the development-only P36 migration from an
-/// X25519 key to an X-Wing key. The key's length names its suite, the deployment's suite policy
-/// decides whether that suite is accepted, and every attempt is audited.
+/// it). The key's length names its suite, the suite policy decides whether
+/// that suite is accepted, and every attempt is audited.
 async fn put_enrollment(
     State(state): State<AppState>,
     Extension(AuthedTenant(tenant)): Extension<AuthedTenant>,
@@ -1437,7 +1436,7 @@ async fn put_enrollment(
         );
         return Err(ApiError::BadRequest("invalid base64 public key"));
     };
-    let policy = platform_crypto::SuitePolicy::for_env(state.config.env.is_production());
+    let policy = platform_crypto::SuitePolicy::PRODUCTION;
     let key = match platform_crypto::TenantPublicKey::from_raw(&raw, policy) {
         Ok(key) => key,
         Err(platform_crypto::CryptoError::SuiteRefused) => {
@@ -1504,35 +1503,6 @@ async fn put_enrollment(
                     );
                     Ok(StatusCode::NO_CONTENT)
                 }
-                // The P36 migration: a development-only X25519 key moves to
-                // X-Wing. Allowed only where X25519 is still accepted, so
-                // never in production, which refuses `HPK1` keys outright.
-                //
-                // Known race, development only: this reads the record and
-                // then writes it unconditionally. In one process the
-                // tenant's lock orders two devices migrating at once (the
-                // second finds the first's key and gets 409); on two
-                // instances both succeed and the last write wins.
-                // Production cannot reach this branch. A conditional write
-                // (`VaultStore::put_if_unchanged`) would close it if the
-                // migration outlives P36.
-                Ok(current)
-                    if current.suite == platform_crypto::EnvelopeSuite::Hpk1.name()
-                        && key.suite() == platform_crypto::EnvelopeSuite::Hpk2
-                        && policy.check(platform_crypto::EnvelopeSuite::Hpk1).is_ok() =>
-                {
-                    state.vault.put(&path, stored_again(&record)?).await?;
-                    security_audit_event(
-                        AuditKind::KeyEnrollment,
-                        Some(tenant),
-                        "ok",
-                        &format!(
-                            "migrated key from HPK1 to HPK2 key_id={key_id} previous={}",
-                            current.key_id
-                        ),
-                    );
-                    Ok(StatusCode::NO_CONTENT)
-                }
                 Ok(current) => {
                     denied(&format!(
                         "refused re-enrollment key_id={key_id} enrolled={}",
@@ -1560,12 +1530,6 @@ async fn put_enrollment(
     }
 }
 
-fn stored_again(record: &EnrollmentRecord) -> Result<Bytes, ApiError> {
-    serde_json::to_vec(record)
-        .map(Into::into)
-        .map_err(|_| ApiError::Backend)
-}
-
 /// Replace the enrolled key. Rotation needs a fresh second factor (P30);
 /// until that check exists it always refuses (fail closed), audited as its
 /// own outcome. Worker initialization never calls it.
@@ -1583,9 +1547,9 @@ async fn rotate_enrollment(
 
 /// The key enrolled for `tenant`, or `None` when none is. The record is read
 /// through [`verify_enrollment_record`], so a record enrollment would refuse
-/// (one written before create-once enrollment, say) is an internal fault
-/// (500), never "not enrolled". Enrollment checked the key under the
-/// deployment's suite policy when it wrote the record.
+/// (one written before create-once enrollment, or an `HPK1` key enrolled
+/// before development refused the suite) is an internal fault (500), never
+/// "not enrolled".
 pub(crate) async fn enrolled_key(
     vault: &dyn VaultStore,
     tenant: TenantId,
@@ -1595,13 +1559,13 @@ pub(crate) async fn enrolled_key(
         Err(StorageError::NotFound) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let dev = platform_crypto::SuitePolicy::DEVELOPMENT;
-    let record = verify_enrollment_record(&stored, dev).map_err(|_| ApiError::Internal)?;
+    let policy = platform_crypto::SuitePolicy::PRODUCTION;
+    let record = verify_enrollment_record(&stored, policy).map_err(|_| ApiError::Internal)?;
     // Verified above, so neither step fails.
     let raw = B64
         .decode(&record.hpke_public_key_b64)
         .map_err(|_| ApiError::Internal)?;
-    platform_crypto::TenantPublicKey::from_raw(&raw, dev)
+    platform_crypto::TenantPublicKey::from_raw(&raw, policy)
         .map(Some)
         .map_err(|_| ApiError::Internal)
 }
@@ -1638,40 +1602,36 @@ mod tests {
     #[test]
     fn enrollment_record_verification_fails_closed() {
         use platform_crypto::{EnvelopeSuite, SuitePolicy, TenantKeypair};
-        let dev = SuitePolicy::DEVELOPMENT;
+        let policy = SuitePolicy::PRODUCTION;
         let key = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
         let b64 = B64.encode(key.to_raw());
         let id = key.fingerprint();
         let hpk2 = EnvelopeSuite::Hpk2.name();
         let now = 1_763_000_000;
-        assert!(verify_enrollment_record(&record_json(&b64, &id, hpk2, now), dev).is_ok());
-        assert!(
-            verify_enrollment_record(&record_json(&b64, &id, hpk2, now), SuitePolicy::PRODUCTION)
-                .is_ok()
-        );
+        assert!(verify_enrollment_record(&record_json(&b64, &id, hpk2, now), policy).is_ok());
         let other = TenantKeypair::generate(EnvelopeSuite::Hpk2)
             .public_key()
             .fingerprint();
         assert_eq!(
-            verify_enrollment_record(&record_json(&b64, &other, hpk2, now), dev),
+            verify_enrollment_record(&record_json(&b64, &other, hpk2, now), policy),
             Err(EnrollmentError::KeyIdMismatch)
         );
         // The stored suite must be the key's own suite.
         for wrong in ["HPK9", EnvelopeSuite::Hpk1.name()] {
             assert_eq!(
-                verify_enrollment_record(&record_json(&b64, &id, wrong, now), dev),
+                verify_enrollment_record(&record_json(&b64, &id, wrong, now), policy),
                 Err(EnrollmentError::SuiteMismatch)
             );
         }
         assert_eq!(
-            verify_enrollment_record(&record_json("AAAA", &id, hpk2, now), dev),
+            verify_enrollment_record(&record_json("AAAA", &id, hpk2, now), policy),
             Err(EnrollmentError::InvalidPublicKey)
         );
         assert_eq!(
-            verify_enrollment_record(&record_json(&b64, &id, hpk2, 0), dev),
+            verify_enrollment_record(&record_json(&b64, &id, hpk2, 0), policy),
             Err(EnrollmentError::Malformed)
         );
-        // A development-only X25519 key is refused under the production policy.
+        // An X25519 key, enrolled before development refused it, is refused.
         let x25519 = TenantKeypair::generate(EnvelopeSuite::Hpk1).public_key();
         let x_record = record_json(
             &B64.encode(x25519.to_raw()),
@@ -1679,16 +1639,15 @@ mod tests {
             EnvelopeSuite::Hpk1.name(),
             now,
         );
-        assert!(verify_enrollment_record(&x_record, dev).is_ok());
         assert_eq!(
-            verify_enrollment_record(&x_record, SuitePolicy::PRODUCTION),
+            verify_enrollment_record(&x_record, policy),
             Err(EnrollmentError::SuiteRefused)
         );
         // A record written before create-once enrollment is refused.
         let legacy =
             serde_json::to_vec(&json!({"hpke_public_key_b64": b64, "suite": hpk2})).unwrap();
         assert_eq!(
-            verify_enrollment_record(&legacy, dev),
+            verify_enrollment_record(&legacy, policy),
             Err(EnrollmentError::Malformed)
         );
     }

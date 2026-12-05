@@ -157,6 +157,18 @@ fn open_checked(
         .decode(&request.envelope)
         .map_err(|_| does_not_open(()))?;
     let suite = EnvelopeSuite::of_envelope(&frame).map_err(|_| does_not_open(()))?;
+    if SuitePolicy::PRODUCTION.check(suite).is_err() {
+        security_audit_event(
+            AuditKind::SuiteRefused,
+            Some(researcher),
+            "denied",
+            "refused a sealed query frame of a suite no deployment accepts",
+        );
+        return Err((
+            "suite_refused",
+            ApiError::BadRequest("sealed query suite not accepted"),
+        ));
+    }
     let info = info::research_query(suite, &researcher.to_string(), &request.grant_id)
         .map_err(|_| does_not_open(()))?;
     let opened = identity
@@ -165,12 +177,27 @@ fn open_checked(
     let plaintext = SealedQueryPlaintext::parse(opened.expose()).map_err(malformed)?;
     let request_nonce = plaintext.request_nonce_bytes().map_err(malformed)?;
     // Only checked here: P55 keeps it, matches it to the enrolled key and
-    // seals the result to it. Either suite: the browser's key is HPK2, and
-    // development still enrolls HPK1 (ADR 0010 "Recipient key", "No downgrade").
-    plaintext
+    // seals the result to it. An `HPK1` key is refused as its suite (ADR 0010
+    // "Recipient key", "No downgrade").
+    match plaintext
         .recipient_key
-        .to_public_key(SuitePolicy::DEVELOPMENT)
-        .map_err(|_| malformed(ApiError::BadRequest("malformed recipient key")))?;
+        .to_public_key(SuitePolicy::PRODUCTION)
+    {
+        Ok(_) => {}
+        Err(CryptoError::SuiteRefused) => {
+            security_audit_event(
+                AuditKind::SuiteRefused,
+                Some(researcher),
+                "denied",
+                "refused a recipient key of a suite no deployment accepts",
+            );
+            return Err((
+                "recipient_suite_refused",
+                ApiError::BadRequest("recipient key suite not accepted"),
+            ));
+        }
+        Err(_) => return Err(malformed(ApiError::BadRequest("malformed recipient key"))),
+    }
     let steward = plaintext
         .steward_tenant
         .parse()
@@ -817,6 +844,53 @@ mod tests {
         }
 
         #[test]
+        fn an_hpk1_recipient_key_is_refused_as_its_suite() {
+            let capture = platform_telemetry::capture::AuditCapture::install();
+            let identity = EnclaveIdentity::generate();
+            let researcher = TenantId::generate();
+            let hpk1 = TenantKeypair::generate(EnvelopeSuite::Hpk1).public_key();
+            let mut body = plaintext(TenantId::generate());
+            body["recipient_key"] = json!(KeyWire::from_public_key(&hpk1));
+            let request = seal(&identity, researcher, GRANT, &body);
+            assert!(matches!(
+                open_sealed(&identity, researcher, &request),
+                Err(ApiError::BadRequest("recipient key suite not accepted"))
+            ));
+            assert!(
+                capture.contains("crypto.suite_refused", "denied"),
+                "{:?}",
+                capture.events()
+            );
+        }
+
+        #[test]
+        fn an_hpk1_frame_is_refused_as_its_suite() {
+            let capture = platform_telemetry::capture::AuditCapture::install();
+            let identity = EnclaveIdentity::generate();
+            let researcher = TenantId::generate();
+            let hpk1 = TenantKeypair::generate(EnvelopeSuite::Hpk1).public_key();
+            let frame = platform_crypto::hpke_seal_to_tenant(&hpk1, b"i", b"x").expect("seal");
+            let request = SealedQueryRequest {
+                envelope: URL_SAFE_NO_PAD.encode(frame),
+                ..seal(
+                    &identity,
+                    researcher,
+                    GRANT,
+                    &plaintext(TenantId::generate()),
+                )
+            };
+            assert!(matches!(
+                open_sealed(&identity, researcher, &request),
+                Err(ApiError::BadRequest("sealed query suite not accepted"))
+            ));
+            assert!(
+                capture.contains("crypto.suite_refused", "denied"),
+                "{:?}",
+                capture.events()
+            );
+        }
+
+        #[test]
         fn malformed_fields_are_refused() {
             let identity = EnclaveIdentity::generate();
             let researcher = TenantId::generate();
@@ -857,7 +931,8 @@ mod tests {
     fn the_recipient_fingerprint_layout_is_pinned() {
         // SHA-256("recipient-key-v1" ‖ "HPK1" ‖ [7; 32]), base64url,
         // computed independently of this code.
-        let key = TenantPublicKey::from_raw(&[7u8; 32], SuitePolicy::DEVELOPMENT).expect("key");
+        let key = TenantPublicKey::from_raw(&[7u8; 32], SuitePolicy::only(EnvelopeSuite::Hpk1))
+            .expect("key");
         assert_eq!(
             recipient_key_fingerprint(&key),
             "zUsitw3vqqA36QOhEF-0LIgPekLiEmtU4jopNucDBBo"

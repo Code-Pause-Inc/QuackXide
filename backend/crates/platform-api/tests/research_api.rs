@@ -22,7 +22,6 @@ use platform_api::research::{ResearchService, ResearchStores};
 use platform_api::{AppState, build_app};
 use platform_core::{ConnectorSlug, TenantId, ZkMode};
 
-use platform_config::PlatformConfig;
 use platform_crypto::{EnvelopeSuite, TenantKeypair};
 use platform_enclave::{AttestationProvider, DevAttestation};
 use platform_storage::{ObjectStoreVault, VaultStore};
@@ -190,16 +189,14 @@ async fn a_dataset_with_no_data_objects_gives_an_empty_result_and_is_charged() {
     assert_eq!(budget_of(&app, steward, grant_id).await["spent"], 1);
 }
 
-/// The steward uploads a cohort sealed in `suite` under `config`, and a
-/// granted researcher queries it.
-async fn researcher_queries_an_uploaded_dataset(suite: EnvelopeSuite, config: PlatformConfig) {
+#[tokio::test]
+async fn granted_researcher_queries_a_dataset_uploaded_through_the_route() {
     let steward = TenantId::generate();
     let researcher = TenantId::generate();
-    let keypair = TenantKeypair::generate(suite);
+    let keypair = TenantKeypair::generate(EnvelopeSuite::CURRENT);
     let key = keypair.public_key();
-    let app = common::upload_research_app_with_config(
+    let app = common::upload_research_app(
         SECRET,
-        config,
         vec![(steward, keypair)],
         Arc::new(platform_storage::ObjectStoreVault::new_in_memory()),
     );
@@ -241,17 +238,6 @@ async fn researcher_queries_an_uploaded_dataset(suite: EnvelopeSuite, config: Pl
     assert_eq!(rows[0]["condition"], "flu");
     assert_eq!(rows[0]["n"], 6);
     assert_eq!(body["budget_remaining"], 99);
-}
-
-#[tokio::test]
-async fn granted_researcher_queries_a_dataset_uploaded_through_the_route() {
-    researcher_queries_an_uploaded_dataset(EnvelopeSuite::CURRENT, common::default_config()).await;
-}
-
-/// Development still accepts `HPK1` uploads; production refuses them.
-#[tokio::test]
-async fn granted_researcher_queries_an_hpk1_dataset_uploaded_in_development() {
-    researcher_queries_an_uploaded_dataset(EnvelopeSuite::Hpk1, common::development_config()).await;
 }
 
 /// Key release is `HPK2`-only: an `HPK1` key registered for it would make

@@ -101,8 +101,8 @@ pub enum AuditKind {
     /// replayed, or a retry while it runs or after that response expired.
     /// Never charged, so never `engine.query`, which meters charged queries.
     ResearchReplay,
-    /// A key or envelope whose suite the deployment does not accept (for
-    /// example `HPK1` in production), or whose suite does not match the key.
+    /// A key or envelope of a refused suite (`HPK1`), or whose suite does
+    /// not match the key.
     SuiteRefused,
 }
 

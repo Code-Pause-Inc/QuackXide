@@ -356,8 +356,8 @@ production release (details in `docs/PROJECT_SCOPE.md`):
   the sealed research route, which returns results as JSON.
 * **Post-quantum cryptography** — target is X25519 + ML-KEM-768 and
   Ed25519 + ML-DSA-65. Tenant envelopes are X-Wing (`HPK2`) on the backend
-  and in the browser; development still accepts X25519 (`HPK1`), and tokens
-  are RS256.
+  and in the browser; no mode accepts X25519 (`HPK1`), and tokens are
+  RS256.
 
 ## Contributing
 
