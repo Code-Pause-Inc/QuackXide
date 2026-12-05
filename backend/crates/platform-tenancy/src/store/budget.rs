@@ -1,7 +1,8 @@
 //! [`BudgetLedger`] in the registry store.
 //!
 //! ```text
-//! control/registry/budgets/{grant}.json   limit, spent, applied top-up keys
+//! control/registry/budgets/{grant}.json           limit, spent, applied top-up keys
+//! control/registry/own-data-budgets/{id}.json      the same, for own-data queries (ADR 0018)
 //! ```
 //!
 //! One record per grant, and every change to it is one update-if-unchanged
@@ -27,6 +28,8 @@ use crate::{BudgetError, BudgetLedger, BudgetState, Opened, TenancyError, Topped
 /// instance over one bucket.
 pub struct VaultBudgetLedger {
     store: RegistryStore,
+    /// Where an entry is stored: grants' budgets or own-data budgets.
+    path: fn(RecordId) -> VaultPath,
 }
 
 /// A grant's stored budget entry.
@@ -73,23 +76,33 @@ impl StoredBudget {
     }
 }
 
-/// `grant_id` and its entry's path, if it is a record id: no entry is
-/// stored under anything else, so a charge naming one finds none.
-fn entry_path(grant_id: &str) -> Option<(RecordId, VaultPath)> {
-    let grant: RecordId = grant_id.parse().ok()?;
-    Some((grant, TenantPaths::registry_budget(grant)))
-}
-
 impl VaultBudgetLedger {
     pub(super) fn new(store: RegistryStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            path: TenantPaths::registry_budget,
+        }
+    }
+
+    pub(super) fn own_data(store: RegistryStore) -> Self {
+        Self {
+            store,
+            path: TenantPaths::registry_own_data_budget,
+        }
+    }
+
+    /// `grant_id` and its entry's path, if it is a record id: no entry is
+    /// stored under anything else, so a charge naming one finds none.
+    fn entry_path(&self, grant_id: &str) -> Option<(RecordId, VaultPath)> {
+        let grant: RecordId = grant_id.parse().ok()?;
+        Some((grant, (self.path)(grant)))
     }
 }
 
 #[async_trait]
 impl BudgetLedger for VaultBudgetLedger {
     async fn open(&self, grant_id: &str, limit: u64) -> Result<Opened, TenancyError> {
-        let Some((grant, path)) = entry_path(grant_id) else {
+        let Some((grant, path)) = self.entry_path(grant_id) else {
             return Err(unstorable("a budget entry for a grant id that is not a record id").into());
         };
         let entry = StoredBudget::new(grant, limit);
@@ -110,7 +123,7 @@ impl BudgetLedger for VaultBudgetLedger {
     }
 
     async fn charge(&self, grant_id: &str, cost: u64) -> Result<BudgetState, BudgetError> {
-        let Some((grant, path)) = entry_path(grant_id) else {
+        let Some((grant, path)) = self.entry_path(grant_id) else {
             return Err(BudgetError::UnknownGrant);
         };
         let charged = self
@@ -133,7 +146,7 @@ impl BudgetLedger for VaultBudgetLedger {
     }
 
     async fn top_up(&self, grant_id: &str, additional: u64) -> Result<ToppedUp, BudgetError> {
-        let Some((grant, path)) = entry_path(grant_id) else {
+        let Some((grant, path)) = self.entry_path(grant_id) else {
             return Err(BudgetError::UnknownGrant);
         };
         let topped = self
@@ -162,7 +175,7 @@ impl BudgetLedger for VaultBudgetLedger {
         key: &str,
         additional: u64,
     ) -> Result<ToppedUp, BudgetError> {
-        let Some((grant, path)) = entry_path(grant_id) else {
+        let Some((grant, path)) = self.entry_path(grant_id) else {
             return Err(unstorable("a budget entry for a grant id that is not a record id").into());
         };
         let topped = self
@@ -202,7 +215,7 @@ impl BudgetLedger for VaultBudgetLedger {
     }
 
     async fn state(&self, grant_id: &str) -> Result<Option<BudgetState>, TenancyError> {
-        let Some((grant, path)) = entry_path(grant_id) else {
+        let Some((grant, path)) = self.entry_path(grant_id) else {
             return Ok(None);
         };
         match self.store.read::<StoredBudget>(&path).await? {
@@ -216,6 +229,8 @@ impl BudgetLedger for VaultBudgetLedger {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use std::str::FromStr;
 
     use bytes::Bytes;
     use platform_storage::{ObjectStoreVault, VaultStore};
@@ -242,6 +257,44 @@ mod tests {
     async fn vault_budget_ledger_passes_the_conformance_checks() {
         let ledger = ledger_over(memory()).await;
         crate::conformance::budget_ledger_conformance(Arc::new(ledger)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn own_data_ledger_passes_the_conformance_checks() {
+        let store = RegistryStore::open(memory()).await.expect("open the store");
+        crate::conformance::budget_ledger_conformance(Arc::new(store.own_data_budgets())).await;
+    }
+
+    #[tokio::test]
+    async fn own_data_budgets_are_stored_apart_from_grants_budgets() {
+        let bucket = memory();
+        let store = RegistryStore::open(bucket.clone())
+            .await
+            .expect("open the store");
+        let (grants, own_data) = (store.budgets(), store.own_data_budgets());
+        let id = fresh();
+        own_data.open(&id, 5).await.expect("open");
+        own_data.charge(&id, 2).await.expect("charge");
+        assert_eq!(grants.state(&id).await.expect("state"), None);
+        grants.open(&id, 9).await.expect("open");
+        assert_eq!(
+            own_data
+                .state(&id)
+                .await
+                .expect("state")
+                .map(|s| (s.limit, s.spent)),
+            Some((5, 2))
+        );
+        let record = RecordId::from_str(&id).expect("id");
+        let stored = bucket
+            .get(&TenantPaths::registry_own_data_budget(record))
+            .await
+            .expect("the own-data entry");
+        assert!(
+            std::str::from_utf8(&stored)
+                .expect("utf-8")
+                .contains(r#""spent":2"#)
+        );
     }
 
     /// Two ledgers over one bucket, as two instances are, taking turns call
