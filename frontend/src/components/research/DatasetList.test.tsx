@@ -50,6 +50,22 @@ describe("DatasetList", () => {
     expect(cohorts.queryByText(/cannot be undone/)).not.toBeInTheDocument();
   });
 
+  it("says deleting a connector's dataset stops that connector syncing for good", async () => {
+    const user = userEvent.setup();
+    render(
+      <DatasetList datasets={[stored("quickbooks"), stored("upload_cohorts")]} onDelete={vi.fn()} />,
+    );
+
+    await user.click(row("quickbooks").getByRole("button", { name: "Delete quickbooks" }));
+    expect(row("quickbooks").getByText(/revokes every grant on it/)).toHaveTextContent(
+      "its name cannot be used again, so the quickbooks connector won't sync for this tenant again.",
+    );
+    await user.click(row("upload_cohorts").getByRole("button", { name: "Delete upload_cohorts" }));
+    expect(row("upload_cohorts").getByText(/revokes every grant on it/)).not.toHaveTextContent(
+      "connector",
+    );
+  });
+
   it("cancels a deletion without deleting anything", async () => {
     const user = userEvent.setup();
     const onDelete = vi.fn();

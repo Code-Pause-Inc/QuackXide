@@ -456,9 +456,10 @@ fn audit_deletion_failed(steward: TenantId, dataset: &ConnectorSlug, reason: &st
 /// In order, each step idempotent:
 ///
 /// 1. The deletion is recorded (`snapshot::record_deletion`). From then on
-///    the steward no longer holds the dataset, so it is not listed and
-///    cannot be published; no research query reads it, whatever grant it
-///    names; neither a sync nor an upload commits to it again, so its name
+///    the steward no longer holds the dataset, so it is not listed, and it
+///    cannot be published, granted or approved; no research query reads
+///    it, whatever grant it names; neither a sync nor an upload commits to
+///    it again, so its name
 ///    is not used again; and the steward's listing shows it as an
 ///    unfinished deletion until nothing is left under it.
 /// 2. Access is withdrawn: the listing unpublished, pending requests

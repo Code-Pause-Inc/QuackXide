@@ -3414,11 +3414,12 @@ async fn stored_under_health(vault: &dyn VaultStore, steward: TenantId) -> Vec<S
 
 /// Deleting a dataset withdraws its listing, denies the requests pending on
 /// it and revokes every grant on it, a revoked one again, before deleting
-/// its snapshot; its budget entries are kept, so a re-grant keeps the spend
-/// and still reads nothing; and a repeat, which finds nothing left to
-/// delete, answers 200 again.
+/// its snapshot; its budget entries are kept, and a re-grant is refused, as
+/// a publish is; and a repeat, which finds nothing left to delete, answers
+/// 200 again.
 #[tokio::test]
 async fn deleting_a_dataset_withdraws_every_access_and_deletes_its_snapshot() {
+    let capture = platform_telemetry::capture::AuditCapture::install();
     let steward = TenantId::generate();
     let (granted, pending, revoked) = (
         TenantId::generate(),
@@ -3481,26 +3482,37 @@ async fn deleting_a_dataset_withdraws_every_access_and_deletes_its_snapshot() {
         "a deleted dataset is not held"
     );
 
-    // The spent unit stays spent, and a re-grant keeps it and reads nothing.
+    // The spent unit stays spent, and a re-grant is refused and changes
+    // nothing.
     assert_eq!(budget_of(&app, steward, &grant_id).await["spent"], 1);
     assert_refused_as_unknown(&app, granted, steward).await;
-    let (status, regranted) = post(
+    let (status, refused) = post(
         &app,
         "/api/v1/grants",
         &token_for(steward),
         &grant_body(granted, 5),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "re-grant: {regranted}");
-    assert_eq!(regranted["grant_id"], grant_id.as_str());
-    assert_eq!(regranted["budget"]["limit"], 105, "{regranted}");
-    assert_eq!(regranted["budget"]["spent"], 1, "{regranted}");
-    assert_refused_as_unknown(&app, granted, steward).await;
-    assert_eq!(
-        budget_of(&app, steward, &grant_id).await["spent"],
-        1,
-        "free"
+    assert_eq!(status, StatusCode::NOT_FOUND, "re-grant: {refused}");
+    assert_event(
+        &capture,
+        "tenant.provisioned",
+        "denied",
+        &format!("grant refused researcher={granted} connector=health reason=dataset_deleted"),
     );
+    let budget = budget_of(&app, steward, &grant_id).await;
+    assert_eq!(budget["limit"], 100, "{budget}");
+    assert_eq!(budget["spent"], 1, "{budget}");
+    let (_, grants) = call(&app, "GET", "/api/v1/grants", &token_for(steward), None).await;
+    assert!(
+        grants["grants"]
+            .as_array()
+            .expect("grants")
+            .iter()
+            .all(|g| g["revoked"] == true),
+        "{grants}"
+    );
+    assert_refused_as_unknown(&app, granted, steward).await;
 
     // A repeat revokes both grants again and finds nothing to delete.
     let (status, body) = delete_dataset(&app, steward, "health").await;
@@ -3761,8 +3773,8 @@ impl VaultStore for DeletesFailAfter {
 }
 
 /// A deletion that a storage failure stops partway stays recorded: the
-/// dataset is never readable, even by a grant made after the failure,
-/// whatever is left of it; the steward's listing shows it as unfinished;
+/// dataset is never readable, whatever is left of it, and a grant after
+/// the failure is refused; the steward's listing shows it as unfinished;
 /// and the same request finishes it.
 #[tokio::test]
 async fn a_deletion_stopped_by_a_storage_failure_is_never_readable_and_a_repeat_finishes_it() {
@@ -3797,7 +3809,7 @@ async fn a_deletion_stopped_by_a_storage_failure_is_never_readable_and_a_repeat_
             (Vec::new(), serde_json::json!(["health"])),
             "listed as unfinished after {allowed} deletes"
         );
-        // Not readable, not even under a grant made since.
+        // Not readable, and not granted again.
         assert_refused_as_unknown(&app, researcher, steward).await;
         let (status, _) = post(
             &app,
@@ -3806,7 +3818,7 @@ async fn a_deletion_stopped_by_a_storage_failure_is_never_readable_and_a_repeat_
             &grant_body(researcher, 1),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NOT_FOUND);
         assert_refused_as_unknown(&app, researcher, steward).await;
     }
 
@@ -3861,10 +3873,348 @@ async fn a_deletion_stopped_before_its_revokes_is_never_readable_and_a_repeat_fi
     assert_refused_as_unknown(&app, researcher, steward).await;
 }
 
+/// An approval whose first attempt failed before it minted a grant, retried
+/// after the dataset was deleted, is refused and mints none: the deletion
+/// found no grant to revoke.
+#[tokio::test]
+async fn an_approval_retry_after_its_dataset_is_deleted_mints_no_grant() {
+    let capture = platform_telemetry::capture::AuditCapture::install();
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let stores = ResearchStores {
+        grants: Arc::new(TestRegistry {
+            fail_create_unless_revoked: armed(),
+            ..TestRegistry::default()
+        }),
+        ..ResearchStores::in_memory()
+    };
+    let app = research_app_with_stores(
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        stores,
+    )
+    .await;
+    let request_id = pending_request(&app, steward, researcher).await;
+    let approve = format!("/api/v1/research/requests/{request_id}/approve");
+    let (status, _) = post(&app, &approve, &token_for(steward), "{}").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "no grant was minted");
+
+    let (status, body) = delete_dataset(&app, steward, "health").await;
+    assert_eq!(status, StatusCode::OK, "delete: {body}");
+    assert_eq!(body, deleted(1, 0, 0, 1, 2));
+    let (status, _) = post(&app, &approve, &token_for(steward), "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_event(
+        &capture,
+        "research.catalog",
+        "denied",
+        &format!(
+            "approve refused request={request_id} researcher={researcher} reason=dataset_deleted"
+        ),
+    );
+    let (_, listed) = call(&app, "GET", "/api/v1/grants", &token_for(steward), None).await;
+    assert_eq!(listed["grants"], serde_json::json!([]), "{listed}");
+}
+
+/// An in-memory vault, except that the next `get` once armed is followed at
+/// once by the steward recording the deletion of its `health` dataset: a
+/// deletion, on another instance, that lands right after a publish or a
+/// grant path read the marker, and whose withdrawal ran before that path
+/// wrote, so it unpublished and revoked nothing of it.
+struct DeleteAfterNextGet {
+    inner: ObjectStoreVault,
+    steward: TenantId,
+    armed: AtomicBool,
+}
+
+#[async_trait]
+impl VaultStore for DeleteAfterNextGet {
+    async fn put(&self, path: &VaultPath, bytes: Bytes) -> Result<(), StorageError> {
+        self.inner.put(path, bytes).await
+    }
+    async fn put_if_absent(&self, path: &VaultPath, bytes: Bytes) -> Result<(), StorageError> {
+        self.inner.put_if_absent(path, bytes).await
+    }
+    async fn get(&self, path: &VaultPath) -> Result<Bytes, StorageError> {
+        let got = self.inner.get(path).await;
+        if fires(&self.armed) {
+            let slug = ConnectorSlug::new("health").expect("slug");
+            platform_connectors::snapshot::record_deletion(&self.inner, self.steward, &slug)
+                .await
+                .expect("recorded");
+        }
+        got
+    }
+    async fn delete(&self, path: &VaultPath) -> Result<(), StorageError> {
+        self.inner.delete(path).await
+    }
+    async fn list(&self, prefix: &VaultPath) -> Result<Vec<VaultPath>, StorageError> {
+        self.inner.list(prefix).await
+    }
+    async fn list_entries(&self, prefix: &VaultPath) -> Result<Vec<VaultEntry>, StorageError> {
+        self.inner.list_entries(prefix).await
+    }
+    async fn usage(&self, prefix: &VaultPath) -> Result<StorageUsage, StorageError> {
+        self.inner.usage(prefix).await
+    }
+}
+
+/// The research app over a [`DeleteAfterNextGet`] vault holding the
+/// steward's `health` dataset, with `grants` as its grant registry.
+async fn app_deleting_after_next_get(
+    steward: TenantId,
+    grants: Arc<TestRegistry>,
+) -> (Router, Arc<DeleteAfterNextGet>) {
+    let vault = Arc::new(DeleteAfterNextGet {
+        inner: ObjectStoreVault::new_in_memory(),
+        steward,
+        armed: AtomicBool::new(false),
+    });
+    let app = common::research_app_over(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        vault.clone(),
+        ResearchStores {
+            grants,
+            ..ResearchStores::in_memory()
+        },
+        dev_attestation(),
+    )
+    .await;
+    (app, vault)
+}
+
+/// Runs `path` with the [`DeleteAfterNextGet`] hook armed, and checks that
+/// the deletion landed during it.
+async fn overtaken_by_a_deletion<T>(
+    vault: &DeleteAfterNextGet,
+    path: impl std::future::Future<Output = T>,
+) -> T {
+    vault.armed.store(true, Ordering::SeqCst);
+    let answer = path.await;
+    assert!(
+        !vault.armed.load(Ordering::SeqCst),
+        "the deletion landed mid-path"
+    );
+    answer
+}
+
+/// The steward's only grant, which must be revoked, and its id.
+async fn only_grant_revoked(app: &Router, steward: TenantId) -> String {
+    let (_, listed) = call(app, "GET", "/api/v1/grants", &token_for(steward), None).await;
+    let grants = listed["grants"].as_array().expect("grants");
+    assert_eq!(grants.len(), 1, "{listed}");
+    assert_eq!(grants[0]["revoked"], true, "{listed}");
+    grants[0]["grant_id"].as_str().expect("id").to_owned()
+}
+
+/// A publish that a deletion on another instance overtakes, after the
+/// publish read the marker and before it wrote its listing, takes the
+/// listing back once it reads the marker again.
+#[tokio::test]
+async fn a_publish_overtaken_by_a_deletion_takes_its_listing_back() {
+    let capture = platform_telemetry::capture::AuditCapture::install();
+    let steward = TenantId::generate();
+    let (app, vault) = app_deleting_after_next_get(steward, Arc::default()).await;
+
+    let (status, body) = overtaken_by_a_deletion(
+        &vault,
+        post(&app, "/api/v1/catalog", &token_for(steward), PUBLISH_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (_, catalog) = call(&app, "GET", "/api/v1/catalog", &token_for(steward), None).await;
+    assert_eq!(catalog["listings"], serde_json::json!([]), "{catalog}");
+    let listing_id = published_listing_id(&capture);
+    assert_event(
+        &capture,
+        "research.catalog",
+        "ok",
+        &format!("unpublished listing={listing_id} connector=health reason=dataset_deleted"),
+    );
+}
+
+/// The id of the `health` listing a publish audited as written.
+fn published_listing_id(capture: &platform_telemetry::capture::AuditCapture) -> String {
+    capture
+        .events()
+        .iter()
+        .find_map(|e| {
+            e.detail
+                .strip_prefix("published listing=")?
+                .strip_suffix(" connector=health")
+                .map(str::to_owned)
+        })
+        .expect("the listing was written")
+}
+
+/// An in-memory vault whose gets fail, as an outage, once `allowed` of
+/// them have succeeded.
+struct GetsFailAfter {
+    inner: ObjectStoreVault,
+    allowed: std::sync::Mutex<usize>,
+}
+
+impl GetsFailAfter {
+    fn allow(&self, gets: usize) {
+        *self.allowed.lock().expect("allowed") = gets;
+    }
+}
+
+#[async_trait]
+impl VaultStore for GetsFailAfter {
+    async fn put(&self, path: &VaultPath, bytes: Bytes) -> Result<(), StorageError> {
+        self.inner.put(path, bytes).await
+    }
+    async fn put_if_absent(&self, path: &VaultPath, bytes: Bytes) -> Result<(), StorageError> {
+        self.inner.put_if_absent(path, bytes).await
+    }
+    async fn get(&self, path: &VaultPath) -> Result<Bytes, StorageError> {
+        {
+            let mut allowed = self.allowed.lock().expect("allowed");
+            *allowed = allowed.checked_sub(1).ok_or_else(common::outage)?;
+        }
+        self.inner.get(path).await
+    }
+    async fn delete(&self, path: &VaultPath) -> Result<(), StorageError> {
+        self.inner.delete(path).await
+    }
+    async fn list(&self, prefix: &VaultPath) -> Result<Vec<VaultPath>, StorageError> {
+        self.inner.list(prefix).await
+    }
+    async fn list_entries(&self, prefix: &VaultPath) -> Result<Vec<VaultEntry>, StorageError> {
+        self.inner.list_entries(prefix).await
+    }
+    async fn usage(&self, prefix: &VaultPath) -> Result<StorageUsage, StorageError> {
+        self.inner.usage(prefix).await
+    }
+}
+
+/// A publish whose second read of the deletion marker fails cannot rule a
+/// deletion out, so it takes its listing back (fail closed) and answers the
+/// storage error; once the store is back, the publish goes through.
+#[tokio::test]
+async fn a_publish_that_cannot_read_the_marker_again_takes_its_listing_back() {
+    let capture = platform_telemetry::capture::AuditCapture::install();
+    let steward = TenantId::generate();
+    let vault = Arc::new(GetsFailAfter {
+        inner: ObjectStoreVault::new_in_memory(),
+        allowed: std::sync::Mutex::new(usize::MAX),
+    });
+    let app = common::research_app_over(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        vault.clone(),
+        ResearchStores::in_memory(),
+        dev_attestation(),
+    )
+    .await;
+
+    // The first read, before the write, succeeds; the second fails.
+    vault.allow(1);
+    let (status, body) = post(&app, "/api/v1/catalog", &token_for(steward), PUBLISH_BODY).await;
+    vault.allow(usize::MAX);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "storage_unavailable");
+    let (_, catalog) = call(&app, "GET", "/api/v1/catalog", &token_for(steward), None).await;
+    assert_eq!(catalog["listings"], serde_json::json!([]), "{catalog}");
+    let listing_id = published_listing_id(&capture);
+    assert_event(
+        &capture,
+        "research.catalog",
+        "ok",
+        &format!("unpublished listing={listing_id} connector=health reason=storage"),
+    );
+    publish(&app, steward).await;
+}
+
+/// A direct grant that a deletion on another instance overtakes, after the
+/// grant read the marker and before it minted, revokes its grant once it
+/// reads the marker again, and is refused.
+#[tokio::test]
+async fn a_grant_overtaken_by_a_deletion_revokes_its_grant() {
+    let capture = platform_telemetry::capture::AuditCapture::install();
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let (app, vault) = app_deleting_after_next_get(steward, Arc::default()).await;
+
+    let (status, body) = overtaken_by_a_deletion(
+        &vault,
+        post(
+            &app,
+            "/api/v1/grants",
+            &token_for(steward),
+            &grant_body(researcher, 5),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let grant_id = only_grant_revoked(&app, steward).await;
+    assert_event(
+        &capture,
+        "tenant.provisioned",
+        "ok",
+        &format!("revoked grant={grant_id} connector=health reason=dataset_deleted"),
+    );
+    assert_event(
+        &capture,
+        "tenant.provisioned",
+        "denied",
+        &format!("grant refused researcher={researcher} connector=health reason=dataset_deleted"),
+    );
+    assert_refused_as_unknown(&app, researcher, steward).await;
+}
+
+/// An approval, first or retry, that a deletion on another instance
+/// overtakes after it read the marker revokes the grant it minted once it
+/// reads the marker again, and is refused. The retry's first attempt failed
+/// before it minted.
+#[tokio::test]
+async fn an_approval_overtaken_by_a_deletion_revokes_its_grant() {
+    let capture = platform_telemetry::capture::AuditCapture::install();
+    for retry in [false, true] {
+        let steward = TenantId::generate();
+        let researcher = TenantId::generate();
+        let grants = Arc::new(TestRegistry {
+            fail_create_unless_revoked: AtomicBool::new(retry),
+            ..TestRegistry::default()
+        });
+        let (app, vault) = app_deleting_after_next_get(steward, grants).await;
+        let request_id = pending_request(&app, steward, researcher).await;
+        let approve = format!("/api/v1/research/requests/{request_id}/approve");
+        if retry {
+            let (status, _) = post(&app, &approve, &token_for(steward), "{}").await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "no grant was minted");
+        }
+
+        let (status, body) =
+            overtaken_by_a_deletion(&vault, post(&app, &approve, &token_for(steward), "{}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "retry={retry}: {body}");
+        let grant_id = only_grant_revoked(&app, steward).await;
+        assert_event(
+            &capture,
+            "tenant.provisioned",
+            "ok",
+            &format!("revoked grant={grant_id} connector=health reason=dataset_deleted"),
+        );
+        let retry_note = if retry { " retry=true" } else { "" };
+        assert_event(
+            &capture,
+            "research.catalog",
+            "denied",
+            &format!(
+                "approve refused request={request_id} grant={grant_id}{retry_note} reason=dataset_deleted"
+            ),
+        );
+    }
+}
+
 /// After a connector dataset is deleted, its sync is refused, so it never
 /// restores data a query could read: the steward's own query finds nothing,
-/// and a researcher, even re-granted, gets the refusal of an unknown
-/// dataset.
+/// a re-grant is refused, and the researcher gets the refusal of an
+/// unknown dataset.
 #[tokio::test]
 async fn a_sync_after_deletion_does_not_restore_queryable_data() {
     let steward = TenantId::generate();
@@ -3939,7 +4289,7 @@ async fn a_sync_after_deletion_does_not_restore_queryable_data() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["object_count"], 0, "nothing was restored: {body}");
     let (status, _) = post(&app, "/api/v1/grants", &token_for(steward), &grant).await;
-    assert_eq!(status, StatusCode::OK, "re-granted");
+    assert_eq!(status, StatusCode::NOT_FOUND, "a re-grant is refused");
     let refused = count(researcher).await;
     let unknown = raw_research_query(&app, researcher, &steward.to_string(), "billing").await;
     assert_eq!(refused.0, StatusCode::FORBIDDEN, "{}", refused.2);

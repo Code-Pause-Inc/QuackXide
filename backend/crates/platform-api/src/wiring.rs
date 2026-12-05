@@ -243,7 +243,8 @@ fn key_release_query_service(
 
 /// In simulated-TEE / dev mode (`TEE_ATTESTATION_REQUIRED=false`), optionally
 /// seal the synthetic QuickBooks fixture into the vault for `DEMO_TENANT_ID`
-/// using `DEMO_TENANT_PUBLIC_KEY_B64`.
+/// using `DEMO_TENANT_PUBLIC_KEY_B64`. A demo dataset its steward deleted is
+/// not seeded again, and the backend starts without it.
 async fn maybe_seed_demo_fixture(
     config: &PlatformConfig,
     vault: &Arc<dyn VaultStore>,
@@ -276,7 +277,14 @@ async fn maybe_seed_demo_fixture(
         tenant_public_key,
         source: Arc::new(platform_connectors::source::FixtureSource::quickbooks_demo()?),
     };
-    let report = pipeline.run_sync(&job).await?;
+    let report = match pipeline.run_sync(&job).await {
+        Ok(report) => report,
+        Err(platform_connectors::pipeline::PipelineError::DatasetDeleted) => {
+            tracing::info!(%tenant, "demo dataset deleted by its steward; not seeding it");
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
     tracing::info!(
         %tenant,
         objects_sealed = report.written.len(),
@@ -363,5 +371,34 @@ mod tests {
                 .expect("list")
                 .is_empty()
         );
+    }
+
+    // A demo dataset its steward deleted is not seeded again, and the
+    // backend still starts: the seed answers `Ok` and writes nothing.
+    #[tokio::test]
+    async fn a_deleted_demo_dataset_is_not_seeded_and_the_backend_still_starts() {
+        let vault: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+        let attestation: Arc<dyn platform_enclave::AttestationProvider> =
+            Arc::new(platform_enclave::DevAttestation::allow_insecure_dev());
+        let config = demo_config("development", platform_crypto::EnvelopeSuite::CURRENT);
+        let tenant: platform_core::TenantId =
+            "6f2c8a2e-1111-4222-8333-444455556666".parse().unwrap();
+        let slug = platform_core::ConnectorSlug::new("quickbooks").expect("slug");
+        let dataset = platform_storage::TenantPaths::connector_prefix(tenant, &slug);
+        maybe_seed_demo_fixture(&config, &vault, &attestation)
+            .await
+            .expect("seeded");
+        assert!(!vault.list(&dataset).await.expect("list").is_empty());
+
+        platform_connectors::snapshot::record_deletion(&*vault, tenant, &slug)
+            .await
+            .expect("recorded")
+            .delete_stored(&*vault)
+            .await
+            .expect("deleted");
+        maybe_seed_demo_fixture(&config, &vault, &attestation)
+            .await
+            .expect("the backend starts");
+        assert!(vault.list(&dataset).await.expect("list").is_empty());
     }
 }

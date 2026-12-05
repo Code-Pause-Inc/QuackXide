@@ -66,10 +66,11 @@ key that opens the data.
    ciphertext: object ids and sizes, suite and upload time, and, for an
    upload, the row cap and schema it declares in plaintext.
    `DELETE /api/v1/datasets/{dataset}` deletes one: it records the
-   deletion, so from then on no research query reads it and nothing writes
-   it again, withdraws its listing, declines pending requests, revokes
-   every grant and deletes every snapshot; one that stops partway stays
-   recorded and is finished by the same request. Connector
+   deletion, so from then on no research query reads it, no grant or
+   listing is made for it and nothing writes it again, withdraws its
+   listing, declines pending requests, revokes every grant and deletes
+   every snapshot; one that stops partway stays recorded and is finished
+   by the same request. Connector
    pipelines sync external sources into attested enclave memory, shape
    them into Parquet, and seal them to the tenant's HPKE key before
    anything persists. Live connector sync is not in v1.0

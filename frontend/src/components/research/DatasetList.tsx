@@ -140,7 +140,10 @@ function DatasetRow({
       {confirmDelete && (
         <p className="mt-2 text-xs text-rose-600">
           Deleting withdraws its listing, declines pending requests, revokes every grant on it and
-          deletes its stored ciphertext. This cannot be undone, and its name cannot be used again.
+          deletes its stored ciphertext. This cannot be undone, and its name cannot be used again
+          {d.dataset.startsWith("upload_")
+            ? "."
+            : `, so the ${d.dataset} connector won't sync for this tenant again.`}
         </p>
       )}
     </li>

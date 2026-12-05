@@ -907,10 +907,11 @@ no one holds. The steps run in order, each idempotent:
 * **Recorded first.** The deletion's marker is written before anything
   else changes and is never removed (`snapshot::record_deletion`). From
   then on the steward no longer holds the dataset ("holds" checks the
-  marker), so it is not listed and cannot be published; a research query
-  on it is refused exactly as one without a grant (403 `grant_refused`),
-  checked right after the grant and again once the snapshot is resolved,
-  before the charge, so a re-grant reads nothing either; a research query
+  marker), so it is not listed, and a publish, a grant or an approval of
+  it is refused (404); a research query on it is refused exactly as one
+  without a grant (403 `grant_refused`), checked right after the grant
+  and again once the snapshot is resolved, before the charge, so no grant
+  reads it, whenever it was made; a research query
   already charged fails closed (502) when it resolves the snapshot it
   would read, which it does after the marker check, since the marker is
   written before any manifest is deleted, so it never answers with the
@@ -925,13 +926,17 @@ no one holds. The steps run in order, each idempotent:
   still pending on the dataset is denied, and every grant on it is
   revoked (`ResearchService::withdraw_dataset`), each revoke raising the
   grant's revocation generation, so no approval decided earlier
-  re-activates one. Budget entries are kept: spend stays monotonic, and a
-  re-grant of the same researcher keeps it (and still reads nothing). The
+  re-activates one. Budget entries are kept, so spend stays monotonic. The
   steps hold every grant lock, so a grant, approval or revoke in flight on
-  this instance lands before them, and an approval that starts after finds
-  the listing withdrawn. Across instances, an approval decided before the
-  withdrawal can still mint a grant after it; the marker refuses every
-  query that grant names, and repeating the deletion revokes it.
+  this instance lands before them. A publish takes no lock, and a grant
+  path's lock holds on its own instance only, so a publish, or a grant
+  path on another instance, that read no marker can still write after the
+  withdrawal read the listings or revoked the grants. Each reads the
+  marker again after its write. If it is there, the publish unpublishes
+  its listing and the grant path revokes its grant
+  (`ResearchService::revoke_if_deleted`), and either is refused (404). If
+  not, the write came before the withdrawal, which withdraws it, since the
+  marker is written before the withdrawal starts.
 * **Data deleted.** Every manifest goes first, oldest to newest, so the
   current snapshot is the last to leave the read path and no older one
   becomes current, then every other object under the dataset's prefix:

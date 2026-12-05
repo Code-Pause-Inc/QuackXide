@@ -10,9 +10,10 @@
 //!
 //! A steward publishes a listing for a dataset it holds (a connector's or an
 //! upload's, with a committed snapshot), opting it into discoverability. The
-//! service reads the vault only for that check, which reads the dataset's
-//! deletion marker, lists its manifests and opens nothing. Researchers
-//! browse the catalog and file
+//! service reads the vault only for that check and for the dataset's
+//! deletion marker, which a publish and every grant path read: it lists
+//! manifests, reads the marker and opens nothing. Researchers browse the
+//! catalog and file
 //! access requests. A direct grant, an approval and a revoke of one grant
 //! take that grant's lock (see `ResearchService::minting`), and every step
 //! acts on what its own write reports, so several instances keep the same
@@ -22,8 +23,10 @@
 //! did not see, and a retried approval never re-activates a revoked grant.
 //! Deleting a dataset withdraws all access to it, its listing, pending
 //! requests and grants, under every grant's lock
-//! (`ResearchService::withdraw_dataset`). Prices are integer cents in the
-//! configured currency.
+//! (`ResearchService::withdraw_dataset`), and none comes back: a publish
+//! and every grant path refuse a dataset whose deletion is recorded, and
+//! read the marker again after their write, which they undo if it is there.
+//! Prices are integer cents in the configured currency.
 //!
 //! A listing's data dictionary tells researchers how to query the dataset:
 //! its SQL table name, derived here from the slug, and the columns the
@@ -304,6 +307,12 @@ impl ResearchService {
     /// budget is what `open`'s own insert-if-absent write found, never an
     /// earlier read. Approvals mint their grant in
     /// [`resolve_access_request`](Self::resolve_access_request).
+    ///
+    /// A dataset whose deletion is recorded is refused with the 404 of
+    /// publishing it, audited as `denied`, before anything changes; a
+    /// deletion recorded while the grant is minted revokes it again
+    /// ([`revoke_if_deleted`](Self::revoke_if_deleted)) and is refused the
+    /// same way.
     pub async fn grant(
         &self,
         steward: TenantId,
@@ -314,11 +323,17 @@ impl ResearchService {
         let _minting = self
             .lock_grant(steward, researcher, connector.as_str())
             .await;
+        if self.deletion_recorded(steward, connector).await? {
+            return Err(refuse_deleted_grant(steward, researcher, connector));
+        }
         // Re-activate first: a failure after this changes no budget, so a
         // retry adds its own amount.
         let (grant, reactivated) = self
             .grant_or_reactivate(steward, researcher, connector)
             .await?;
+        if self.revoke_if_deleted(&grant).await? {
+            return Err(refuse_deleted_grant(steward, researcher, connector));
+        }
         let id = &grant.grant_id;
         let opened = self
             .budgets
@@ -551,12 +566,16 @@ impl ResearchService {
     /// listing, deny every access request still pending on it, then revoke
     /// every grant on it ([`GrantRegistry::revoke_all`]), which raises each
     /// grant's revocation generation, so no approval decided earlier
-    /// re-activates one. Budget entries are kept: spend stays monotonic, and
-    /// a later re-grant of the same researcher keeps it.
+    /// re-activates one. Budget entries are kept, so spend stays monotonic.
     ///
     /// Every grant's lock is held throughout, so a grant, approval or revoke
-    /// in flight on this instance lands before all of it, and an approval
-    /// that starts after finds the listing withdrawn. Each step is
+    /// in flight on this instance lands before all of it. The deletion is
+    /// recorded before this runs, and a publish or grant path, on any
+    /// instance, refuses a recorded deletion and reads the marker again
+    /// after its write: one that wrote after this read the listings or
+    /// revoked the grants finds the marker then and undoes its write
+    /// ([`publish_listing`](Self::publish_listing),
+    /// [`revoke_if_deleted`](Self::revoke_if_deleted)). Each step is
     /// idempotent, so a deletion that stopped partway runs them again.
     /// Audited: the listing and each request as `research.catalog`, and each
     /// revoked grant as `tenant.provisioned`, as every revoke is.
@@ -631,18 +650,51 @@ impl ResearchService {
             .await
             .map_err(|_| ApiError::Backend)?;
         for grant in &revoked {
-            security_audit_event(
-                AuditKind::TenantProvisioned,
-                Some(steward),
-                "ok",
-                &format!(
-                    "revoked grant={} connector={connector} reason=dataset_deleted",
-                    grant.grant_id
-                ),
-            );
+            audit_deletion_revoke(grant);
         }
         withdrawal.grants = revoked.len();
         Ok(withdrawal)
+    }
+
+    /// Whether `steward`'s deletion of `dataset` is recorded
+    /// (`platform_connectors::snapshot::deletion_recorded`). A storage
+    /// failure is an error, never `false`.
+    async fn deletion_recorded(
+        &self,
+        steward: TenantId,
+        dataset: &ConnectorSlug,
+    ) -> Result<bool, ApiError> {
+        Ok(
+            platform_connectors::snapshot::deletion_recorded(&*self.vault, steward, dataset)
+                .await?,
+        )
+    }
+
+    /// Read the deletion marker of `grant`'s dataset again, now that a grant
+    /// path has minted or re-activated `grant`. The path checked it first,
+    /// under the grant's lock, which keeps a deletion on this instance out;
+    /// one on another instance can record its deletion and revoke the
+    /// dataset's grants after that check and before this grant was active.
+    /// Its marker is written before those revokes, so a read that finds no
+    /// marker comes before them, and they revoke this grant. A read that
+    /// finds one revokes the grant here, audited as the withdrawal's revokes
+    /// are, and `true` tells the path to refuse. A failed read is the path's
+    /// failure, like a failed funding, and the grant is left as minted.
+    async fn revoke_if_deleted(&self, grant: &DatasetGrant) -> Result<bool, ApiError> {
+        let steward = grant.steward_tenant;
+        let connector = ConnectorSlug::new(&grant.connector).map_err(|_| ApiError::Backend)?;
+        if !self.deletion_recorded(steward, &connector).await? {
+            return Ok(false);
+        }
+        let revoked = self
+            .grants
+            .revoke(steward, &grant.grant_id)
+            .await
+            .map_err(|_| ApiError::Backend)?
+            // This steward's grant, whose steward never changes.
+            .ok_or(ApiError::Backend)?;
+        audit_deletion_revoke(&revoked);
+        Ok(true)
     }
 
     // ── For `ConnectorQueryService::research_query` ──
@@ -682,10 +734,19 @@ impl ResearchService {
 
     /// Publish or re-publish a catalog listing for one of the steward's
     /// datasets (upsert; the listing id is stable). A dataset the steward
-    /// does not hold (no committed snapshot) is refused with 404 and a
-    /// `denied` event, so a listing never points at nothing. The listing's
-    /// data dictionary names the dataset's SQL table, quoted where SQL needs
-    /// it, beside the columns the request describes.
+    /// does not hold (no committed snapshot, or a recorded deletion) is
+    /// refused with 404 and a `denied` event, so a listing never points at
+    /// nothing. The listing's data dictionary names the dataset's SQL table,
+    /// quoted where SQL needs it, beside the columns the request describes.
+    ///
+    /// A publish takes no lock, so a deletion, on any instance, can record
+    /// its marker and withdraw the dataset's listings after the check and
+    /// before this listing is written. The marker is read again after the
+    /// write: since it is written before the withdrawal reads the listings,
+    /// a read that finds none comes before that, which then unpublishes
+    /// this listing. A read that finds one, or fails, takes the listing back
+    /// here (fail closed), audited as `unpublished`, and the publish is
+    /// refused: 404 for the deletion, the storage error for the failure.
     pub async fn publish_listing(
         &self,
         steward: TenantId,
@@ -736,7 +797,30 @@ impl ResearchService {
                 listing.listing_id
             ),
         );
-        serde_json::to_value(&listing).map_err(|_| ApiError::Backend)
+        let recheck = self.deletion_recorded(steward, connector).await;
+        if let Ok(false) = recheck {
+            return serde_json::to_value(&listing).map_err(|_| ApiError::Backend);
+        }
+        let reason = if recheck.is_ok() {
+            "dataset_deleted"
+        } else {
+            "storage"
+        };
+        self.catalog
+            .unpublish(steward, &listing.listing_id)
+            .await
+            .map_err(|_| ApiError::Backend)?;
+        security_audit_event(
+            AuditKind::ResearchCatalog,
+            Some(steward),
+            "ok",
+            &format!(
+                "unpublished listing={} connector={connector} reason={reason}",
+                listing.listing_id
+            ),
+        );
+        recheck?;
+        Err(ApiError::NotFound)
     }
 
     /// Withdraw a listing. Steward-only; everyone else sees "not found".
@@ -844,6 +928,11 @@ impl ResearchService {
     /// `denied` and answered with the same "not found"; a retry is audited
     /// with `retry=true`.
     ///
+    /// An approval, first or retry, of a request on a dataset whose deletion
+    /// is recorded is refused the same way before anything changes, and a
+    /// deletion recorded while it mints the grant revokes that grant again
+    /// ([`revoke_if_deleted`](Self::revoke_if_deleted)) and refuses it.
+    ///
     /// Denial acts only on a Pending request and only records the outcome.
     /// Denied is terminal and an Approved request cannot be denied (the
     /// refusal is audited), so no grant is ever minted for a Pending or
@@ -869,6 +958,17 @@ impl ResearchService {
         let _minting = self
             .lock_grant(steward, researcher, connector.as_str())
             .await;
+        if self.deletion_recorded(steward, &connector).await? {
+            security_audit_event(
+                AuditKind::ResearchCatalog,
+                Some(steward),
+                "denied",
+                &format!(
+                    "approve refused request={request_id} researcher={researcher} reason=dataset_deleted"
+                ),
+            );
+            return Err(ApiError::NotFound);
+        }
         // The generation the decision sees: the grant's, or 0 with no grant.
         let generation = self
             .grants
@@ -1056,6 +1156,15 @@ impl ResearchService {
                 None => return Err(ApiError::Backend),
             },
         };
+        if self.revoke_if_deleted(&grant).await? {
+            return Err(refuse_approval(
+                steward,
+                request,
+                &grant,
+                "",
+                "dataset_deleted",
+            ));
+        }
         self.fund_approval(&grant, query_budget, &request.request_id)
             .await
     }
@@ -1090,9 +1199,12 @@ impl ResearchService {
                 (grant, "revoked_since")
             }
             GrantOutcome::Active(grant) => {
-                return self
-                    .fund_approval(&grant, query_budget, &request.request_id)
-                    .await;
+                if !self.revoke_if_deleted(&grant).await? {
+                    return self
+                        .fund_approval(&grant, query_budget, &request.request_id)
+                        .await;
+                }
+                (grant, "dataset_deleted")
             }
         };
         Err(refuse_approval(
@@ -1124,6 +1236,37 @@ fn refuse_approval(
         ),
     );
     ApiError::NotFound
+}
+
+/// Audit a direct grant refused because its dataset's deletion is recorded,
+/// and return the 404 its caller gets, as for publishing that dataset.
+fn refuse_deleted_grant(
+    steward: TenantId,
+    researcher: TenantId,
+    connector: &ConnectorSlug,
+) -> ApiError {
+    security_audit_event(
+        AuditKind::TenantProvisioned,
+        Some(steward),
+        "denied",
+        &format!(
+            "grant refused researcher={researcher} connector={connector} reason=dataset_deleted"
+        ),
+    );
+    ApiError::NotFound
+}
+
+/// Audit a grant revoked because its dataset was deleted.
+fn audit_deletion_revoke(grant: &DatasetGrant) {
+    security_audit_event(
+        AuditKind::TenantProvisioned,
+        Some(grant.steward_tenant),
+        "ok",
+        &format!(
+            "revoked grant={} connector={} reason=dataset_deleted",
+            grant.grant_id, grant.connector
+        ),
+    );
 }
 
 /// Audit a revoked grant re-activated by a grant path: usable from now,
