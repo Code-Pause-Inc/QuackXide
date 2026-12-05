@@ -399,8 +399,10 @@ OAuth2 ──────────▶ fetch → normalize → Arrow/Parquet (
 ### 4. Query (zero-trust analytics)
 
 ```
-POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none within the wait ⇒ 503)
-   (JWT tenant)        (gate_execution)       ── from here within the time limit (⇒ 503; ZK: 422) ──
+POST /api/v1/query ──▶ attestation gate ──▶ ZK: own-data budget charge (spent ⇒ 429; ledger down ⇒ 502)
+   (JWT tenant)        (gate_execution)       │
+                                              plaintext slot (none within the wait ⇒ 503)
+                                              ── from here within the time limit (⇒ 503; ZK: 422) ──
                                               newest committed snapshot
                                               tenants/{t}/connectors/{slug}/manifests/*
                                               its record (no record ⇒ 502)
@@ -545,13 +547,23 @@ POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none wit
   a reason (see "Refusals" under "HTTP edge"); results report
   `suppressed_rows`. A ZK scope without a threshold, or with `k = 0` or
   `p = 0`, refuses every query.
-* **What the ZK gate does not bound.** On own-data queries it stops a
-  single query from returning rows, and nothing more. `POST /api/v1/query`
-  has no query budget, so anyone holding the tenant's access token can run
-  overlapping aggregates without limit and rebuild suppressed cohorts by
-  differencing. Only research queries are budget-bounded (`BudgetLedger`,
-  below). A per-tenant, per-dataset budget for this route is planned, with
-  its own ADR.
+* **What the ZK gate does not bound, and the budget does.** On own-data
+  queries the gate stops a single query from returning rows, and nothing
+  more. Differencing across queries is bounded by a budget per tenant and
+  dataset (ADR 0018): in ZK mode, each `POST /api/v1/query` spends one
+  unit after the attestation gate and before key release, every refusal or
+  failure from then on included, and nothing is refunded. A budget opens
+  at `OWN_DATA_QUERY_BUDGET` on its dataset's first query, in a
+  `BudgetLedger` of its own (the registry store's
+  `control/registry/own-data-budgets/`, under an id derived from the
+  tenant and slug, so it never meets a grant's budget). Only the operator
+  raises it: `POST /admin/tenants/{tenant_id}/connectors/{slug}/query-budget`
+  with `{"additional": n}`, behind the admin claim. An exhausted budget is
+  429 `own_data_budget_exhausted`; a ledger that does not answer is 502,
+  never exhaustion. Only `dev` builds fall back to an in-memory ledger; a
+  release build's query service that is not given one refuses ZK
+  own-data queries with 503 `query_unavailable`. With ZK mode off, which
+  production refuses, nothing is charged.
 * **Key-release trust boundary.** The server cannot decrypt tenant data on
   its own (envelopes are sealed to a private key it does not hold at rest).
   In a `dev` build, when `KEY_RELEASE_URL` is configured,
@@ -583,8 +595,10 @@ guarantee for that deployment.
 
 **Own-data results.** `POST /api/v1/query` answers with `rows`,
 `row_count`, `suppressed_rows` (0 when ZK mode is off), `object_count`,
-`zk_mode` and `tee_platform`, as JSON and unsealed (ADR 0010), including
-the same empty answer for a dataset with no data objects. The research
+`zk_mode` and `tee_platform`, and in ZK mode `budget_remaining`, the
+dataset's own-data units left after this query's charge, as JSON and
+unsealed (ADR 0010), including the same empty answer for a dataset with
+no data objects. The research
 result contract (see "Research results" below) does not cover it;
 `an_own_data_result_has_exactly_its_documented_fields` (`query_api.rs`)
 pins this shape.
@@ -1053,9 +1067,10 @@ record per security-relevant action, `target: SECURITY_AUDIT_EVENT`, fields
 | `tenant.provisioned` | Provisioning, suspension, connector toggles; research grants created, re-activated, refused and revoked, and refused revokes |
 | `data.access` | Every vault read, write, delete, and list — including misses; each steward upload's stored object, commit, pruned or unprunable superseded snapshot, pruned leftover objects at the committed version, and refusal |
 | `connector.sync` | Each sealed dataset flush, snapshot commit, and pruned or unprunable superseded snapshot |
-| `engine.query` | Every confidential query that passes the attestation gate (a research query also its charge), with metering fields: "ok"; "denied" for a refusal, with its reason class `reason=plan`, `count_column`, `threshold_configuration`, `execution` (SQL that does not plan or fails while it runs) or `resource` (a resource limit also names it, `limit=<name>`); and "failed" for a failure (5xx), before or in the engine. Never the SQL, and never the finer reason the caller is told, which would tell the operator about a sealed query's SQL. Every charged research query is one record |
+| `engine.query` | Every confidential query that passes the attestation gate (a research query, and an own-data query in ZK mode, also its charge), with metering fields: "ok"; "denied" for a refusal, with its reason class `reason=plan`, `count_column`, `threshold_configuration`, `execution` (SQL that does not plan or fails while it runs) or `resource` (a resource limit also names it, `limit=<name>`); and "failed" for a failure (5xx), before or in the engine. Never the SQL, and never the finer reason the caller is told, which would tell the operator about a sealed query's SQL. Every charged research query is one record |
 | `auth.decision` | Every rejected token, admin denial, signature rejection, and research query without an active grant |
 | `research.budget` | Budget top-ups, exhaustion refusals, refused top-ups and budget reads, and a research query's charge that the ledger could not make ("failed") |
+| `own_data.budget` | Own-data query budgets (ADR 0018), under the tenant they belong to: exhaustion refusals ("denied"), the operator's top-ups ("ok"), and a charge or top-up the ledger could not make ("failed") |
 | `research.catalog` | Listing and access-request lifecycle, including a refused publish |
 | `research.replay` | A sealed research query's envelope sent again: its stored response ("replayed") or a retry while it runs or after that response expired ("retry"). Never charged, so never `engine.query` |
 | `crypto.suite_refused` | A key or envelope of a suite the deployment refuses (`HPK1` in production), or an envelope, upload or snapshot record whose suite does not match its key |

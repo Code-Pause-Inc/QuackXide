@@ -32,7 +32,12 @@ use platform_storage::{
 };
 use quackxide_engine::{EngineSettings, QueryLimits};
 
-use common::{app_state, bearer, dev_attestation, post_query, send, synced_vault};
+use platform_tenancy::{BudgetLedger, InMemoryBudgetLedger, own_data_budget_id};
+
+use common::{
+    RegistryOutage, admin_token, app_state, bearer, dev_attestation, post, post_query, send,
+    synced_vault,
+};
 
 const SECRET: &str = "query-itest-secret";
 
@@ -128,6 +133,7 @@ async fn an_own_data_result_has_exactly_its_documented_fields() {
             "object_count": 1,
             "zk_mode": true,
             "tee_platform": "development",
+            "budget_remaining": 999,
         })
     );
 }
@@ -1890,4 +1896,256 @@ async fn grant_routes_without_research_config_report_research_unavailable() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(body["error"], "research access not configured");
     assert_eq!(body["code"], "research_unavailable");
+}
+
+// ── Own-data query budget (ADR 0018) ──
+
+const OWN_COUNT: &str =
+    r#"{"connector":"quickbooks","sql":"SELECT COUNT(*) AS n FROM quickbooks"}"#;
+
+/// As [`app_with_sealed_quickbooks`], with own-data budgets in `ledger`
+/// starting at `limit`. A `strict` gate requires attestation and gets none.
+async fn app_with_own_data_budget(
+    tenant: TenantId,
+    zk: ZkMode,
+    ledger: Arc<dyn BudgetLedger>,
+    limit: u64,
+    strict: bool,
+) -> Router {
+    let attestation: Arc<dyn AttestationProvider> = match strict {
+        true => Arc::new(DevAttestation::strict()),
+        false => dev_attestation(),
+    };
+    let keypair = TenantKeypair::generate(EnvelopeSuite::CURRENT);
+    let vault = synced_vault(tenant, &keypair, 1).await;
+    let service = ConnectorQueryService::new(
+        vault.clone(),
+        Arc::new(DevKeyProvider::new(tenant, keypair)),
+        attestation,
+        EngineSettings {
+            zk,
+            max_concurrent_queries: 4,
+            limits: QueryLimits::default(),
+        },
+        strict,
+    )
+    .with_min_cohort(MIN_COHORT)
+    .with_own_data_budget(ledger, limit);
+    build_app(AppState {
+        query: Some(Arc::new(service)),
+        ..app_state(SECRET, vault)
+    })
+}
+
+async fn standing(ledger: &dyn BudgetLedger, tenant: TenantId, slug: &str) -> Option<(u64, u64)> {
+    let id = own_data_budget_id(tenant, &ConnectorSlug::new(slug).expect("slug"));
+    ledger
+        .state(&id)
+        .await
+        .expect("state")
+        .map(|s| (s.limit, s.spent))
+}
+
+#[tokio::test]
+async fn own_data_queries_spend_their_budget_and_are_then_refused() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 2, false).await;
+    let token = token_for(tenant);
+    for remaining in [1, 0] {
+        let (status, body) = post_query(&app, Some(&token), OWN_COUNT).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["budget_remaining"], remaining);
+    }
+    let (status, body) = post_query(&app, Some(&token), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
+    assert_eq!(body["code"], "own_data_budget_exhausted");
+    assert_eq!(
+        standing(ledger.as_ref(), tenant, "quickbooks").await,
+        Some((2, 2)),
+        "a refusal spends nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_own_data_query_still_costs_its_unit() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 5, false).await;
+    let token = token_for(tenant);
+    let (status, _) = post_query(
+        &app,
+        Some(&token),
+        r#"{"connector":"quickbooks","sql":"SELECT id, total FROM quickbooks"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, body) = post_query(&app, Some(&token), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["budget_remaining"], 3);
+}
+
+#[tokio::test]
+async fn own_data_budgets_are_per_tenant_and_dataset() {
+    let tenant = TenantId::generate();
+    let other = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 1, false).await;
+    let (status, _) = post_query(&app, Some(&token_for(tenant)), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_query(&app, Some(&token_for(tenant)), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Another dataset of the same tenant, and the same dataset name of
+    // another tenant, each have a budget of their own. Neither holds data.
+    let stripe = r#"{"connector":"stripe","sql":"SELECT COUNT(*) AS n FROM stripe"}"#;
+    let (status, body) = post_query(&app, Some(&token_for(tenant)), stripe).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        (
+            body["object_count"].clone(),
+            body["budget_remaining"].clone()
+        ),
+        (0.into(), 0.into())
+    );
+    let (status, body) = post_query(&app, Some(&token_for(other)), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["budget_remaining"], 0);
+    assert_eq!(
+        standing(ledger.as_ref(), tenant, "stripe").await,
+        Some((1, 1))
+    );
+    assert_eq!(
+        standing(ledger.as_ref(), other, "quickbooks").await,
+        Some((1, 1))
+    );
+}
+
+#[tokio::test]
+async fn own_data_queries_without_zk_mode_are_not_charged() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Disabled, ledger.clone(), 1, false).await;
+    for _ in 0..3 {
+        let (status, body) = post_query(&app, Some(&token_for(tenant)), OWN_COUNT).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(body.get("budget_remaining").is_none(), "body: {body}");
+    }
+    assert_eq!(standing(ledger.as_ref(), tenant, "quickbooks").await, None);
+}
+
+#[tokio::test]
+async fn a_query_the_attestation_gate_refuses_costs_nothing() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 1, true).await;
+    let (status, _) = post_query(&app, Some(&token_for(tenant)), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(standing(ledger.as_ref(), tenant, "quickbooks").await, None);
+}
+
+#[tokio::test]
+async fn an_own_data_budget_outage_fails_closed() {
+    let tenant = TenantId::generate();
+    let app =
+        app_with_own_data_budget(tenant, ZkMode::Enabled, Arc::new(RegistryOutage), 1, false).await;
+    let (status, body) = post_query(&app, Some(&token_for(tenant)), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
+    assert_eq!(body["code"], "backend");
+}
+
+fn top_up_path(tenant: TenantId, slug: &str) -> String {
+    format!("/admin/tenants/{tenant}/connectors/{slug}/query-budget")
+}
+
+#[tokio::test]
+async fn the_operator_tops_up_an_exhausted_own_data_budget() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 1, false).await;
+    let token = token_for(tenant);
+    let (status, _) = post_query(&app, Some(&token), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_query(&app, Some(&token), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    let (status, body) = post(
+        &app,
+        &top_up_path(tenant, "quickbooks"),
+        &admin_token(SECRET),
+        r#"{"additional":2}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "tenant_id": tenant.to_string(), "connector": "quickbooks",
+            "limit": 3, "spent": 1, "remaining": 2,
+        })
+    );
+    let (status, body) = post_query(&app, Some(&token), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["budget_remaining"], 1);
+}
+
+#[tokio::test]
+async fn a_tenant_cannot_top_up_its_own_budget() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 1, false).await;
+    let (status, _) = post_query(&app, Some(&token_for(tenant)), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post(
+        &app,
+        &top_up_path(tenant, "quickbooks"),
+        &token_for(tenant),
+        r#"{"additional":100}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        standing(ledger.as_ref(), tenant, "quickbooks").await,
+        Some((1, 1))
+    );
+}
+
+#[tokio::test]
+async fn a_top_up_before_the_first_query_raises_the_default() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 1, false).await;
+    let (status, body) = post(
+        &app,
+        &top_up_path(tenant, "quickbooks"),
+        &admin_token(SECRET),
+        r#"{"additional":5}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        standing(ledger.as_ref(), tenant, "quickbooks").await,
+        Some((6, 0))
+    );
+}
+
+#[tokio::test]
+async fn an_own_data_top_up_refuses_bad_input() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 1, false).await;
+    let admin = admin_token(SECRET);
+    for (path, body) in [
+        (top_up_path(tenant, "quickbooks"), r#"{"additional":0}"#),
+        (top_up_path(tenant, "quickbooks"), r#"{"additional":-1}"#),
+        (top_up_path(tenant, "QuickBooks"), r#"{"additional":1}"#),
+        (
+            "/admin/tenants/not-a-tenant/connectors/quickbooks/query-budget".to_owned(),
+            r#"{"additional":1}"#,
+        ),
+    ] {
+        let (status, body) = post(&app, &path, &admin, body).await;
+        assert!(status.is_client_error(), "{path} {body}: {status}");
+    }
+    assert_eq!(standing(ledger.as_ref(), tenant, "quickbooks").await, None);
 }

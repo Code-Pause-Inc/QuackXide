@@ -49,7 +49,7 @@ use platform_crypto::{CryptoError, EnvelopeSuite, SecretBytes, TenantKeypair, Te
 use platform_enclave::{AttestationProvider, fresh_nonce, gate_execution};
 use platform_storage::{SnapshotRecord, StorageError, TenantPaths, VaultPath, VaultStore};
 use platform_telemetry::{AuditKind, security_audit_event};
-use platform_tenancy::BudgetError;
+use platform_tenancy::{BudgetError, BudgetLedger, BudgetState, own_data_budget_id};
 use prometheus_client::metrics::histogram::Histogram;
 use quackxide_engine::{
     DisclosurePolicy, DisclosureRefusal, EngineSettings, MinCountThreshold, PercentRule,
@@ -239,6 +239,11 @@ pub struct ConnectorQueryService {
     plaintext_slots: Semaphore,
     /// Time spent waiting for a plaintext slot, exported as a metric.
     plaintext_wait: Histogram,
+    /// Own-data query budgets, one per tenant and dataset (ADR 0018),
+    /// charged only in ZK mode. None ⇒ ZK own-data queries refuse with 503.
+    own_data_budgets: Option<Arc<dyn BudgetLedger>>,
+    /// The limit a new own-data budget starts with (`OWN_DATA_QUERY_BUDGET`).
+    own_data_limit: u64,
     /// Replaces the disclosure threshold in this crate's unit tests, which
     /// make the engine panic mid-query. Not compiled into any other build.
     #[cfg(test)]
@@ -247,6 +252,9 @@ pub struct ConnectorQueryService {
 
 /// Budget units one research query consumes.
 const RESEARCH_QUERY_COST: u64 = 1;
+
+/// Budget units one own-data query consumes in ZK mode (ADR 0018).
+const OWN_DATA_QUERY_COST: u64 = 1;
 
 /// A research query over `steward`'s `connector`: sealed to the enclave
 /// (ADR 0010), or, in `dev` builds only, sent as plaintext.
@@ -317,11 +325,124 @@ impl ConnectorQueryService {
             settings,
             require_attestation,
             research: None,
+            // In memory only in `dev` builds. A release build must be given
+            // the durable ledger, or budgets would reset on every restart.
+            #[cfg(feature = "dev")]
+            own_data_budgets: Some(Arc::new(platform_tenancy::InMemoryBudgetLedger::default())),
+            #[cfg(not(feature = "dev"))]
+            own_data_budgets: None,
+            own_data_limit: platform_config::DEFAULT_OWN_DATA_QUERY_BUDGET,
             min_cohort: platform_config::DEFAULT_MIN_COHORT_SIZE,
             dominance_percent: platform_config::DEFAULT_DOMINANCE_PERCENT,
             #[cfg(test)]
             disclosure_for_tests: None,
         }
+    }
+
+    /// Keep own-data query budgets in `ledger`, each starting at `limit`
+    /// (ADR 0018). Without this, a `dev` build keeps them in memory at the
+    /// default limit, and a release build refuses ZK own-data queries.
+    pub fn with_own_data_budget(mut self, ledger: Arc<dyn BudgetLedger>, limit: u64) -> Self {
+        self.own_data_budgets = Some(ledger);
+        self.own_data_limit = limit;
+        self
+    }
+
+    /// The own-data ledger, or 503 with a "failed" audit record when none
+    /// was given, never an unbudgeted query.
+    fn own_data_ledger(
+        &self,
+        tenant: TenantId,
+        connector: &ConnectorSlug,
+        action: &str,
+    ) -> Result<&dyn BudgetLedger, ApiError> {
+        self.own_data_budgets.as_deref().ok_or_else(|| {
+            security_audit_event(
+                AuditKind::OwnDataBudget,
+                Some(tenant),
+                "failed",
+                &format!("{action} failed connector={connector} reason=ledger_unconfigured"),
+            );
+            ApiError::QueryUnavailable
+        })
+    }
+
+    /// Raise `tenant`'s own-data budget for `connector` by `additional`, as
+    /// the operator does (ADR 0018). A budget not yet opened is opened at
+    /// the configured limit first.
+    pub async fn top_up_own_data_budget(
+        &self,
+        tenant: TenantId,
+        connector: &ConnectorSlug,
+        additional: u64,
+    ) -> Result<BudgetState, ApiError> {
+        let ledger = self.own_data_ledger(tenant, connector, "top_up")?;
+        let id = own_data_budget_id(tenant, connector);
+        let outage = || {
+            security_audit_event(
+                AuditKind::OwnDataBudget,
+                Some(tenant),
+                "failed",
+                &format!("top_up failed connector={connector} reason=ledger_unavailable"),
+            );
+            ApiError::Backend
+        };
+        ledger
+            .open(&id, self.own_data_limit)
+            .await
+            .map_err(|_| outage())?;
+        let topped = ledger.top_up(&id, additional).await.map_err(|_| outage())?;
+        security_audit_event(
+            AuditKind::OwnDataBudget,
+            Some(tenant),
+            "ok",
+            &format!(
+                "top_up connector={connector} added={} limit={}",
+                topped.added(),
+                topped.state.limit
+            ),
+        );
+        Ok(topped.state)
+    }
+
+    /// Charge one own-data query to `tenant`'s budget for `connector`,
+    /// opening the budget at the configured limit on its first query.
+    /// Exhaustion is 429; a ledger that does not answer fails closed, never
+    /// as exhaustion, since the unit may have been spent.
+    async fn charge_own_data(
+        &self,
+        tenant: TenantId,
+        connector: &ConnectorSlug,
+    ) -> Result<BudgetState, ApiError> {
+        let ledger = self.own_data_ledger(tenant, connector, "charge")?;
+        let id = own_data_budget_id(tenant, connector);
+        let mut charged = ledger.charge(&id, OWN_DATA_QUERY_COST).await;
+        if matches!(charged, Err(BudgetError::UnknownGrant)) {
+            charged = match ledger.open(&id, self.own_data_limit).await {
+                Ok(_) => ledger.charge(&id, OWN_DATA_QUERY_COST).await,
+                Err(_) => Err(BudgetError::Unavailable),
+            };
+        }
+        let (outcome, detail, refusal) = match charged {
+            Ok(state) => return Ok(state),
+            Err(BudgetError::Exhausted(state)) => (
+                "denied",
+                format!(
+                    "exhausted connector={connector} limit={} spent={}",
+                    state.limit, state.spent
+                ),
+                ApiError::OwnDataBudgetExhausted,
+            ),
+            // Just opened, so an entry that is still missing is the store's
+            // fault, as is one that did not answer.
+            Err(BudgetError::UnknownGrant | BudgetError::Unavailable) => (
+                "failed",
+                format!("charge failed connector={connector} reason=ledger_unavailable"),
+                ApiError::Backend,
+            ),
+        };
+        security_audit_event(AuditKind::OwnDataBudget, Some(tenant), outcome, &detail);
+        Err(refusal)
     }
 
     /// Attach a shared [`EnclaveIdentity`] (used when pairing with
@@ -772,6 +893,13 @@ impl ConnectorQueryService {
     ) -> Result<Value, ApiError> {
         let tee_platform = platform_label(self.gate(tenant, "query").await?);
         let zk_mode = self.settings.zk.is_enabled();
+        // Charged after the gate and before key release and decryption, as
+        // a research query is: every refusal or failure from here on costs
+        // the unit, and none is refunded (ADR 0018).
+        let budget = match zk_mode {
+            true => Some(self.charge_own_data(tenant, connector).await?),
+            false => None,
+        };
         let disclosure = zk_mode.then(|| self.disclosure());
         let ran = self
             .decrypt_and_run(tenant, connector, self.settings.clone(), disclosure, sql)
@@ -797,10 +925,13 @@ impl ConnectorQueryService {
                 "ok",
                 &format!("connector={connector} objects=0 (no data)"),
             );
-            return Ok(json!({
-                "rows": [], "row_count": 0, "suppressed_rows": 0, "object_count": 0,
-                "zk_mode": zk_mode, "tee_platform": tee_platform,
-            }));
+            return Ok(with_budget(
+                json!({
+                    "rows": [], "row_count": 0, "suppressed_rows": 0, "object_count": 0,
+                    "zk_mode": zk_mode, "tee_platform": tee_platform,
+                }),
+                budget.as_ref(),
+            ));
         }
         let row_count = rows.as_array().map(Vec::len).unwrap_or(0);
         security_audit_event(
@@ -812,10 +943,13 @@ impl ConnectorQueryService {
                  suppressed={suppressed} zk={zk_mode}"
             ),
         );
-        Ok(json!({
-            "rows": rows, "row_count": row_count, "suppressed_rows": suppressed,
-            "object_count": object_count, "zk_mode": zk_mode, "tee_platform": tee_platform,
-        }))
+        Ok(with_budget(
+            json!({
+                "rows": rows, "row_count": row_count, "suppressed_rows": suppressed,
+                "object_count": object_count, "zk_mode": zk_mode, "tee_platform": tee_platform,
+            }),
+            budget.as_ref(),
+        ))
     }
 
     fn research(&self) -> Result<&ResearchService, ApiError> {
@@ -1288,6 +1422,14 @@ async fn run_scoped(
 /// other limits keep their responses: the slot wait reads no data, the
 /// input and decode limits depend only on the dataset and the columns the
 /// SQL reads, and the result limits only on the rows released.
+/// An own-data response, with `budget_remaining` when the query was charged.
+fn with_budget(mut body: Value, budget: Option<&BudgetState>) -> Value {
+    if let Some(budget) = budget {
+        body["budget_remaining"] = budget.remaining().into();
+    }
+    body
+}
+
 fn gated_refusal(err: ApiError) -> ApiError {
     match err {
         ApiError::QueryLimit(limit @ (QueryLimit::Memory | QueryLimit::Time)) => {
@@ -1470,6 +1612,23 @@ mod tests {
     }
 
     const COHORT_SQL: &str = "SELECT condition, COUNT(*) AS n FROM cohorts GROUP BY condition";
+
+    /// A service given no own-data ledger, as a release build is until its
+    /// wiring passes the durable one, refuses ZK own-data queries and
+    /// top-ups (503) instead of keeping budgets that reset on restart.
+    #[tokio::test]
+    async fn without_an_own_data_ledger_zk_queries_and_top_ups_are_refused() {
+        let (mut service, tenant, dataset) = one_slot_service().await;
+        service.own_data_budgets = None;
+        assert!(matches!(
+            service.query(tenant, &dataset, COHORT_SQL).await,
+            Err(ApiError::QueryUnavailable)
+        ));
+        assert!(matches!(
+            service.top_up_own_data_budget(tenant, &dataset, 1).await,
+            Err(ApiError::QueryUnavailable)
+        ));
+    }
 
     /// A panic in the engine unwinds through the query: the plaintext slot
     /// is released and the decrypted blobs are dropped (and zeroized, by

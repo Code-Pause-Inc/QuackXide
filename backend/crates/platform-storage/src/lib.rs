@@ -314,6 +314,12 @@ impl TenantPaths {
         VaultPath(format!("control/registry/budgets/{grant}.json"))
     }
 
+    /// One tenant's own-data query budget for one dataset (ADR 0018), under
+    /// the id `platform_tenancy::own_data_budget_id` derives.
+    pub fn registry_own_data_budget(id: RecordId) -> VaultPath {
+        VaultPath(format!("control/registry/own-data-budgets/{id}.json"))
+    }
+
     /// Every catalog listing (listing the catalog).
     pub fn registry_listings() -> VaultPath {
         VaultPath("control/registry/listings".to_owned())
@@ -1277,6 +1283,10 @@ mod tests {
             (
                 TenantPaths::registry_budget(grant),
                 "control/registry/budgets/8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6.json",
+            ),
+            (
+                TenantPaths::registry_own_data_budget(grant),
+                "control/registry/own-data-budgets/8d0e2f6a-3b1c-4d5e-9f70-a1b2c3d4e5f6.json",
             ),
         ];
         for (path, expected) in &grant_paths {
