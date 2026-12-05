@@ -56,7 +56,7 @@ async function seal(url: string, iterations: number): Promise<SealResult> {
   const plaintext = await response.arrayBuffer();
 
   await loadEnvelopeModule();
-  // Test-only recipient: any 32 bytes are an X25519 private key.
+  // Test-only recipient: any 32 bytes are an X-Wing seed.
   const privateKey = crypto.getRandomValues(new Uint8Array(32));
   const recipient = await publicKeyOf(privateKey);
   const info = await envelopeInfo.stewardUpload("bench-tenant", "bench-dataset", "object-0");

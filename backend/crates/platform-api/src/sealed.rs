@@ -165,8 +165,8 @@ fn open_checked(
     let plaintext = SealedQueryPlaintext::parse(opened.expose()).map_err(malformed)?;
     let request_nonce = plaintext.request_nonce_bytes().map_err(malformed)?;
     // Only checked here: P55 keeps it, matches it to the enrolled key and
-    // seals the result to it. Either suite until the browser seals with HPK2
-    // (P36; ADR 0010 "Recipient key", "No downgrade").
+    // seals the result to it. Either suite: the browser's key is HPK2, and
+    // development still enrolls HPK1 (ADR 0010 "Recipient key", "No downgrade").
     plaintext
         .recipient_key
         .to_public_key(SuitePolicy::DEVELOPMENT)

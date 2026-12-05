@@ -10,14 +10,16 @@ import type { WorkerResponse } from "./protocol";
 const stored = vi.hoisted(() => ({
   /** Whether the stored keys already hold an HPKE key. */
   hasHpke: false,
+  /** Public key length of the stored HPKE key: 1216 is HPK2, 32 is HPK1. */
+  hpkeBytes: 1216,
   /** Whether the envelope module loads, so a new HPKE key can be made. */
   moduleLoads: false,
   enrollStatus: 204,
 }));
 
-const hpkeKey = vi.hoisted(() => (fill: number) => ({
+const hpkeKey = vi.hoisted(() => (fill: number, bytes = 1216) => ({
   seedKey: {} as CryptoKey,
-  publicKeyRaw: new Uint8Array(32).fill(fill).buffer,
+  publicKeyRaw: new Uint8Array(bytes).fill(fill).buffer,
   sealedPrivateKey: { iv: new ArrayBuffer(12), data: new ArrayBuffer(48) },
 }));
 
@@ -29,14 +31,15 @@ vi.mock("./keystore", async (importOriginal) => {
       identity,
       tenantId: identity.tid,
       kek: { stand_in: "kek" } as unknown as CryptoKey,
-      hpke: stored.hasHpke ? hpkeKey(1) : null,
+      hpke: stored.hasHpke ? hpkeKey(1, stored.hpkeBytes) : null,
       createdAtIso: "2026-01-01T00:00:00.000Z",
     })),
     saveDeviceKeys: vi.fn(),
   };
 });
 
-vi.mock("./devicekey", () => ({
+vi.mock("./devicekey", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./devicekey")>()),
   createDeviceHpkeKey: vi.fn(async () => {
     if (!stored.moduleLoads) throw new Error("envelope module unavailable");
     return hpkeKey(9);
@@ -81,6 +84,7 @@ function jwt(sub: string, tid = "tenant-1"): string {
 let handler: ((ev: MessageEvent) => void) | null = null;
 let responses: WorkerResponse[] = [];
 let authHeaders: (string | null)[] = [];
+let enrolled: string[] = [];
 let nextId = 1;
 
 async function send(msg: Record<string, unknown>): Promise<WorkerResponse> {
@@ -95,10 +99,12 @@ async function send(msg: Record<string, unknown>): Promise<WorkerResponse> {
 beforeEach(async () => {
   vi.resetModules();
   stored.hasHpke = false;
+  stored.hpkeBytes = 1216;
   stored.moduleLoads = false;
   stored.enrollStatus = 204;
   responses = [];
   authHeaders = [];
+  enrolled = [];
   cache.current.mockReset();
   cache.invalidate.mockReset();
   cache.clear.mockReset();
@@ -113,6 +119,7 @@ beforeEach(async () => {
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).endsWith("/enrollment") && init?.method === "PUT") {
+        enrolled.push(JSON.parse(String(init.body)).hpke_public_key_b64);
         return new Response(null, { status: stored.enrollStatus });
       }
       authHeaders.push(new Headers(init?.headers).get("Authorization"));
@@ -219,6 +226,49 @@ describe("crypto worker keys and enrollment", () => {
         hpke: expect.objectContaining({ publicKeyRaw: expect.any(ArrayBuffer) }),
       }),
     );
+  });
+
+  it("replaces a stored HPK1 key with an HPK2 key and enrolls it", async () => {
+    stored.hasHpke = true;
+    stored.hpkeBytes = 32;
+    stored.moduleLoads = true;
+    const keystore = await import("./keystore");
+    await send({ op: "session", token: jwt("user-1") });
+    const init = await send({ op: "init" });
+    const saved = vi.mocked(keystore.saveDeviceKeys).mock.calls.at(-1)?.[0];
+    expect(saved?.hpke?.publicKeyRaw.byteLength).toBe(1216);
+    expect(init).toMatchObject({ result: { hpkeKeyAvailable: true, enrollment: "enrolled" } });
+    const b64 = (init as { result: { hpkePublicKeyB64: string } }).result.hpkePublicKeyB64;
+    expect(atob(b64)).toHaveLength(1216);
+    expect(enrolled).toEqual([b64]);
+  });
+
+  it("replacing an HPK1 key keeps the master key and the record's identity", async () => {
+    stored.hasHpke = true;
+    stored.hpkeBytes = 32;
+    stored.moduleLoads = true;
+    const keystore = await import("./keystore");
+    await send({ op: "session", token: jwt("user-1") });
+    await send({ op: "init" });
+    expect(keystore.saveDeviceKeys).toHaveBeenCalledWith({
+      identity: { iss: "quackxide-dev", sub: "user-1", tid: "tenant-1" },
+      tenantId: "tenant-1",
+      kek: { stand_in: "kek" },
+      hpke: expect.objectContaining({ publicKeyRaw: expect.any(ArrayBuffer) }),
+      createdAtIso: "2026-01-01T00:00:00.000Z",
+    });
+  });
+
+  it("keeps the stored HPK1 record when no HPK2 key can be made", async () => {
+    stored.hasHpke = true;
+    stored.hpkeBytes = 32;
+    const keystore = await import("./keystore");
+    await send({ op: "session", token: jwt("user-1") });
+    expect(await send({ op: "init" })).toMatchObject({
+      result: { hpkeKeyAvailable: false, hpkePublicKeyB64: null, enrollment: "unavailable" },
+    });
+    expect(keystore.saveDeviceKeys).not.toHaveBeenCalled();
+    expect(enrolled).toEqual([]);
   });
 });
 

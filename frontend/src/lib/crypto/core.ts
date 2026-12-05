@@ -167,14 +167,12 @@ function hex(bytes: ArrayBuffer): string {
   return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** AAD of the encrypted HPKE private key: its suite's key kind, the tenant
- *  and the SHA-256 of the public key it pairs with, so a stored record
- *  cannot be moved to another tenant or paired with another public key.
- *  `x25519-key-v1` is the `HPK1` counterpart of ADR 0007's
- *  `xwing-seed-v1`. */
+/** AAD of the encrypted X-Wing seed (ADR 0007): the tenant and the SHA-256
+ *  of the public key it pairs with, so a stored record cannot be moved to
+ *  another tenant or paired with another public key. */
 export async function privateKeyAad(tenantId: string, publicKeyRaw: ArrayBuffer): Promise<Aad> {
   const digest = await crypto.subtle.digest("SHA-256", publicKeyRaw);
-  return utf8(`x25519-key-v1|${tenantId}|${hex(digest)}`);
+  return utf8(`xwing-seed-v1|${tenantId}|${hex(digest)}`);
 }
 
 const FINGERPRINT_BYTES = 8;
