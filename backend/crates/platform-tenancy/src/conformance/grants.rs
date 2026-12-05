@@ -26,6 +26,8 @@ pub async fn grant_registry_conformance(registry: Arc<dyn GrantRegistry>) {
     only_the_steward_re_activates_and_others_learn_nothing(&*registry).await;
     racing_re_activations_at_one_generation_re_activate_once(&registry).await;
     racing_revokes_each_raise_the_generation_once(&registry).await;
+    revoke_all_revokes_every_grant_on_the_dataset_and_nothing_else(&*registry).await;
+    revoke_all_is_never_undone_by_a_racing_re_activation(&registry).await;
     find_and_get_return_a_grant_in_any_state(&*registry).await;
     list_for_shows_both_parties_and_no_one_else(&*registry).await;
 }
@@ -544,6 +546,164 @@ async fn racing_revokes_each_raise_the_generation_once(registry: &Arc<dyn GrantR
         (1..=RACERS as u64).collect::<Vec<_>>(),
         "each revoke raises the generation once"
     );
+}
+
+async fn revoke_all_revokes_every_grant_on_the_dataset_and_nothing_else(
+    registry: &dyn GrantRegistry,
+) {
+    let steward = TenantId::generate();
+    let (first, second) = (TenantId::generate(), TenantId::generate());
+    let active = registry
+        .create(steward, first, "health")
+        .await
+        .expect("create");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let revoked = registry
+        .create(steward, second, "health")
+        .await
+        .expect("create");
+    registry
+        .revoke(steward, &revoked.grant_id)
+        .await
+        .expect("revoke")
+        .expect("the steward's grant");
+    // The steward's grant on another dataset, and another steward's grant
+    // on a dataset of the same slug.
+    let other_dataset = registry
+        .create(steward, first, "odoo")
+        .await
+        .expect("create");
+    let other_steward = registry
+        .create(TenantId::generate(), first, "health")
+        .await
+        .expect("create");
+
+    let all = registry
+        .revoke_all(steward, "health")
+        .await
+        .expect("revoke all");
+    let ids: Vec<&str> = all.iter().map(|g| g.grant_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [active.grant_id.as_str(), revoked.grant_id.as_str()],
+        "every grant on the dataset, oldest first"
+    );
+    assert!(all.iter().all(|g| g.revoked && g.revoked_at_iso.is_some()));
+    assert_eq!(
+        all.iter()
+            .map(|g| g.revocation_generation)
+            .collect::<Vec<_>>(),
+        [1, 2],
+        "each generation rises by one, a revoked grant's included"
+    );
+    for (who, grant) in [(first, &active), (second, &revoked)] {
+        assert_eq!(
+            registry
+                .find_active(who, steward, "health")
+                .await
+                .expect("find"),
+            None
+        );
+        assert_eq!(
+            registry.get(&grant.grant_id).await.expect("get").as_ref(),
+            all.iter().find(|g| g.grant_id == grant.grant_id),
+            "stored as returned"
+        );
+    }
+    for untouched in [&other_dataset, &other_steward] {
+        assert_eq!(
+            registry.get(&untouched.grant_id).await.expect("get"),
+            Some(untouched.clone()),
+            "only the steward's grants on the dataset"
+        );
+    }
+
+    // No approval decided before it re-activates a grant it revoked.
+    assert!(matches!(
+        registry
+            .reactivate_if(steward, &active.grant_id, 0)
+            .await
+            .expect("reactivate"),
+        Some(Reactivation::Changed(_))
+    ));
+    // Again, every generation rises again.
+    let again = registry
+        .revoke_all(steward, "health")
+        .await
+        .expect("revoke all again");
+    assert_eq!(
+        again
+            .iter()
+            .map(|g| g.revocation_generation)
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    // Nothing granted, nothing revoked: a dataset without grants, the
+    // dataset's researcher, and a slug no dataset has.
+    for (who, dataset) in [
+        (steward, "billing"),
+        (first, "health"),
+        (steward, "Not A Slug"),
+    ] {
+        assert!(
+            registry
+                .revoke_all(who, dataset)
+                .await
+                .expect("revoke all")
+                .is_empty(),
+            "{dataset}"
+        );
+    }
+    assert_eq!(
+        registry.get(&other_dataset.grant_id).await.expect("get"),
+        Some(other_dataset),
+        "still untouched"
+    );
+}
+
+async fn revoke_all_is_never_undone_by_a_racing_re_activation(registry: &Arc<dyn GrantRegistry>) {
+    for _ in 0..RACERS {
+        let (steward, researcher) = parties();
+        let grant = registry
+            .create(steward, researcher, "health")
+            .await
+            .expect("create");
+        // Revoked at generation 1, as an approval about to re-activate it
+        // read it.
+        registry
+            .revoke(steward, &grant.grant_id)
+            .await
+            .expect("revoke")
+            .expect("the steward's grant");
+        race(2, |i| {
+            let registry = Arc::clone(registry);
+            let id = grant.grant_id.clone();
+            async move {
+                if i == 0 {
+                    registry
+                        .reactivate_if(steward, &id, 1)
+                        .await
+                        .expect("reactivate");
+                } else {
+                    registry
+                        .revoke_all(steward, "health")
+                        .await
+                        .expect("revoke all");
+                }
+            }
+        })
+        .await;
+        let stored = registry
+            .get(&grant.grant_id)
+            .await
+            .expect("get")
+            .expect("the grant");
+        assert!(
+            stored.revoked,
+            "the re-activation landed before revoke_all, or saw its revoke"
+        );
+        assert_eq!(stored.revocation_generation, 2);
+    }
 }
 
 async fn find_and_get_return_a_grant_in_any_state(registry: &dyn GrantRegistry) {

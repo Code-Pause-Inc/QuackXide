@@ -28,6 +28,7 @@ const api = vi.hoisted(() => ({
   topUpBudget: vi.fn(),
   revokeGrant: vi.fn(),
   datasets: vi.fn(),
+  deleteDataset: vi.fn(),
 }));
 
 const worker = vi.hoisted(() => ({
@@ -71,6 +72,7 @@ vi.mock("../../lib/research/client", async (importOriginal) => ({
     topUpBudget = api.topUpBudget;
     revokeGrant = api.revokeGrant;
     datasets = api.datasets;
+    deleteDataset = api.deleteDataset;
   },
 }));
 
@@ -215,6 +217,7 @@ const storedDatasets: DatasetListingView = {
       objects: ["00000000-aaaa-4bbb-8ccc-000000000002"],
     },
   ],
+  unfinished_deletions: [],
   dataset_max_bytes: 64 * 1024 * 1024,
 };
 /** The stored datasets and a QuickBooks connector's. */
@@ -567,6 +570,75 @@ describe("ResearchPortal", () => {
     });
     await waitFor(() => expect(api.datasets).toHaveBeenCalledTimes(2));
     expect(await screen.findByRole("status")).toHaveTextContent("Stored upload_cohorts");
+  });
+
+  it("deletes a stored dataset once confirmed, then reloads without it", async () => {
+    api.deleteDataset.mockResolvedValue({
+      dataset: "upload_cohorts",
+      listings_withdrawn: 0,
+      requests_denied: 0,
+      grants_revoked: 0,
+      manifests_deleted: 1,
+      objects_deleted: 2,
+    });
+    const user = await openPortal();
+    const list = await screen.findByRole("list", { name: "Stored datasets" });
+    const cohorts = within(within(list).getByText("upload_cohorts").closest("li")!);
+
+    await user.click(cohorts.getByRole("button", { name: "Delete upload_cohorts" }));
+    expect(api.deleteDataset).not.toHaveBeenCalled();
+    // The reload after the deletion no longer finds it.
+    api.datasets.mockResolvedValue({
+      ...storedDatasets,
+      datasets: storedDatasets.datasets.filter((d) => d.dataset !== "upload_cohorts"),
+    });
+    await user.click(cohorts.getByRole("button", { name: "Confirm deleting upload_cohorts" }));
+
+    expect(api.deleteDataset).toHaveBeenCalledExactlyOnceWith("upload_cohorts");
+    await waitFor(() => expect(api.datasets).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("list", { name: "Stored datasets" })).queryByText("upload_cohorts"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      within(screen.getByRole("list", { name: "Stored datasets" })).getByText("survey"),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps a dataset whose deletion failed, with the error, so it can be deleted again", async () => {
+    api.deleteDataset.mockRejectedValueOnce(
+      new Error("the deletion did not finish (503); delete it again to finish it"),
+    );
+    const user = await openPortal();
+    const list = await screen.findByRole("list", { name: "Stored datasets" });
+    const survey = within(within(list).getByText("survey").closest("li")!);
+
+    await user.click(survey.getByRole("button", { name: "Delete survey" }));
+    await user.click(survey.getByRole("button", { name: "Confirm deleting survey" }));
+    expect(
+      await screen.findByText("the deletion did not finish (503); delete it again to finish it"),
+    ).toBeInTheDocument();
+    expect(api.datasets).toHaveBeenCalledTimes(1);
+
+    api.deleteDataset.mockResolvedValue({});
+    await user.click(survey.getByRole("button", { name: "Delete survey" }));
+    await user.click(survey.getByRole("button", { name: "Confirm deleting survey" }));
+    expect(api.deleteDataset).toHaveBeenCalledTimes(2);
+    expect(api.deleteDataset).toHaveBeenLastCalledWith("survey");
+  });
+
+  it("finishes a deletion that did not finish", async () => {
+    api.datasets.mockResolvedValue({ ...storedDatasets, unfinished_deletions: ["upload_old"] });
+    api.deleteDataset.mockResolvedValue({});
+    const user = await openPortal();
+    const list = await screen.findByRole("list", { name: "Stored datasets" });
+    const old = within(within(list).getByText("upload_old").closest("li")!);
+    expect(old.getByText(/deletion did not finish/i)).toBeInTheDocument();
+
+    await user.click(old.getByRole("button", { name: "Finish deleting upload_old" }));
+    expect(api.deleteDataset).toHaveBeenCalledExactlyOnceWith("upload_old");
+    await waitFor(() => expect(api.datasets).toHaveBeenCalledTimes(2));
   });
 
   it("tops up and revokes issued access", async () => {

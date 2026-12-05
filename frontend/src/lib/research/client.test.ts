@@ -3,6 +3,7 @@ import {
   ApiRefusal,
   ResearchClient,
   budgetPath,
+  datasetPath,
   dollarsToCents,
   formatMoney,
   formatRate,
@@ -60,6 +61,8 @@ describe("paths", () => {
     expect(budgetPath("g1")).toBe("/api/v1/grants/g1/budget");
     expect(requestResolvePath("r1", "approve")).toBe("/api/v1/research/requests/r1/approve");
     expect(requestResolvePath("r/2", "deny")).toBe("/api/v1/research/requests/r%2F2/deny");
+    expect(datasetPath("upload_cohorts")).toBe("/api/v1/datasets/upload_cohorts");
+    expect(datasetPath("a/b")).toBe("/api/v1/datasets/a%2Fb");
   });
 });
 
@@ -122,6 +125,7 @@ describe("ResearchClient.datasets", () => {
           objects: ["00000000-aaaa-4bbb-8ccc-000000000001"],
         },
       ],
+      unfinished_deletions: ["upload_old"],
       dataset_max_bytes: 67108864,
     };
     const fetchMock = vi.fn(async () => new Response(JSON.stringify(listing)));
@@ -141,6 +145,56 @@ describe("ResearchClient.datasets", () => {
   ])("explains a %i", async (status, message) => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status })));
     await expect(new ResearchClient("", "t").datasets()).rejects.toThrow(message);
+  });
+});
+
+describe("ResearchClient.deleteDataset", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("deletes the dataset with the caller's token and returns what was deleted", async () => {
+    const deleted = {
+      dataset: "upload_cohorts",
+      listings_withdrawn: 1,
+      requests_denied: 1,
+      grants_revoked: 2,
+      manifests_deleted: 1,
+      objects_deleted: 2,
+    };
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(deleted)));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(
+      new ResearchClient("https://api.example/", "tok").deleteDataset("upload_cohorts"),
+    ).resolves.toEqual(deleted);
+    expect(fetchMock).toHaveBeenCalledWith("https://api.example/api/v1/datasets/upload_cohorts", {
+      method: "DELETE",
+      headers: { Authorization: "Bearer tok" },
+    });
+  });
+
+  it.each([
+    [401, { error: "unauthorized", code: "unauthorized" }, "not authenticated"],
+    [404, { error: "not found", code: "not_found" }, "upload_cohorts is not one of your stored datasets"],
+    [
+      503,
+      { error: "research access not configured", code: "research_unavailable" },
+      "research access is not enabled on this deployment",
+    ],
+    [502, { error: "storage backend error", code: "backend" }, "the deletion did not finish (502)"],
+    [
+      503,
+      { error: "storage temporarily unavailable", code: "storage_unavailable" },
+      "the deletion did not finish (503); delete it again to finish it",
+    ],
+    [503, null, "the deletion did not finish (503)"],
+    [400, { error: "invalid dataset id", code: "malformed_request" }, "delete failed (400)"],
+  ])("explains a %i", async (status, body, message) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body ? JSON.stringify(body) : "", { status })),
+    );
+    await expect(new ResearchClient("", "t").deleteDataset("upload_cohorts")).rejects.toThrow(
+      message,
+    );
   });
 });
 
