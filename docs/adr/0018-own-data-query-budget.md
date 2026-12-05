@@ -51,6 +51,11 @@ one budget for the whole tenant would let analysis of one dataset starve
 another. Queries with ZK off are not charged; production cannot run with
 ZK off.
 
+**For the dataset's lifetime.** A budget never refills or resets: spend
+only grows and the limit only rises, as for research budgets. Waiting
+gains a thief or a patient user nothing, so the budget bounds how much
+differencing can ever reveal, not only how fast.
+
 **The same order as research queries.** The charge comes after the
 attestation gate and before the plaintext slot, key release and
 decryption. Every refusal or failure from the charge on costs the unit,
@@ -120,10 +125,27 @@ uses `InMemoryBudgetLedger`, as for research.
 
 * **The tenant tops up its own budget.** Rejected. It bounds only
   accidental overuse, since a stolen token could refill the budget too.
-* **A budget that refills over time.** Rejected for v1. It bounds the
-  rate, not the total, so a tenant could still difference without limit
-  given time. It would also need a clock in a ledger whose only rule is
-  that spend grows.
+  Up to an operator-set ceiling it is no better: a stolen token could
+  raise the budget to the ceiling, so the ceiling is the real limit, the
+  same bound as setting the limit there, with a second stored field.
+* **A daily budget instead of a lifetime one.** Rejected. It bounds the
+  rate, not the total: a tenant's own user, or a thief who keeps getting
+  fresh tokens, could difference without limit given time. Against one
+  stolen access token it is about the same as a lifetime budget, since
+  the token expires first. It would recover from a burned budget on its
+  own, with no top-up. It needs no change to the ledger: folding the UTC
+  date into the derived id gives each day a fresh entry. That trusts the
+  enclave's clock, which the host sets, but gives the operator no power
+  that top-ups do not already give. Each tenant, dataset and day leaves
+  a stored record, since the registry store never deletes. The
+  privacy-loss accountant that would replace both budgets counts
+  cumulative loss, which is a lifetime measure.
+* **A daily cap as well as the lifetime budget.** Not chosen for now;
+  see open question 1. Each query would charge two entries: the day's,
+  then the lifetime one. A burned day would recover on its own, and the
+  lifetime budget would still bound the total. The cost is one more
+  store round trip per query, and a day's unit lost when the lifetime
+  charge refuses after the daily one succeeded.
 * **Grant-style string keys in the research ledger.** Rejected. The
   durable store keys budgets by `RecordId` and would refuse them, and
   sharing one namespace with grants would invite a collision.
@@ -133,11 +155,13 @@ uses `InMemoryBudgetLedger`, as for research.
 
 ## Open questions
 
-1. Is operator-only top-up right for v1, or should a tenant be able to
-   raise its own budget up to an operator-set ceiling? The ceiling would
-   still bound a stolen token, but the stored record would need a second
-   field.
-2. Should `OWN_DATA_QUERY_BUDGET` be a bound value in the attested
+1. Lifetime only, as built, or lifetime with a daily cap as well? With
+   lifetime only, a tenant that reaches the limit, or whose budget a
+   thief spends, waits for the operator to top it up. A daily cap lets a
+   burned day recover on its own while the lifetime budget still bounds
+   the total. Daily only is rejected above.
+2. Is 1000 queries per dataset, for the dataset's lifetime, enough? No
+   UI calls `POST /api/v1/query` today, so its users are API clients.
+3. Should `OWN_DATA_QUERY_BUDGET` be a bound value in the attested
    deployment configuration, like the k floor?
    `RESEARCH_DEFAULT_QUERY_BUDGET` is not.
-3. Is 1000 queries per dataset a sensible starting point?
