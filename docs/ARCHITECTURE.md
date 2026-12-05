@@ -560,8 +560,10 @@ POST /api/v1/query ──▶ attestation gate ──▶ ZK: own-data budget char
   raises it: `POST /admin/tenants/{tenant_id}/connectors/{slug}/query-budget`
   with `{"additional": n}`, behind the admin claim. An exhausted budget is
   429 `own_data_budget_exhausted`; a ledger that does not answer is 502,
-  never exhaustion. With ZK mode off, which production refuses, nothing
-  is charged.
+  never exhaustion. Only `dev` builds fall back to an in-memory ledger; a
+  release build's query service that is not given one refuses ZK
+  own-data queries with 503 `query_unavailable`. With ZK mode off, which
+  production refuses, nothing is charged.
 * **Key-release trust boundary.** The server cannot decrypt tenant data on
   its own (envelopes are sealed to a private key it does not hold at rest).
   In a `dev` build, when `KEY_RELEASE_URL` is configured,

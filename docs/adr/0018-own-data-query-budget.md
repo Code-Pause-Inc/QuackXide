@@ -69,9 +69,11 @@ id is a version-8 UUID made from the first 16 bytes of a domain-separated
 SHA-256 of the tenant id and connector slug, so it is a `RecordId`, the
 same pair always maps to the same entry, and no own-data entry can
 collide with a grant's. `sha2` is already a dependency; `uuid`'s v5 would
-add one. The second
-instance runs the existing `BudgetLedger` conformance suite. Development
-uses `InMemoryBudgetLedger`, as for research.
+add one. The second instance runs the existing `BudgetLedger` conformance
+suite. Development uses `InMemoryBudgetLedger`, as for research. A
+release build keeps no budget in memory: a query service not given the
+durable ledger refuses ZK own-data queries and top-ups (503), so a
+missed wiring step cannot reset budgets on every restart.
 
 **The operator sets the limit and tops it up.**
 

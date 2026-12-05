@@ -240,8 +240,8 @@ pub struct ConnectorQueryService {
     /// Time spent waiting for a plaintext slot, exported as a metric.
     plaintext_wait: Histogram,
     /// Own-data query budgets, one per tenant and dataset (ADR 0018),
-    /// charged only in ZK mode.
-    own_data_budgets: Arc<dyn BudgetLedger>,
+    /// charged only in ZK mode. None ⇒ ZK own-data queries refuse with 503.
+    own_data_budgets: Option<Arc<dyn BudgetLedger>>,
     /// The limit a new own-data budget starts with (`OWN_DATA_QUERY_BUDGET`).
     own_data_limit: u64,
     /// Replaces the disclosure threshold in this crate's unit tests, which
@@ -325,7 +325,12 @@ impl ConnectorQueryService {
             settings,
             require_attestation,
             research: None,
-            own_data_budgets: Arc::new(platform_tenancy::InMemoryBudgetLedger::default()),
+            // In memory only in `dev` builds. A release build must be given
+            // the durable ledger, or budgets would reset on every restart.
+            #[cfg(feature = "dev")]
+            own_data_budgets: Some(Arc::new(platform_tenancy::InMemoryBudgetLedger::default())),
+            #[cfg(not(feature = "dev"))]
+            own_data_budgets: None,
             own_data_limit: platform_config::DEFAULT_OWN_DATA_QUERY_BUDGET,
             min_cohort: platform_config::DEFAULT_MIN_COHORT_SIZE,
             dominance_percent: platform_config::DEFAULT_DOMINANCE_PERCENT,
@@ -335,11 +340,31 @@ impl ConnectorQueryService {
     }
 
     /// Keep own-data query budgets in `ledger`, each starting at `limit`
-    /// (ADR 0018). Without this they are in memory, at the default limit.
+    /// (ADR 0018). Without this, a `dev` build keeps them in memory at the
+    /// default limit, and a release build refuses ZK own-data queries.
     pub fn with_own_data_budget(mut self, ledger: Arc<dyn BudgetLedger>, limit: u64) -> Self {
-        self.own_data_budgets = ledger;
+        self.own_data_budgets = Some(ledger);
         self.own_data_limit = limit;
         self
+    }
+
+    /// The own-data ledger, or 503 with a "failed" audit record when none
+    /// was given, never an unbudgeted query.
+    fn own_data_ledger(
+        &self,
+        tenant: TenantId,
+        connector: &ConnectorSlug,
+        action: &str,
+    ) -> Result<&dyn BudgetLedger, ApiError> {
+        self.own_data_budgets.as_deref().ok_or_else(|| {
+            security_audit_event(
+                AuditKind::OwnDataBudget,
+                Some(tenant),
+                "failed",
+                &format!("{action} failed connector={connector} reason=ledger_unconfigured"),
+            );
+            ApiError::QueryUnavailable
+        })
     }
 
     /// Raise `tenant`'s own-data budget for `connector` by `additional`, as
@@ -351,6 +376,7 @@ impl ConnectorQueryService {
         connector: &ConnectorSlug,
         additional: u64,
     ) -> Result<BudgetState, ApiError> {
+        let ledger = self.own_data_ledger(tenant, connector, "top_up")?;
         let id = own_data_budget_id(tenant, connector);
         let outage = || {
             security_audit_event(
@@ -361,15 +387,11 @@ impl ConnectorQueryService {
             );
             ApiError::Backend
         };
-        self.own_data_budgets
+        ledger
             .open(&id, self.own_data_limit)
             .await
             .map_err(|_| outage())?;
-        let topped = self
-            .own_data_budgets
-            .top_up(&id, additional)
-            .await
-            .map_err(|_| outage())?;
+        let topped = ledger.top_up(&id, additional).await.map_err(|_| outage())?;
         security_audit_event(
             AuditKind::OwnDataBudget,
             Some(tenant),
@@ -392,11 +414,12 @@ impl ConnectorQueryService {
         tenant: TenantId,
         connector: &ConnectorSlug,
     ) -> Result<BudgetState, ApiError> {
+        let ledger = self.own_data_ledger(tenant, connector, "charge")?;
         let id = own_data_budget_id(tenant, connector);
-        let mut charged = self.own_data_budgets.charge(&id, OWN_DATA_QUERY_COST).await;
+        let mut charged = ledger.charge(&id, OWN_DATA_QUERY_COST).await;
         if matches!(charged, Err(BudgetError::UnknownGrant)) {
-            charged = match self.own_data_budgets.open(&id, self.own_data_limit).await {
-                Ok(_) => self.own_data_budgets.charge(&id, OWN_DATA_QUERY_COST).await,
+            charged = match ledger.open(&id, self.own_data_limit).await {
+                Ok(_) => ledger.charge(&id, OWN_DATA_QUERY_COST).await,
                 Err(_) => Err(BudgetError::Unavailable),
             };
         }
@@ -1589,6 +1612,23 @@ mod tests {
     }
 
     const COHORT_SQL: &str = "SELECT condition, COUNT(*) AS n FROM cohorts GROUP BY condition";
+
+    /// A service given no own-data ledger, as a release build is until its
+    /// wiring passes the durable one, refuses ZK own-data queries and
+    /// top-ups (503) instead of keeping budgets that reset on restart.
+    #[tokio::test]
+    async fn without_an_own_data_ledger_zk_queries_and_top_ups_are_refused() {
+        let (mut service, tenant, dataset) = one_slot_service().await;
+        service.own_data_budgets = None;
+        assert!(matches!(
+            service.query(tenant, &dataset, COHORT_SQL).await,
+            Err(ApiError::QueryUnavailable)
+        ));
+        assert!(matches!(
+            service.top_up_own_data_budget(tenant, &dataset, 1).await,
+            Err(ApiError::QueryUnavailable)
+        ));
+    }
 
     /// A panic in the engine unwinds through the query: the plaintext slot
     /// is released and the decrypted blobs are dropped (and zeroized, by
