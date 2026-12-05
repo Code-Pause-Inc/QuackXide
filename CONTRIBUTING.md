@@ -55,7 +55,10 @@ Every pull request runs:
   seal in Chromium (`docs/BENCHMARKS.md`), in the job summary (report only,
   never fails on the numbers);
 * the browser tests (`npm run test:browser`) in Chromium. Pushes to `main`
-  and a nightly run add Firefox and WebKit.
+  and a nightly run add Firefox and WebKit;
+* the steward's upload from the production build against the simulated TEE
+  in Chromium, then a check that the vault holds only ciphertext
+  (`scripts/test-browser-e2e.sh`, not a required check).
 
 Every cargo build, check, clippy and test command runs with `--locked`, so
 commit `Cargo.lock` (and `backend/fuzz/Cargo.lock`, which a workspace

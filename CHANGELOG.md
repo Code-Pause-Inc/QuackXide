@@ -8,6 +8,13 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* A browser end-to-end test in CI (#223 stage B). The `e2e (chromium)` job
+  runs `scripts/test-browser-e2e.sh`: the production frontend build, in
+  Chromium, enrolls its key and uploads a dataset to `enclave-api` on the
+  simulated TEE, and the vault then holds only the upload's `HPK2`
+  envelopes, its record and the enrolled key. The vault check is shared with
+  `scripts/test-simulated-tee.sh` (`scripts/check-vault.sh`).
+
 * A durable catalog (P62, #179; ADR 0016). `VaultCatalogRegistry` keeps
   listings, with their data dictionaries, and access requests in the
   registry store: a listing key per steward and dataset, a marker per
