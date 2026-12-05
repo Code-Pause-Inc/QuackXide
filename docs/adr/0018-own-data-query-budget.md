@@ -60,9 +60,11 @@ and a dataset with no objects. Charges are not refunded.
 **A separate ledger in the same store.** The registry store's budget
 ledger takes its path prefix as a parameter, and own-data budgets live in
 a second instance at `control/registry/own-data-budgets/{id}.json`. The
-id is a UUIDv5 of the tenant id and connector slug under a fixed
-namespace, so it is a `RecordId`, the same pair always maps to the same
-entry, and no own-data entry can collide with a grant's. The second
+id is a version-8 UUID made from the first 16 bytes of a domain-separated
+SHA-256 of the tenant id and connector slug, so it is a `RecordId`, the
+same pair always maps to the same entry, and no own-data entry can
+collide with a grant's. `sha2` is already a dependency; `uuid`'s v5 would
+add one. The second
 instance runs the existing `BudgetLedger` conformance suite. Development
 uses `InMemoryBudgetLedger`, as for research.
 
@@ -75,9 +77,12 @@ uses `InMemoryBudgetLedger`, as for research.
   (insert-if-absent, so a concurrent first query cannot reset spend) and
   charges again. A changed default applies only to new entries.
 * Top-ups go through a new route on the operator's tenant routes, behind
-  `require_admin`: it raises a tenant's budget for one connector by a
-  positive `additional`. A tenant's own token cannot raise its own budget.
-  A tenant asks the operator for more, outside the API.
+  `require_admin`:
+  `POST /admin/tenants/{tenant_id}/connectors/{slug}/query-budget` raises
+  a tenant's budget for one connector by a positive `additional`, opening
+  it at the default first if the tenant has not queried it yet. A
+  tenant's own token cannot raise its own budget. A tenant asks the
+  operator for more, outside the API.
 
 **Refusals and audit.**
 
@@ -86,7 +91,8 @@ uses `InMemoryBudgetLedger`, as for research.
   stay as they are.
 * A ledger that does not answer fails closed with 502
   (`ApiError::Backend`), never as exhaustion, as for research.
-* Every refused charge and every top-up writes an audit event.
+* Every refused charge and every top-up writes an `own_data.budget`
+  audit event under the tenant the budget belongs to.
 * In ZK mode, a successful response carries `budget_remaining`.
 
 ## Consequences
