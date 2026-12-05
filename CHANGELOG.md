@@ -546,6 +546,14 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+* An uploaded file whose embedded Arrow schema the Parquet reader cannot
+  convert, such as a list field without a child, is refused at query as a
+  stored fault (502, `backend`) instead of panicking the engine, which the
+  edge answered with its generic 500 (#303, P69). parquet 60 converts the
+  `ARROW:schema` with arrow-ipc's `try_fb_to_schema`, which returns an
+  error where 59's `fb_to_schema` panicked. The shared schema vector
+  `hint-list-without-child.parquet`, which the browser also refuses, and
+  an upload test hold it.
 * A steward's uploads take turns (P62, #179): an upload holds a lock per
   steward from reading the enrolled key to its commit, and enrollment
   takes it too, so two uploads to one dataset can no longer both pass the
@@ -640,6 +648,15 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+* DataFusion 56, `arrow` and `parquet` 60 and `object_store` 0.14 (P69,
+  ADR 0017), in `backend/Cargo.lock` and `backend/fuzz/Cargo.lock`.
+  `quick-xml` 0.41 and `zstd` 0.14 fix RUSTSEC-2026-0194 and -0195 and
+  RUSTSEC-2026-0391, -0398 and -0403, so `backend/deny.toml` no longer
+  ignores them. The GCS client keeps ring, the backend's one crypto
+  provider (`object_store`'s `gcp` feature would add aws-lc-rs, which
+  `backend/deny.toml` now bans), and trusts only the system's CA
+  certificates. The disclosure gate and its tests are unchanged;
+  `timezone`, the one new default function, is refused in gated queries.
 * Configuration can no longer turn cohort suppression off (P54, #173).
   `RESEARCH_MIN_COHORT_SIZE` has a compiled floor,
   `platform_config::MIN_COHORT_FLOOR`: 11 in release builds and 2 in `dev`

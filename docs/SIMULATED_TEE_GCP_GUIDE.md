@@ -88,7 +88,7 @@ ADR 0004 requires an off-the-shelf release mechanism, so production uses no Quac
 └──────────────────┘ └──────────────────┘
 ```
 
-`enclave-api` starts with an empty vault, which it keeps in a directory on the `enclave_vault` volume (`STORAGE_LOCAL_DIR`, which only `dev` builds accept); its data arrives as a steward upload. `fake-gcs-server` routes `object_store` 0.13's simple uploads (`PUT /{bucket}/{object}`) to its JSON upload handler and refuses them (still so in 1.56.1; #153), so the stack has no storage emulator; the GCS client is covered by `platform-storage`'s tests against local fake servers.
+`enclave-api` starts with an empty vault, which it keeps in a directory on the `enclave_vault` volume (`STORAGE_LOCAL_DIR`, which only `dev` builds accept); its data arrives as a steward upload. `fake-gcs-server` routes `object_store`'s simple uploads (`PUT /{bucket}/{object}`) to its JSON upload handler and refuses them (still so in 1.56.1; #153), so the stack has no storage emulator; the GCS client is covered by `platform-storage`'s tests against local fake servers.
 
 `setup_net` (not internal) connects `key-release-service` and `sim-attestation` to `127.0.0.1` ports, only so the test script can enroll a tenant key and wait for the simulator: Docker publishes no ports for containers that are only on an internal network.
 

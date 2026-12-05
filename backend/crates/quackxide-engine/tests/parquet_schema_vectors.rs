@@ -49,7 +49,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::Type;
 use platform_core::{ColumnType, DeclaredColumn, DeclaredSchema, QueryLimits, ZkMode};
-use quackxide_engine::{EngineSettings, QueryScope, column_type_of};
+use quackxide_engine::{EngineSettings, ParquetStage, QueryError, QueryScope, column_type_of};
 use serde_json::{Value, json};
 
 /// The key under which Arrow writers embed their schema in a Parquet footer.
@@ -868,6 +868,55 @@ fn hint_list_on_int64() -> Vec<u8> {
     )
 }
 
+/// A flat `INT64` column that the embedded Arrow schema names a list with
+/// no child: a valid IPC schema message that no Arrow writer makes, built by
+/// hand because an Arrow `List` always has one. arrow-ipc cannot convert it
+/// (#303).
+fn hint_list_without_child() -> Vec<u8> {
+    use arrow::ipc;
+    use base64::Engine as _;
+
+    let mut fbb = flatbuffers::FlatBufferBuilder::new();
+    let name = fbb.create_string("n");
+    let list = ipc::List::create(&mut fbb, &ipc::ListArgs {});
+    let no_children: [flatbuffers::WIPOffset<ipc::Field>; 0] = [];
+    let children = fbb.create_vector(&no_children);
+    let field = ipc::Field::create(
+        &mut fbb,
+        &ipc::FieldArgs {
+            name: Some(name),
+            nullable: false,
+            type_type: ipc::Type::List,
+            type_: Some(list.as_union_value()),
+            children: Some(children),
+            ..Default::default()
+        },
+    );
+    let fields = fbb.create_vector(&[field]);
+    let schema = ipc::Schema::create(
+        &mut fbb,
+        &ipc::SchemaArgs {
+            fields: Some(fields),
+            ..Default::default()
+        },
+    );
+    let message = ipc::Message::create(
+        &mut fbb,
+        &ipc::MessageArgs {
+            version: ipc::MetadataVersion::V5,
+            header_type: ipc::MessageHeader::Schema,
+            header: Some(schema.as_union_value()),
+            ..Default::default()
+        },
+    );
+    fbb.finish(message, None);
+    let hint = base64::engine::general_purpose::STANDARD.encode(fbb.finished_data());
+    raw_file(
+        vec![int64_column("n")],
+        vec![KeyValue::new(ARROW_SCHEMA_KEY.to_owned(), hint)],
+    )
+}
+
 /// A column whose name starts with a byte-order mark, as rows read from a
 /// UTF-8 CSV with Python's `csv` module carry it.
 fn bom_name() -> Vec<u8> {
@@ -1179,6 +1228,15 @@ fn cases() -> Vec<Case> {
             browser: "arrow_schema",
             write: hint_list_on_int64,
         },
+        refused(
+            "hint-list-without-child.parquet",
+            "A flat INT64 column that the embedded Arrow schema names a list with no child, which no \
+             Arrow writer makes. The Parquet reader refuses the file (#303); the browser refuses a \
+             nested type on a flat column.",
+            Enclave::Unreadable,
+            "arrow_schema",
+            hint_list_without_child,
+        ),
         Case {
             file: "bom-name.parquet",
             about: "A column whose name starts with a byte-order mark (U+FEFF), which both sides keep.",
@@ -1385,6 +1443,23 @@ fn a_browser_declaration_is_always_one_the_enclave_accepts() {
             assert_eq!(case.enclave, Enclave::Declares, "{}", case.file);
         }
     }
+}
+
+/// A query's footer read refuses an embedded schema the Parquet reader cannot
+/// convert as a stored fault, which the API answers with 502, never as a
+/// panic (#303).
+#[test]
+fn an_embedded_schema_the_reader_cannot_convert_is_a_stored_fault() {
+    let file = std::fs::read(fixtures_dir().join("hint-list-without-child.parquet"))
+        .expect("read fixture");
+    let schema = declared_schema(&[("n", ColumnType::Int64)]).expect("a valid declaration");
+    let err = scope()
+        .register_parquet_declared("t", &[&file], &schema, 3)
+        .expect_err("refused");
+    assert!(
+        matches!(err, QueryError::Parquet(ParquetStage::Metadata)),
+        "{err:?}"
+    );
 }
 
 /// Writes `fixtures/parquet/`: run with `--ignored` after changing a case.
