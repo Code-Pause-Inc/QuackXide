@@ -29,12 +29,12 @@ use platform_enclave::token::ReleasePolicy;
 use platform_enclave::{AttestationProvider, DevAttestation};
 use platform_storage::{ObjectStoreVault, TenantPaths, VaultStore};
 use platform_telemetry::capture::AuditCapture;
-use platform_tenancy::InMemoryTenantRegistry;
+use platform_tenancy::{BudgetLedger, InMemoryBudgetLedger, InMemoryTenantRegistry};
 use quackxide_engine::{EngineSettings, QueryLimits};
 
 use common::{
     RegistryOutage, app_state, assert_event, bearer, call, dev_attestation, grant_body,
-    json_header, post, send, synced_vault,
+    json_header, post, post_query, send, synced_vault,
 };
 
 const SECRET: &str = "audit-itest-secret";
@@ -2658,4 +2658,77 @@ fn assert_audited_once(
         capture.events()
     );
     assert_tenant_event(capture, "auth.decision", outcome, tenant, detail);
+}
+
+/// An app over `tenant`'s sealed QuickBooks sync, in ZK mode, whose
+/// own-data budgets are in `ledger` and start at `limit` (ADR 0018).
+async fn own_data_budget_app(
+    tenant: TenantId,
+    ledger: Arc<dyn BudgetLedger>,
+    limit: u64,
+) -> Router {
+    let keypair = TenantKeypair::generate(EnvelopeSuite::CURRENT);
+    let vault = synced_vault(tenant, &keypair, 1).await;
+    let query = ConnectorQueryService::new(
+        vault.clone(),
+        Arc::new(DevKeyProvider::new(tenant, keypair)),
+        dev_attestation(),
+        EngineSettings {
+            zk: ZkMode::Enabled,
+            max_concurrent_queries: 4,
+            limits: QueryLimits::default(),
+        },
+        false,
+    )
+    .with_min_cohort(2)
+    .with_own_data_budget(ledger, limit);
+    build_app(AppState {
+        query: Some(Arc::new(query)),
+        ..app_state(SECRET, vault)
+    })
+}
+
+const OWN_COUNT: &str =
+    r#"{"connector":"quickbooks","sql":"SELECT COUNT(*) AS n FROM quickbooks"}"#;
+
+/// An exhausted own-data budget is one `own_data.budget` "denied" record
+/// and no `engine.query`, which counts only queries charged and run; a
+/// ledger outage is one "failed" record that names the outage.
+#[tokio::test]
+async fn own_data_budget_refusals_and_outages_are_audited() {
+    let capture = AuditCapture::install();
+    let tenant = TenantId::generate();
+    let token = token_for(tenant);
+    let app = own_data_budget_app(tenant, Arc::new(InMemoryBudgetLedger::default()), 1).await;
+    let (status, _) = post_query(&app, Some(&token), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::OK);
+    let queries = count_kind(&capture, "engine.query");
+    let (status, _) = post_query(&app, Some(&token), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_tenant_event(
+        &capture,
+        "own_data.budget",
+        "denied",
+        tenant,
+        "exhausted connector=quickbooks limit=1 spent=1",
+    );
+    assert_eq!(count_kind(&capture, "engine.query"), queries);
+
+    let outage = TenantId::generate();
+    let app = own_data_budget_app(outage, Arc::new(RegistryOutage), 1).await;
+    let (status, _) = post_query(&app, Some(&token_for(outage)), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_tenant_event(
+        &capture,
+        "own_data.budget",
+        "failed",
+        outage,
+        "charge failed connector=quickbooks reason=ledger_unavailable",
+    );
+    assert_eq!(
+        count_kind(&capture, "own_data.budget"),
+        2,
+        "{:?}",
+        capture.events()
+    );
 }
