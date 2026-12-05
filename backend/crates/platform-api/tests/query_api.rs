@@ -34,7 +34,10 @@ use quackxide_engine::{EngineSettings, QueryLimits};
 
 use platform_tenancy::{BudgetLedger, InMemoryBudgetLedger, own_data_budget_id};
 
-use common::{RegistryOutage, app_state, bearer, dev_attestation, post_query, send, synced_vault};
+use common::{
+    RegistryOutage, admin_token, app_state, bearer, dev_attestation, post, post_query, send,
+    synced_vault,
+};
 
 const SECRET: &str = "query-itest-secret";
 
@@ -2049,4 +2052,100 @@ async fn an_own_data_budget_outage_fails_closed() {
     let (status, body) = post_query(&app, Some(&token_for(tenant)), OWN_COUNT).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
     assert_eq!(body["code"], "backend");
+}
+
+fn top_up_path(tenant: TenantId, slug: &str) -> String {
+    format!("/admin/tenants/{tenant}/connectors/{slug}/query-budget")
+}
+
+#[tokio::test]
+async fn the_operator_tops_up_an_exhausted_own_data_budget() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 1, false).await;
+    let token = token_for(tenant);
+    let (status, _) = post_query(&app, Some(&token), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_query(&app, Some(&token), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    let (status, body) = post(
+        &app,
+        &top_up_path(tenant, "quickbooks"),
+        &admin_token(SECRET),
+        r#"{"additional":2}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "tenant_id": tenant.to_string(), "connector": "quickbooks",
+            "limit": 3, "spent": 1, "remaining": 2,
+        })
+    );
+    let (status, body) = post_query(&app, Some(&token), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["budget_remaining"], 1);
+}
+
+#[tokio::test]
+async fn a_tenant_cannot_top_up_its_own_budget() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 1, false).await;
+    let (status, _) = post_query(&app, Some(&token_for(tenant)), OWN_COUNT).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post(
+        &app,
+        &top_up_path(tenant, "quickbooks"),
+        &token_for(tenant),
+        r#"{"additional":100}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        standing(ledger.as_ref(), tenant, "quickbooks").await,
+        Some((1, 1))
+    );
+}
+
+#[tokio::test]
+async fn a_top_up_before_the_first_query_raises_the_default() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 1, false).await;
+    let (status, body) = post(
+        &app,
+        &top_up_path(tenant, "quickbooks"),
+        &admin_token(SECRET),
+        r#"{"additional":5}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        standing(ledger.as_ref(), tenant, "quickbooks").await,
+        Some((6, 0))
+    );
+}
+
+#[tokio::test]
+async fn an_own_data_top_up_refuses_bad_input() {
+    let tenant = TenantId::generate();
+    let ledger = Arc::new(InMemoryBudgetLedger::default());
+    let app = app_with_own_data_budget(tenant, ZkMode::Enabled, ledger.clone(), 1, false).await;
+    let admin = admin_token(SECRET);
+    for (path, body) in [
+        (top_up_path(tenant, "quickbooks"), r#"{"additional":0}"#),
+        (top_up_path(tenant, "quickbooks"), r#"{"additional":-1}"#),
+        (top_up_path(tenant, "QuickBooks"), r#"{"additional":1}"#),
+        (
+            "/admin/tenants/not-a-tenant/connectors/quickbooks/query-budget".to_owned(),
+            r#"{"additional":1}"#,
+        ),
+    ] {
+        let (status, body) = post(&app, &path, &admin, body).await;
+        assert!(status.is_client_error(), "{path} {body}: {status}");
+    }
+    assert_eq!(standing(ledger.as_ref(), tenant, "quickbooks").await, None);
 }

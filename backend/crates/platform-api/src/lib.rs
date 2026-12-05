@@ -727,6 +727,10 @@ fn routes(state: AppState, timeouts: edge::EdgeTimeouts) -> Router {
             "/{tenant_id}/connectors/{slug}",
             post(admin_toggle_connector),
         )
+        .route(
+            "/{tenant_id}/connectors/{slug}/query-budget",
+            post(admin_top_up_own_data_budget),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), require_admin))
         .layer(total(timeouts.default));
 
@@ -883,6 +887,35 @@ async fn admin_toggle_connector(
     Ok(Json(
         admin::toggle_connector(provisioning, tenant, &slug, body.enabled).await?,
     ))
+}
+
+/// Operator raises a tenant's own-data query budget for one dataset
+/// (ADR 0018). Only the operator can: a tenant's own token, which a thief
+/// may hold, cannot raise the budget that bounds it.
+async fn admin_top_up_own_data_budget(
+    State(state): State<AppState>,
+    Path((tenant_id, slug)): Path<(String, String)>,
+    Json(req): Json<TopUpRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let service = query_service(&state)?;
+    let tenant: TenantId = tenant_id
+        .parse()
+        .map_err(|_| ApiError::BadRequest("invalid tenant id"))?;
+    let connector =
+        ConnectorSlug::new(&slug).map_err(|_| ApiError::BadRequest("invalid connector slug"))?;
+    if req.additional == 0 {
+        return Err(ApiError::BadRequest("top-up amount must be positive"));
+    }
+    let budget = service
+        .top_up_own_data_budget(tenant, &connector, req.additional)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "tenant_id": tenant.to_string(),
+        "connector": connector.as_str(),
+        "limit": budget.limit,
+        "spent": budget.spent,
+        "remaining": budget.remaining(),
+    })))
 }
 
 // ── Confidential query ───────────────────────────────────────────────────────

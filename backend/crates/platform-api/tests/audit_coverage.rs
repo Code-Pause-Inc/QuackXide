@@ -2692,8 +2692,9 @@ const OWN_COUNT: &str =
     r#"{"connector":"quickbooks","sql":"SELECT COUNT(*) AS n FROM quickbooks"}"#;
 
 /// An exhausted own-data budget is one `own_data.budget` "denied" record
-/// and no `engine.query`, which counts only queries charged and run; a
-/// ledger outage is one "failed" record that names the outage.
+/// and no `engine.query`, which counts only queries charged and run; an
+/// operator top-up is one "ok" record; a ledger outage is one "failed"
+/// record that names the outage.
 #[tokio::test]
 async fn own_data_budget_refusals_and_outages_are_audited() {
     let capture = AuditCapture::install();
@@ -2714,6 +2715,23 @@ async fn own_data_budget_refusals_and_outages_are_audited() {
     );
     assert_eq!(count_kind(&capture, "engine.query"), queries);
 
+    // The operator's top-up is audited under the tenant it raises.
+    let (status, _) = post(
+        &app,
+        &format!("/admin/tenants/{tenant}/connectors/quickbooks/query-budget"),
+        &common::admin_token(SECRET),
+        r#"{"additional":2}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_tenant_event(
+        &capture,
+        "own_data.budget",
+        "ok",
+        tenant,
+        "top_up connector=quickbooks added=2 limit=3",
+    );
+
     let outage = TenantId::generate();
     let app = own_data_budget_app(outage, Arc::new(RegistryOutage), 1).await;
     let (status, _) = post_query(&app, Some(&token_for(outage)), OWN_COUNT).await;
@@ -2727,7 +2745,7 @@ async fn own_data_budget_refusals_and_outages_are_audited() {
     );
     assert_eq!(
         count_kind(&capture, "own_data.budget"),
-        2,
+        3,
         "{:?}",
         capture.events()
     );
