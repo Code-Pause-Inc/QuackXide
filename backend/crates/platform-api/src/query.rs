@@ -31,6 +31,12 @@
 //! A gated query's memory and time refusals depend on rows that suppression
 //! withholds, so the caller gets them as a disclosure-control refusal
 //! ([`ApiError::GatedQueryLimit`]); only the audit event names the limit.
+//!
+//! A research query reads no dataset whose deletion its steward recorded
+//! (`snapshot::record_deletion`): until its charge it is refused exactly as
+//! a query without a grant, and once charged it fails closed (502) when it
+//! resolves the snapshot it would read, so it never answers with an empty
+//! or stale result.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -39,7 +45,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use bytes::Bytes;
 use platform_connectors::snapshot::{
-    SnapshotManifest, manifest_info, newest_manifest, object_info,
+    SnapshotManifest, deletion_recorded, manifest_info, newest_manifest, object_info,
 };
 use platform_connectors::upload::MAX_MANIFEST_BYTES;
 use platform_core::{
@@ -49,7 +55,7 @@ use platform_crypto::{CryptoError, EnvelopeSuite, SecretBytes, TenantKeypair, Te
 use platform_enclave::{AttestationProvider, fresh_nonce, gate_execution};
 use platform_storage::{SnapshotRecord, StorageError, TenantPaths, VaultPath, VaultStore};
 use platform_telemetry::{AuditKind, security_audit_event};
-use platform_tenancy::BudgetError;
+use platform_tenancy::{BudgetError, BudgetLedger, BudgetState, own_data_budget_id};
 use prometheus_client::metrics::histogram::Histogram;
 use quackxide_engine::{
     DisclosurePolicy, DisclosureRefusal, EngineSettings, MinCountThreshold, PercentRule,
@@ -239,6 +245,11 @@ pub struct ConnectorQueryService {
     plaintext_slots: Semaphore,
     /// Time spent waiting for a plaintext slot, exported as a metric.
     plaintext_wait: Histogram,
+    /// Own-data query budgets, one per tenant and dataset (ADR 0018),
+    /// charged only in ZK mode. None ⇒ ZK own-data queries refuse with 503.
+    own_data_budgets: Option<Arc<dyn BudgetLedger>>,
+    /// The limit a new own-data budget starts with (`OWN_DATA_QUERY_BUDGET`).
+    own_data_limit: u64,
     /// Replaces the disclosure threshold in this crate's unit tests, which
     /// make the engine panic mid-query. Not compiled into any other build.
     #[cfg(test)]
@@ -247,6 +258,9 @@ pub struct ConnectorQueryService {
 
 /// Budget units one research query consumes.
 const RESEARCH_QUERY_COST: u64 = 1;
+
+/// Budget units one own-data query consumes in ZK mode (ADR 0018).
+const OWN_DATA_QUERY_COST: u64 = 1;
 
 /// A research query over `steward`'s `connector`: sealed to the enclave
 /// (ADR 0010), or, in `dev` builds only, sent as plaintext.
@@ -257,29 +271,31 @@ pub struct ResearchRequest {
     sealed: Option<SealedMeta>,
 }
 
-/// What a sealed request adds: the grant it names and what the replay store
-/// records.
+/// What a sealed request adds: the grant it names, what the replay store
+/// records, and the checked key its result is sealed to.
 struct SealedMeta {
     grant_id: String,
     request_nonce: [u8; 32],
     envelope_digest: [u8; 32],
+    recipient: VerifiedRecipient,
 }
 
-impl ResearchRequest {
-    /// A plaintext query: the `dev` route and in-process callers.
-    #[cfg(feature = "dev")]
-    pub fn plain(steward: TenantId, connector: ConnectorSlug, sql: &str) -> Self {
-        Self {
-            steward,
-            connector,
-            sql: Zeroizing::new(sql.to_owned()),
-            sealed: None,
+impl SealedMeta {
+    /// The request fields the sealed result is bound to (ADR 0010).
+    fn binding<'a>(&'a self, sql: &'a str) -> ResultBinding<'a> {
+        ResultBinding {
+            grant_id: &self.grant_id,
+            request_nonce: &self.request_nonce,
+            sql,
+            schema_version: None,
         }
     }
 }
 
-impl From<OpenedQuery> for ResearchRequest {
-    fn from(opened: OpenedQuery) -> Self {
+impl ResearchRequest {
+    /// A sealed query, opened inside the enclave, whose recipient key
+    /// [`ConnectorQueryService::verify_recipient`] checked.
+    pub(crate) fn sealed(opened: OpenedQuery, recipient: VerifiedRecipient) -> Self {
         Self {
             steward: opened.steward,
             connector: opened.connector,
@@ -288,7 +304,19 @@ impl From<OpenedQuery> for ResearchRequest {
                 grant_id: opened.grant_id,
                 request_nonce: opened.request_nonce,
                 envelope_digest: opened.envelope_digest,
+                recipient,
             }),
+        }
+    }
+
+    /// A plaintext query: the `dev` route and in-process callers.
+    #[cfg(feature = "dev")]
+    pub fn plain(steward: TenantId, connector: ConnectorSlug, sql: &str) -> Self {
+        Self {
+            steward,
+            connector,
+            sql: Zeroizing::new(sql.to_owned()),
+            sealed: None,
         }
     }
 }
@@ -317,11 +345,124 @@ impl ConnectorQueryService {
             settings,
             require_attestation,
             research: None,
+            // In memory only in `dev` builds. A release build must be given
+            // the durable ledger, or budgets would reset on every restart.
+            #[cfg(feature = "dev")]
+            own_data_budgets: Some(Arc::new(platform_tenancy::InMemoryBudgetLedger::default())),
+            #[cfg(not(feature = "dev"))]
+            own_data_budgets: None,
+            own_data_limit: platform_config::DEFAULT_OWN_DATA_QUERY_BUDGET,
             min_cohort: platform_config::DEFAULT_MIN_COHORT_SIZE,
             dominance_percent: platform_config::DEFAULT_DOMINANCE_PERCENT,
             #[cfg(test)]
             disclosure_for_tests: None,
         }
+    }
+
+    /// Keep own-data query budgets in `ledger`, each starting at `limit`
+    /// (ADR 0018). Without this, a `dev` build keeps them in memory at the
+    /// default limit, and a release build refuses ZK own-data queries.
+    pub fn with_own_data_budget(mut self, ledger: Arc<dyn BudgetLedger>, limit: u64) -> Self {
+        self.own_data_budgets = Some(ledger);
+        self.own_data_limit = limit;
+        self
+    }
+
+    /// The own-data ledger, or 503 with a "failed" audit record when none
+    /// was given, never an unbudgeted query.
+    fn own_data_ledger(
+        &self,
+        tenant: TenantId,
+        connector: &ConnectorSlug,
+        action: &str,
+    ) -> Result<&dyn BudgetLedger, ApiError> {
+        self.own_data_budgets.as_deref().ok_or_else(|| {
+            security_audit_event(
+                AuditKind::OwnDataBudget,
+                Some(tenant),
+                "failed",
+                &format!("{action} failed connector={connector} reason=ledger_unconfigured"),
+            );
+            ApiError::QueryUnavailable
+        })
+    }
+
+    /// Raise `tenant`'s own-data budget for `connector` by `additional`, as
+    /// the operator does (ADR 0018). A budget not yet opened is opened at
+    /// the configured limit first.
+    pub async fn top_up_own_data_budget(
+        &self,
+        tenant: TenantId,
+        connector: &ConnectorSlug,
+        additional: u64,
+    ) -> Result<BudgetState, ApiError> {
+        let ledger = self.own_data_ledger(tenant, connector, "top_up")?;
+        let id = own_data_budget_id(tenant, connector);
+        let outage = || {
+            security_audit_event(
+                AuditKind::OwnDataBudget,
+                Some(tenant),
+                "failed",
+                &format!("top_up failed connector={connector} reason=ledger_unavailable"),
+            );
+            ApiError::Backend
+        };
+        ledger
+            .open(&id, self.own_data_limit)
+            .await
+            .map_err(|_| outage())?;
+        let topped = ledger.top_up(&id, additional).await.map_err(|_| outage())?;
+        security_audit_event(
+            AuditKind::OwnDataBudget,
+            Some(tenant),
+            "ok",
+            &format!(
+                "top_up connector={connector} added={} limit={}",
+                topped.added(),
+                topped.state.limit
+            ),
+        );
+        Ok(topped.state)
+    }
+
+    /// Charge one own-data query to `tenant`'s budget for `connector`,
+    /// opening the budget at the configured limit on its first query.
+    /// Exhaustion is 429; a ledger that does not answer fails closed, never
+    /// as exhaustion, since the unit may have been spent.
+    async fn charge_own_data(
+        &self,
+        tenant: TenantId,
+        connector: &ConnectorSlug,
+    ) -> Result<BudgetState, ApiError> {
+        let ledger = self.own_data_ledger(tenant, connector, "charge")?;
+        let id = own_data_budget_id(tenant, connector);
+        let mut charged = ledger.charge(&id, OWN_DATA_QUERY_COST).await;
+        if matches!(charged, Err(BudgetError::UnknownGrant)) {
+            charged = match ledger.open(&id, self.own_data_limit).await {
+                Ok(_) => ledger.charge(&id, OWN_DATA_QUERY_COST).await,
+                Err(_) => Err(BudgetError::Unavailable),
+            };
+        }
+        let (outcome, detail, refusal) = match charged {
+            Ok(state) => return Ok(state),
+            Err(BudgetError::Exhausted(state)) => (
+                "denied",
+                format!(
+                    "exhausted connector={connector} limit={} spent={}",
+                    state.limit, state.spent
+                ),
+                ApiError::OwnDataBudgetExhausted,
+            ),
+            // Just opened, so an entry that is still missing is the store's
+            // fault, as is one that did not answer.
+            Err(BudgetError::UnknownGrant | BudgetError::Unavailable) => (
+                "failed",
+                format!("charge failed connector={connector} reason=ledger_unavailable"),
+                ApiError::Backend,
+            ),
+        };
+        security_audit_event(AuditKind::OwnDataBudget, Some(tenant), outcome, &detail);
+        Err(refusal)
     }
 
     /// Attach a shared [`EnclaveIdentity`] (used when pairing with
@@ -361,29 +502,15 @@ impl ConnectorQueryService {
     /// Check a sealed research query's `recipient_key`, as
     /// [`crate::sealed::open_sealed`] parsed it, against the key enrolled for
     /// `researcher` (ADR 0010 "Recipient key"), before any grant check or
-    /// budget charge: [`crate::sealed::verify_recipient`] in this build. A
-    /// release build refuses with 503 until create-once enrollment (P33);
-    /// otherwise no enrolled key or another key is a 403, and an enrollment
-    /// record that fails verification a 500. Every refusal is audited.
+    /// budget charge: [`crate::sealed::verify_recipient`]. No enrolled key or
+    /// another key is a 403, and an enrollment record that fails verification
+    /// a 500. Every refusal is audited.
     pub async fn verify_recipient(
         &self,
         researcher: TenantId,
         recipient: &TenantPublicKey,
     ) -> Result<VerifiedRecipient, ApiError> {
-        crate::sealed::verify_recipient(cfg!(feature = "dev"), &*self.vault, researcher, recipient)
-            .await
-    }
-
-    /// Seal a research result to `recipient` and sign it with this key set
-    /// (ADR 0010 "Sealed and signed result"). `payload` is the whole response
-    /// body [`research_query`](Self::research_query) returns.
-    pub fn seal_research_result(
-        &self,
-        recipient: &VerifiedRecipient,
-        binding: &ResultBinding<'_>,
-        payload: &SecretBytes,
-    ) -> Result<SealedQueryResponse, ApiError> {
-        crate::sealed::seal_and_sign(&self.identity, recipient, binding, payload.expose())
+        crate::sealed::verify_recipient(&*self.vault, researcher, recipient).await
     }
 
     /// Enable research queries, which check grants and charge budgets
@@ -635,17 +762,36 @@ impl ConnectorQueryService {
     /// fit the upload route's manifest bound. Both input limits are checked
     /// again on what the manifest lists, cumulatively, before each object
     /// is opened.
+    ///
+    /// A researcher's query then refuses a dataset whose deletion is
+    /// recorded (502). The marker is read after the snapshot is resolved:
+    /// a deletion records it before it deletes any manifest, so a snapshot
+    /// a deletion has already removed is never taken for one that was never
+    /// committed, which would answer with an empty result. A deletion
+    /// recorded after this check deletes the objects this then reads, which
+    /// fails closed (502), or lands after they are read.
     async fn decrypt_dataset(
         &self,
         owner: TenantId,
         dataset: &ConnectorSlug,
+        reader: Reader,
     ) -> Result<DecryptedDataset, ApiError> {
+        let current = self.current_snapshot(owner, dataset).await?;
+        if reader == Reader::Researcher && deletion_recorded(&*self.vault, owner, dataset).await? {
+            security_audit_event(
+                AuditKind::DataAccess,
+                Some(owner),
+                "denied",
+                &format!("research query refused dataset={dataset} reason=dataset_deleted"),
+            );
+            return Err(ApiError::Backend);
+        }
         let Some(CurrentSnapshot {
             version,
             manifest: path,
             suite,
             declared,
-        }) = self.current_snapshot(owner, dataset).await?
+        }) = current
         else {
             return Ok(DecryptedDataset::default());
         };
@@ -725,6 +871,7 @@ impl ConnectorQueryService {
         &self,
         owner: TenantId,
         dataset: &ConnectorSlug,
+        reader: Reader,
         settings: EngineSettings,
         disclosure: Option<Disclosure>,
         sql: &str,
@@ -736,7 +883,7 @@ impl ConnectorQueryService {
         let timeout = settings.limits.timeout;
         let work = async {
             let decrypted = self
-                .decrypt_dataset(owner, dataset)
+                .decrypt_dataset(owner, dataset, reader)
                 .await
                 .map_err(Stopped::before_engine)?;
             let objects = decrypted.blobs.len();
@@ -772,9 +919,23 @@ impl ConnectorQueryService {
     ) -> Result<Value, ApiError> {
         let tee_platform = platform_label(self.gate(tenant, "query").await?);
         let zk_mode = self.settings.zk.is_enabled();
+        // Charged after the gate and before key release and decryption, as
+        // a research query is: every refusal or failure from here on costs
+        // the unit, and none is refunded (ADR 0018).
+        let budget = match zk_mode {
+            true => Some(self.charge_own_data(tenant, connector).await?),
+            false => None,
+        };
         let disclosure = zk_mode.then(|| self.disclosure());
         let ran = self
-            .decrypt_and_run(tenant, connector, self.settings.clone(), disclosure, sql)
+            .decrypt_and_run(
+                tenant,
+                connector,
+                Reader::Owner,
+                self.settings.clone(),
+                disclosure,
+                sql,
+            )
             .await
             .map_err(|stopped| {
                 let err = stopped.audit(
@@ -797,10 +958,13 @@ impl ConnectorQueryService {
                 "ok",
                 &format!("connector={connector} objects=0 (no data)"),
             );
-            return Ok(json!({
-                "rows": [], "row_count": 0, "suppressed_rows": 0, "object_count": 0,
-                "zk_mode": zk_mode, "tee_platform": tee_platform,
-            }));
+            return Ok(with_budget(
+                json!({
+                    "rows": [], "row_count": 0, "suppressed_rows": 0, "object_count": 0,
+                    "zk_mode": zk_mode, "tee_platform": tee_platform,
+                }),
+                budget.as_ref(),
+            ));
         }
         let row_count = rows.as_array().map(Vec::len).unwrap_or(0);
         security_audit_event(
@@ -812,16 +976,42 @@ impl ConnectorQueryService {
                  suppressed={suppressed} zk={zk_mode}"
             ),
         );
-        Ok(json!({
-            "rows": rows, "row_count": row_count, "suppressed_rows": suppressed,
-            "object_count": object_count, "zk_mode": zk_mode, "tee_platform": tee_platform,
-        }))
+        Ok(with_budget(
+            json!({
+                "rows": rows, "row_count": row_count, "suppressed_rows": suppressed,
+                "object_count": object_count, "zk_mode": zk_mode, "tee_platform": tee_platform,
+            }),
+            budget.as_ref(),
+        ))
     }
 
     fn research(&self) -> Result<&ResearchService, ApiError> {
         self.research
             .as_deref()
             .ok_or(ApiError::ResearchUnavailable)
+    }
+
+    /// Refuse `researcher`'s query on `steward`'s `connector` exactly as a
+    /// query without a grant is refused (403, an `auth.decision` denial) if
+    /// the steward deleted the dataset. Free: it runs before the charge.
+    async fn refuse_deleted(
+        &self,
+        researcher: TenantId,
+        steward: TenantId,
+        connector: &ConnectorSlug,
+    ) -> Result<(), ApiError> {
+        if !deletion_recorded(&*self.vault, steward, connector).await? {
+            return Ok(());
+        }
+        security_audit_event(
+            AuditKind::AuthDecision,
+            Some(researcher),
+            "denied",
+            &format!(
+                "grant refused steward={steward} connector={connector} reason=dataset_deleted"
+            ),
+        );
+        Err(ApiError::GrantRefused)
     }
 
     /// Run a disclosure-controlled aggregate query by `researcher` over
@@ -861,6 +1051,10 @@ impl ConnectorQueryService {
             );
             return Err(ApiError::GrantRefused);
         };
+        // A grant on a dataset its steward deleted grants nothing: the same
+        // refusal, byte for byte, as no grant at all. Read only for a
+        // granted researcher, so an ungranted probe touches no storage.
+        self.refuse_deleted(researcher, steward, connector).await?;
 
         let tee_platform = platform_label(self.gate(researcher, "research query").await?);
 
@@ -868,6 +1062,20 @@ impl ConnectorQueryService {
         // the steward's key can never open costs no budget. Only a check:
         // the query reads the snapshot that is current once it holds a slot.
         self.current_snapshot(steward, connector).await?;
+        // Checked again once the snapshot is resolved, so a deletion that
+        // landed since the grant check is refused before the charge too.
+        self.refuse_deleted(researcher, steward, connector).await?;
+
+        // The result's `info` is computed again when sealing; checked here so
+        // that after the charge only a sealing fault can fail.
+        if let Some(meta) = &sealed {
+            crate::sealed::result_info(
+                meta.recipient.key().suite(),
+                meta.recipient.researcher(),
+                &meta.binding(&sql),
+            )
+            .map_err(|_| ApiError::Backend)?;
+        }
 
         let guard = match &sealed {
             None => None,
@@ -985,6 +1193,7 @@ impl ConnectorQueryService {
                 .decrypt_and_run(
                     steward,
                     connector,
+                    Reader::Researcher,
                     research_settings,
                     Some(self.disclosure()),
                     &sql,
@@ -1055,6 +1264,12 @@ impl ConnectorQueryService {
             crate::sealed::to_json_zeroizing(&body)
                 .map(|mut json| SecretBytes::new(std::mem::take(&mut *json)))
                 .map_err(|_| ApiError::Backend)
+        })
+        // A sealed request's result leaves sealed to its recipient and
+        // signed, and the replay store keeps those bytes, never the rows.
+        .and_then(|body| match &sealed {
+            None => Ok(body),
+            Some(meta) => self.seal_result(meta, &sql, &body),
         });
         if let Some(guard) = guard {
             // A refused charge spent nothing: the nonce is dropped, so an
@@ -1072,6 +1287,25 @@ impl ConnectorQueryService {
             guard.finish(stored, Instant::now());
         }
         outcome
+    }
+
+    /// `body` sealed to `meta`'s recipient and signed (ADR 0010 "Sealed and
+    /// signed result"): the serialized [`SealedQueryResponse`].
+    fn seal_result(
+        &self,
+        meta: &SealedMeta,
+        sql: &str,
+        body: &SecretBytes,
+    ) -> Result<SecretBytes, ApiError> {
+        let response = crate::sealed::seal_and_sign(
+            &self.identity,
+            &meta.recipient,
+            &meta.binding(sql),
+            body.expose(),
+        )?;
+        serde_json::to_vec::<SealedQueryResponse>(&response)
+            .map(SecretBytes::new)
+            .map_err(|_| ApiError::Backend)
     }
 
     /// [`research_query`](Self::research_query) in a task of its own, so a
@@ -1102,6 +1336,19 @@ fn platform_label(platform: platform_enclave::TeePlatform) -> &'static str {
 /// Decrypted dataset objects. Each element zeroizes on drop, so no exit
 /// path (error, early return, or cancellation) leaves plaintext behind.
 type DecryptedObjects = Vec<SecretBytes>;
+
+/// Whose query reads a dataset, which decides whether its deletion stops
+/// the read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    /// The tenant's own query (`POST /api/v1/query`), which reads what is
+    /// committed: a deleted dataset holds nothing once its manifests are
+    /// gone.
+    Owner,
+    /// A researcher's query under a grant, which reads nothing of a dataset
+    /// whose deletion is recorded.
+    Researcher,
+}
 
 /// A committed snapshot whose record [`ConnectorQueryService::current_snapshot`]
 /// has checked, not yet opened.
@@ -1288,6 +1535,14 @@ async fn run_scoped(
 /// other limits keep their responses: the slot wait reads no data, the
 /// input and decode limits depend only on the dataset and the columns the
 /// SQL reads, and the result limits only on the rows released.
+/// An own-data response, with `budget_remaining` when the query was charged.
+fn with_budget(mut body: Value, budget: Option<&BudgetState>) -> Value {
+    if let Some(budget) = budget {
+        body["budget_remaining"] = budget.remaining().into();
+    }
+    body
+}
+
 fn gated_refusal(err: ApiError) -> ApiError {
     match err {
         ApiError::QueryLimit(limit @ (QueryLimit::Memory | QueryLimit::Time)) => {
@@ -1361,6 +1616,7 @@ mod tests {
 
     use arrow::array::{Int64Array, RecordBatch, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
+    use base64::Engine as _;
     use futures::FutureExt;
     use parquet::arrow::ArrowWriter;
     use platform_connectors::snapshot::SnapshotWriter;
@@ -1471,6 +1727,23 @@ mod tests {
 
     const COHORT_SQL: &str = "SELECT condition, COUNT(*) AS n FROM cohorts GROUP BY condition";
 
+    /// A service given no own-data ledger, as a release build is until its
+    /// wiring passes the durable one, refuses ZK own-data queries and
+    /// top-ups (503) instead of keeping budgets that reset on restart.
+    #[tokio::test]
+    async fn without_an_own_data_ledger_zk_queries_and_top_ups_are_refused() {
+        let (mut service, tenant, dataset) = one_slot_service().await;
+        service.own_data_budgets = None;
+        assert!(matches!(
+            service.query(tenant, &dataset, COHORT_SQL).await,
+            Err(ApiError::QueryUnavailable)
+        ));
+        assert!(matches!(
+            service.top_up_own_data_budget(tenant, &dataset, 1).await,
+            Err(ApiError::QueryUnavailable)
+        ));
+    }
+
     /// A panic in the engine unwinds through the query: the plaintext slot
     /// is released and the decrypted blobs are dropped (and zeroized, by
     /// type) on the way out, so the next query runs.
@@ -1565,6 +1838,24 @@ mod tests {
             .ok()
             .expect("grant");
         let grant_id = grant["grant_id"].as_str().expect("grant id").to_owned();
+        // The researcher's enrolled key, which the sealed request names.
+        let keypair =
+            platform_crypto::TenantKeypair::generate(platform_crypto::EnvelopeSuite::Hpk2);
+        let key = keypair.public_key();
+        let record = crate::EnrollmentRecord {
+            hpke_public_key_b64: crate::B64.encode(key.to_raw()),
+            key_id: key.fingerprint(),
+            suite: key.suite().name().to_owned(),
+            created_at_unix: 1,
+        };
+        stack
+            .vault()
+            .put(
+                &platform_storage::TenantPaths::tenant_enrollment(researcher),
+                bytes::Bytes::from(serde_json::to_vec(&record).expect("json")),
+            )
+            .await
+            .expect("put");
         let mut service = stack.query_service(
             EngineSettings {
                 zk: ZkMode::Disabled,
@@ -1581,6 +1872,11 @@ mod tests {
             k: 2,
         }));
         let service = Arc::new(service);
+        let recipient = service
+            .verify_recipient(researcher, &key)
+            .await
+            .ok()
+            .expect("enrolled");
         let spent = || async {
             research
                 .budget_state(steward, &grant_id)
@@ -1598,6 +1894,7 @@ mod tests {
                 grant_id: grant_id.clone(),
                 request_nonce: [4; 32],
                 envelope_digest: [5; 32],
+                recipient: recipient.clone(),
             }),
         };
 
@@ -1671,7 +1968,20 @@ mod tests {
         .expect("the sealed query finished")
         .ok()
         .expect("the stored result");
-        let body: serde_json::Value = serde_json::from_slice(body.expose()).expect("json");
+        // The stored result is sealed to the enrolled key.
+        let response: SealedQueryResponse = serde_json::from_slice(body.expose()).expect("json");
+        let binding = ResultBinding {
+            grant_id: &grant_id,
+            request_nonce: &[4; 32],
+            sql: COHORT_SQL,
+            schema_version: None,
+        };
+        let info = crate::sealed::result_info(key.suite(), researcher, &binding).expect("info");
+        let frame = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&response.sealed_result)
+            .expect("frame");
+        let opened = keypair.open_envelope(&info, &frame).expect("opens");
+        let body: serde_json::Value = serde_json::from_slice(opened.expose()).expect("json");
         assert_eq!(
             body["rows"],
             serde_json::json!([{ "condition": "flu", "n": 3 }])

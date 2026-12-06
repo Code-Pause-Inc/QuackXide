@@ -16,6 +16,13 @@
 //! one, and a dataset removed meanwhile is not listed. Refusals: no or
 //! non-access token (401), more datasets or objects than the cap (422), and
 //! a storage failure (503 or 502, never an empty list).
+//!
+//! Deleting a dataset (`DELETE /api/v1/datasets/{dataset}`): nothing of it
+//! is left, listed or publishable, and its name is not used again (409).
+//! Refusals: a dataset the steward does not hold (404), a malformed id
+//! (400), no or non-access token (401), and no research service (503).
+//! `research_api.rs` covers what a deletion does to grants, requests and
+//! queries, and a deletion stopped partway.
 
 mod common;
 
@@ -1165,7 +1172,8 @@ async fn an_enrollment_waits_for_an_upload_in_flight() {
 
 /// What a tenant that holds no dataset is sent, with the default
 /// `DATASET_MAX_MIB` of 64.
-const EMPTY_LISTING: &[u8] = br#"{"datasets":[],"dataset_max_bytes":67108864}"#;
+const EMPTY_LISTING: &[u8] =
+    br#"{"datasets":[],"unfinished_deletions":[],"dataset_max_bytes":67108864}"#;
 
 /// `GET /api/v1/datasets`, as `token` if given.
 async fn list_datasets(app: &Router, token: Option<&str>) -> (StatusCode, HeaderMap, Vec<u8>) {
@@ -1508,7 +1516,7 @@ async fn the_listing_gives_the_configured_upload_size_limit() {
         (status, body.as_slice()),
         (
             StatusCode::OK,
-            br#"{"datasets":[],"dataset_max_bytes":3145728}"#.as_slice()
+            br#"{"datasets":[],"unfinished_deletions":[],"dataset_max_bytes":3145728}"#.as_slice()
         )
     );
 }
@@ -1819,4 +1827,171 @@ async fn a_storage_failure_while_reading_a_dataset_again_is_503() {
         String::from_utf8_lossy(&body)
     );
     assert!(headers.contains_key(header::RETRY_AFTER));
+}
+
+// ── Deleting a dataset ──
+
+/// `DELETE /api/v1/datasets/{dataset}`, as `token` if given.
+async fn delete_dataset(
+    app: &Router,
+    token: Option<&str>,
+    dataset: &str,
+) -> (StatusCode, serde_json::Value) {
+    let headers: Vec<_> = token.map(common::bearer).into_iter().collect();
+    common::send_json(
+        app,
+        "DELETE",
+        &format!("/api/v1/datasets/{dataset}"),
+        &headers,
+        Vec::new(),
+    )
+    .await
+}
+
+/// The steward's unfinished deletions, as the listing gives them.
+async fn unfinished_deletions(app: &Router, token: &str) -> serde_json::Value {
+    let (status, _, body) = list_datasets(app, Some(token)).await;
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["unfinished_deletions"].clone()
+}
+
+/// A deleted upload leaves nothing stored and is no longer listed or
+/// publishable, and its name is not used again: an upload to it is refused
+/// with 409 `dataset_deleted` and stores nothing, while another name
+/// uploads as before.
+#[tokio::test]
+async fn an_upload_to_a_deleted_dataset_is_409_and_stores_nothing() {
+    let vault = in_memory();
+    let (app, steward) = app_over(vault.clone());
+    let first = cohorts_upload(steward.tenant, &steward.key, DATASET, None);
+    assert_eq!(upload(&app, &steward, &first).await, StatusCode::OK);
+
+    let (status, body) = delete_dataset(&app, Some(&steward.token), DATASET).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "dataset": DATASET,
+            "listings_withdrawn": 0,
+            "requests_denied": 0,
+            "grants_revoked": 0,
+            "manifests_deleted": 1,
+            "objects_deleted": 2,
+        })
+    );
+    assert_eq!(snapshot_paths(&*vault, steward.tenant).await, (0, 0, 0));
+    assert!(listed(&app, &steward.token).await.is_empty());
+    assert!(!publishable(&app, &steward, DATASET).await);
+
+    let again = cohorts_upload(steward.tenant, &steward.key, DATASET, Some(&first.version));
+    let (status, body) = put_upload(&app, Some(&steward.token), DATASET, again.body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": "this dataset was deleted; upload under another name",
+            "code": "dataset_deleted",
+        })
+    );
+    assert_eq!(snapshot_paths(&*vault, steward.tenant).await, (0, 0, 0));
+    assert_eq!(
+        unfinished_deletions(&app, &steward.token).await,
+        serde_json::json!([]),
+        "the refused upload stored nothing"
+    );
+
+    let renamed = cohorts_upload(steward.tenant, &steward.key, "upload_cohorts_v2", None);
+    let (status, body) = put_upload(
+        &app,
+        Some(&steward.token),
+        "upload_cohorts_v2",
+        renamed.body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A dataset the steward does not hold is 404, whatever is stored under
+/// its name that never committed, and its deletion is not recorded: a later
+/// upload to it goes through.
+#[tokio::test]
+async fn deleting_a_dataset_the_steward_does_not_hold_is_404() {
+    let vault = in_memory();
+    let (app, steward) = app_over(vault.clone());
+    // An object a write that stopped before its manifest left.
+    let stopped = cohorts_upload(steward.tenant, &steward.key, DATASET, None);
+    vault
+        .put(
+            &TenantPaths::connector_snapshot_object(
+                steward.tenant,
+                &slug(),
+                &stopped.version,
+                ObjectId::generate(),
+            ),
+            Bytes::from_static(b"sealed"),
+        )
+        .await
+        .expect("put");
+    for dataset in [DATASET, "upload_never", "quickbooks"] {
+        let (status, body) = delete_dataset(&app, Some(&steward.token), dataset).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{dataset}: {body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "not found", "code": "not_found" })
+        );
+    }
+    assert_eq!(
+        unfinished_deletions(&app, &steward.token).await,
+        serde_json::json!([])
+    );
+    assert_eq!(upload(&app, &steward, &stopped).await, StatusCode::OK);
+}
+
+/// A malformed dataset id is refused from the request alone (400), and a
+/// request without an access token (401), before anything is read.
+#[tokio::test]
+async fn a_malformed_or_unauthenticated_deletion_is_refused() {
+    let vault = in_memory();
+    let app = build_app(AppState {
+        jwt: Some(Arc::new(common::rs256_verifier())),
+        ..app_state(SECRET, vault.clone())
+    });
+    let token = common::rs256_token(TokenType::Access, false);
+    for dataset in ["Upload_cohorts", "upload.cohorts", "upload_%2e%2e"] {
+        let (status, body) = delete_dataset(&app, Some(&token), dataset).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{dataset}: {body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "invalid dataset id", "code": "malformed_request" })
+        );
+    }
+    let (status, _) = delete_dataset(&app, None, DATASET).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for token_type in [TokenType::Preauth, TokenType::Refresh] {
+        let token = common::rs256_token(token_type, false);
+        let (status, _) = delete_dataset(&app, Some(&token), DATASET).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token_type:?}");
+    }
+}
+
+/// A deletion withdraws access before it deletes anything, so without the
+/// research service it refuses (503 `research_unavailable`) and leaves the
+/// dataset as it was: held, queryable and not marked deleted.
+#[tokio::test]
+async fn deleting_without_the_research_service_is_503_and_changes_nothing() {
+    let vault = in_memory();
+    let (app, steward) = app_over(vault.clone());
+    let sealed = cohorts_upload(steward.tenant, &steward.key, DATASET, None);
+    assert_eq!(upload(&app, &steward, &sealed).await, StatusCode::OK);
+    let without = build_app(app_state(SECRET, vault.clone()));
+
+    let (status, body) = delete_dataset(&without, Some(&steward.token), DATASET).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "research_unavailable");
+    assert_eq!(snapshot_paths(&*vault, steward.tenant).await, (1, 1, 1));
+    assert_eq!(listed(&app, &steward.token).await.len(), 1);
+    let (status, body) = count(&app, &steward).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["object_count"], 1);
 }

@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use platform_core::{ConnectorSlug, RecordId, TenantId};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::TenancyError;
 
@@ -59,6 +61,22 @@ impl ToppedUp {
             .limit
             .saturating_sub(self.prior_limit.unwrap_or(0))
     }
+}
+
+/// The ledger id of `tenant`'s own-data query budget for `connector`
+/// (ADR 0018): the same pair always names the same entry, and the id is a
+/// [`RecordId`], so the durable ledger can store it.
+pub fn own_data_budget_id(tenant: TenantId, connector: &ConnectorSlug) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"quackxide own-data budget v1\0");
+    hasher.update(tenant.to_string().as_bytes());
+    // A slug never contains NUL, so the pair is read back unambiguously.
+    hasher.update(b"\0");
+    hasher.update(connector.as_str().as_bytes());
+    let digest = hasher.finalize();
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    RecordId::derived(id).to_string()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -235,6 +253,27 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn own_data_budget_ids_are_record_ids_one_per_tenant_and_dataset() {
+        let tenant: TenantId = "6f2c8a2e-1111-4222-8333-444455556666"
+            .parse()
+            .expect("tenant");
+        let other: TenantId = "0d9e7c66-2222-4333-8444-555566667777"
+            .parse()
+            .expect("tenant");
+        let health = ConnectorSlug::new("health").expect("slug");
+        let labs = ConnectorSlug::new("labs").expect("slug");
+        let id = own_data_budget_id(tenant, &health);
+        assert!(id.parse::<RecordId>().is_ok(), "{id}");
+        assert_eq!(id, own_data_budget_id(tenant, &health));
+        assert_ne!(id, own_data_budget_id(tenant, &labs));
+        assert_ne!(id, own_data_budget_id(other, &health));
+        // Pinned: a changed derivation would orphan every stored budget.
+        assert_eq!(id, PINNED_OWN_DATA_BUDGET_ID);
+    }
+
+    const PINNED_OWN_DATA_BUDGET_ID: &str = "86a7aa6c-532a-86b8-9841-0214a159e7b6";
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn in_memory_ledger_passes_the_conformance_checks() {

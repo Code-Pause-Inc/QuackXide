@@ -50,3 +50,4 @@ What becomes easier or harder, and what must now be true.
 * [0016. Registry store: versioned records in the vault bucket](0016-registry-store.md)
 * [0017. Upgrade DataFusion to 56, Arrow and Parquet to 60, and `object_store` to 0.14](0017-datafusion-56-upgrade.md):
   replaces 0008's versions
+* [0018. A query budget on own-data queries](0018-own-data-query-budget.md)

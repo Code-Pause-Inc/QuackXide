@@ -34,7 +34,10 @@ pub mod catalog;
 pub mod conformance;
 pub mod grants;
 pub mod store;
-pub use budget::{BudgetError, BudgetLedger, BudgetState, InMemoryBudgetLedger, Opened, ToppedUp};
+pub use budget::{
+    BudgetError, BudgetLedger, BudgetState, InMemoryBudgetLedger, Opened, ToppedUp,
+    own_data_budget_id,
+};
 pub use catalog::{
     AccessRequest, CatalogError, CatalogRegistry, DataDictionary, DatasetListing, DictionaryColumn,
     InMemoryCatalogRegistry, ListingDetails, RequestStatus, Resolution,

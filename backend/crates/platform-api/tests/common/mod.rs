@@ -23,7 +23,10 @@ use parquet::arrow::ArrowWriter;
 use platform_api::dev::DevResearchStack;
 use platform_api::key_release::{AttestationBundle, KeyWire};
 use platform_api::research::{ResearchService, ResearchStores};
-use platform_api::sealed::{SealedQueryPlaintext, seal_query};
+use platform_api::sealed::{
+    ResultBinding, SEALED_RESPONSE_VERSION, SealedQueryPlaintext, SealedQueryResponse, result_info,
+    seal_query,
+};
 use platform_api::{AppState, build_app};
 use platform_auth::{GeneratedKeypair, JwtVerifier, TokenSigner, TokenType};
 use platform_config::PlatformConfig;
@@ -376,6 +379,49 @@ pub async fn research_app_with_stores(
     };
     let research = Arc::new(ResearchService::new(stores, vault.clone(), 5, 100));
     let service = stack.query_service(settings, research.clone());
+    build_app(AppState {
+        research: Some(research),
+        query: Some(Arc::new(service)),
+        ..app_state(secret, vault)
+    })
+}
+
+/// As [`research_app`], over `vault`, which gets the steward's `health`
+/// dataset, with `stores` in place of the in-memory research stores and
+/// the query gate's `attestation`, so a test can inspect or fault the
+/// vault, hook a registry, or act while a query attests.
+pub async fn research_app_over(
+    secret: &str,
+    steward: TenantId,
+    steward_keypair: TenantKeypair,
+    vault: Arc<dyn VaultStore>,
+    stores: ResearchStores,
+    attestation: Arc<dyn AttestationProvider>,
+) -> Router {
+    let connector = ConnectorSlug::new("health").expect("slug");
+    let mut stack = DevResearchStack::with_vault(vault);
+    stack
+        .commit_snapshot(
+            steward,
+            steward_keypair,
+            &connector,
+            "cohorts",
+            &cohorts_parquet(),
+        )
+        .await
+        .expect("commit");
+    let vault = stack.vault();
+    let research = Arc::new(ResearchService::new(stores, vault.clone(), 5, 100));
+    let service = stack.query_service_with_attestation(
+        EngineSettings {
+            zk: ZkMode::Disabled, // research mode forces ZK on regardless
+            max_concurrent_queries: 4,
+            limits: QueryLimits::default(),
+        },
+        research.clone(),
+        attestation,
+        false,
+    );
     build_app(AppState {
         research: Some(research),
         query: Some(Arc::new(service)),
@@ -1002,6 +1048,9 @@ impl GrantRegistry for RegistryOutage {
     async fn revoke(&self, _: TenantId, _: &str) -> Result<Option<DatasetGrant>, TenancyError> {
         Err(TenancyError::Unavailable)
     }
+    async fn revoke_all(&self, _: TenantId, _: &str) -> Result<Vec<DatasetGrant>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
     async fn list_for(&self, _: TenantId) -> Result<Vec<DatasetGrant>, TenancyError> {
         Err(TenancyError::Unavailable)
     }
@@ -1151,32 +1200,39 @@ pub async fn attestation_bundle(app: &Router) -> AttestationBundle {
     serde_json::from_value(body).expect("bundle")
 }
 
-/// A sealed request body, as the researcher's browser builds it.
+/// A sealed request body, as the researcher's browser builds it, and the
+/// browser's checks on the sealed result.
 pub struct Sealer {
     pub bundle: AttestationBundle,
     researcher: TenantId,
     steward: TenantId,
+    keypair: TenantKeypair,
 }
 
 impl Sealer {
-    pub async fn new(app: &Router, researcher: TenantId, steward: TenantId) -> Self {
+    /// Attests, and enrolls a fresh `HPK2` key as `researcher`: the
+    /// recipient every request names and every result opens with.
+    pub async fn new(app: &Router, secret: &str, researcher: TenantId, steward: TenantId) -> Self {
+        let keypair = TenantKeypair::generate(EnvelopeSuite::Hpk2);
+        let status = enroll_key(app, &token_for(secret, researcher), &keypair.public_key()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "enrollment");
         Self {
             bundle: attestation_bundle(app).await,
             researcher,
             steward,
+            keypair,
         }
     }
 
     /// `sql` sealed under `grant_id` with a request nonce of 32 `nonce`
-    /// bytes.
+    /// bytes, naming the enrolled key as the recipient.
     pub fn body(&self, grant_id: &str, nonce: u8, sql: &str) -> String {
-        let recipient = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
         let plaintext = SealedQueryPlaintext {
             steward_tenant: self.steward.to_string(),
             connector: "health".to_owned(),
             sql: Zeroizing::new(sql.to_owned()),
             request_nonce: B64URL.encode([nonce; 32]),
-            recipient_key: KeyWire::from_public_key(&recipient),
+            recipient_key: KeyWire::from_public_key(&self.keypair.public_key()),
         };
         let request_key = self
             .bundle
@@ -1192,5 +1248,52 @@ impl Sealer {
         )
         .expect("seal");
         serde_json::to_string(&request).expect("json")
+    }
+
+    /// The enrolled key pair.
+    pub fn keypair(&self) -> &TenantKeypair {
+        &self.keypair
+    }
+
+    /// The result in `response`, opened with the enrolled key, for the
+    /// request [`body`](Self::body) built from the same arguments.
+    pub fn open(
+        &self,
+        response: &serde_json::Value,
+        grant_id: &str,
+        nonce: u8,
+        sql: &str,
+    ) -> Option<serde_json::Value> {
+        self.open_with(&self.keypair, response, grant_id, nonce, sql)
+    }
+
+    /// The browser's checks with `keypair`: the version, the key set, both
+    /// signatures over `info` recomputed from the request, then the open.
+    /// `None` when any fails.
+    pub fn open_with(
+        &self,
+        keypair: &TenantKeypair,
+        response: &serde_json::Value,
+        grant_id: &str,
+        nonce: u8,
+        sql: &str,
+    ) -> Option<serde_json::Value> {
+        let response: SealedQueryResponse = serde_json::from_value(response.clone()).ok()?;
+        if response.version != SEALED_RESPONSE_VERSION || response.key_id != self.bundle.key_id {
+            return None;
+        }
+        let frame = B64URL.decode(&response.sealed_result).ok()?;
+        let binding = ResultBinding {
+            grant_id,
+            request_nonce: &[nonce; 32],
+            sql,
+            schema_version: None,
+        };
+        let info = result_info(keypair.suite(), self.researcher, &binding).ok()?;
+        let keys = self.bundle.signing_keys.to_verifying_keys().ok()?;
+        keys.verify(&info, &frame, &response.signature.to_signature().ok()?)
+            .ok()?;
+        let opened = keypair.open_envelope(&info, &frame).ok()?;
+        serde_json::from_slice(opened.expose()).ok()
     }
 }

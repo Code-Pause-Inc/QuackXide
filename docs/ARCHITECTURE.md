@@ -277,7 +277,8 @@ header: version, obj, row cap,
   query refuses a snapshot whose record is missing or malformed, or names
   a suite this build does not read (502).
 * **Catalog registration.** A steward can publish a listing only for a
-  dataset it holds, one with a committed snapshot ("Research access").
+  dataset it holds, one with a committed snapshot whose deletion it has not
+  recorded ("Research access", "Dataset deletion").
 * **Listing.** `GET /api/v1/datasets` lists every dataset the caller's
   tenant holds, connectors' and uploads' alike: exactly the ones it may
   publish (`platform_connectors::snapshot::held_datasets` decides "holds"
@@ -296,11 +297,13 @@ header: version, obj, row cap,
   as it is then; a dataset no longer held is left out. More than 1000
   datasets (`MAX_LISTED_OBJECTS`), or objects across them, is refused
   with 422 rather than listed in part, and a storage failure is an error
-  (503 or 502), never an empty list. Each listing is a `data.access`
-  event.
+  (503 or 502), never an empty list. The response also names the deleted
+  datasets whose deletion did not finish (`unfinished_deletions`, section
+  6), which count toward the cap. Each listing is a `data.access` event.
 
 Both routes need only the vault and the configuration, so they work
-where the query service is not configured.
+where the query service is not configured. `DELETE` on the same path
+deletes a dataset (section 6).
 
 The browser half ([ADR 0014](adr/0014-browser-upload-footer-reader.md)) is
 the research portal's stewardship panel, which lists the stored datasets
@@ -390,7 +393,10 @@ OAuth2 ──────────▶ fetch → normalize → Arrow/Parquet (
   changes nothing a query sees. Superseded snapshots, records included,
   are deleted after the commit. The manifest's HPKE `info` is
   `tenant-snapshot-manifest-v2|{tenant}|{slug}|{version}` (`-v1` for
-  `HPK1`). Steward uploads share this layout and code (section 2).
+  `HPK1`). Steward uploads share this layout and code (section 2). A sync
+  of a dataset its steward deleted is refused before anything is fetched,
+  and a commit checks again before it writes the manifest (section 6), so
+  a sync never brings a deleted dataset back.
 * **Scheduler**: fixed-cadence `SyncScheduler`; one job's failure never
   aborts siblings. On SIGTERM or Ctrl-C it lets the sync in flight commit
   and starts no more. The `connector-worker` binary runs fixture jobs
@@ -401,8 +407,10 @@ OAuth2 ──────────▶ fetch → normalize → Arrow/Parquet (
 ### 4. Query (zero-trust analytics)
 
 ```
-POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none within the wait ⇒ 503)
-   (JWT tenant)        (gate_execution)       ── from here within the time limit (⇒ 503; ZK: 422) ──
+POST /api/v1/query ──▶ attestation gate ──▶ ZK: own-data budget charge (spent ⇒ 429; ledger down ⇒ 502)
+   (JWT tenant)        (gate_execution)       │
+                                              plaintext slot (none within the wait ⇒ 503)
+                                              ── from here within the time limit (⇒ 503; ZK: 422) ──
                                               newest committed snapshot
                                               tenants/{t}/connectors/{slug}/manifests/*
                                               its record (no record ⇒ 502)
@@ -425,7 +433,8 @@ POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none wit
                           result within its row and byte limits? (no ⇒ 422)
                           Drop releases the scope's copy and the Arrow frames
                                               │
-                                        JSON result rows
+                                        JSON result rows (unsealed: the own-data
+                                        route stays unsealed, ADR 0010)
 ```
 
 `quackxide-engine` + `platform-api::query`:
@@ -547,13 +556,23 @@ POST /api/v1/query ──▶ attestation gate ──▶ plaintext slot (none wit
   a reason (see "Refusals" under "HTTP edge"); results report
   `suppressed_rows`. A ZK scope without a threshold, or with `k = 0` or
   `p = 0`, refuses every query.
-* **What the ZK gate does not bound.** On own-data queries it stops a
-  single query from returning rows, and nothing more. `POST /api/v1/query`
-  has no query budget, so anyone holding the tenant's access token can run
-  overlapping aggregates without limit and rebuild suppressed cohorts by
-  differencing. Only research queries are budget-bounded (`BudgetLedger`,
-  below). A per-tenant, per-dataset budget for this route is planned, with
-  its own ADR.
+* **What the ZK gate does not bound, and the budget does.** On own-data
+  queries the gate stops a single query from returning rows, and nothing
+  more. Differencing across queries is bounded by a budget per tenant and
+  dataset (ADR 0018): in ZK mode, each `POST /api/v1/query` spends one
+  unit after the attestation gate and before key release, every refusal or
+  failure from then on included, and nothing is refunded. A budget opens
+  at `OWN_DATA_QUERY_BUDGET` on its dataset's first query, in a
+  `BudgetLedger` of its own (the registry store's
+  `control/registry/own-data-budgets/`, under an id derived from the
+  tenant and slug, so it never meets a grant's budget). Only the operator
+  raises it: `POST /admin/tenants/{tenant_id}/connectors/{slug}/query-budget`
+  with `{"additional": n}`, behind the admin claim. An exhausted budget is
+  429 `own_data_budget_exhausted`; a ledger that does not answer is 502,
+  never exhaustion. Only `dev` builds fall back to an in-memory ledger; a
+  release build's query service that is not given one refuses ZK
+  own-data queries with 503 `query_unavailable`. With ZK mode off, which
+  production refuses, nothing is charged.
 * **Key-release trust boundary.** The server cannot decrypt tenant data on
   its own (envelopes are sealed to a private key it does not hold at rest).
   In a `dev` build, when `KEY_RELEASE_URL` is configured,
@@ -585,8 +604,10 @@ guarantee for that deployment.
 
 **Own-data results.** `POST /api/v1/query` answers with `rows`,
 `row_count`, `suppressed_rows` (0 when ZK mode is off), `object_count`,
-`zk_mode` and `tee_platform`, as JSON and unsealed (ADR 0010), including
-the same empty answer for a dataset with no data objects. The research
+`zk_mode` and `tee_platform`, and in ZK mode `budget_remaining`, the
+dataset's own-data units left after this query's charge, as JSON and
+unsealed (ADR 0010), including the same empty answer for a dataset with
+no data objects. The research
 result contract (see "Research results" below) does not cover it;
 `an_own_data_result_has_exactly_its_documented_fields` (`query_api.rs`)
 pins this shape.
@@ -601,8 +622,9 @@ upload; the **researcher** may run aggregate queries but never read rows.
 Researcher ──▶ POST /api/v1/research/query {version, key_id, grant_id, envelope}
                  key_id names the enclave's key set?  ──no──▶ 409 reattest
                  open envelope with the request key (research-query info)  ──no──▶ 400
+                 recipient key = the researcher's enrolled key?  ──no──▶ 403 + audit
                  grant check (GrantRegistry): active steward→researcher grant,
-                     the one grant_id names?  ──no──▶ 403 + audit
+                     the one grant_id names, on a dataset not deleted?  ──no──▶ 403 + audit
                  attestation gate
                  snapshot record: valid, names the key's suite?  ──no──▶ 502 + audit
                  replay store: request nonce new?  ──same envelope──▶ stored response, uncharged
@@ -618,7 +640,11 @@ Researcher ──▶ POST /api/v1/research/query {version, key_id, grant_id, env
                      DataFusion decodes the columns the plan reads, and executes
                      DisclosurePolicy (result gate): drop rows where n < k
                  zeroize plaintext; Drop releases frames
-               ─▶ aggregate rows + suppressed_rows + budget_remaining + metering audit event
+                 result (rows, suppressed_rows, budget_remaining, …) sealed to the
+                     recipient key and signed with the result-signing key; the replay
+                     store keeps these bytes
+               ─▶ {version, key_id, sealed_result, signature} + metering audit event
+                  (cleartext: the status code and error bodies, which carry no result data)
 ```
 
 Before a research query, the browser's crypto worker verifies the enclave
@@ -711,16 +737,18 @@ Four enforcement layers at one choke point, all in code:
   charged after the grant check, the attestation gate and the check of the
   current snapshot's record, and before the plaintext slot, key release,
   decryption and planning. Every refusal before the charge is free: a
-  malformed request, no active grant (403), failed attestation (503), a
-  snapshot record the steward's key can never open or a storage failure
-  reading it, a sealed request's replay check, and exhaustion itself,
-  which returns 429 with a `research.budget` event. Everything after the
-  charge costs the unit, failures included: no plaintext slot (503), a key
-  release, storage or decode failure, a dataset that does not match its
-  declaration, a resource limit, a plan-gate refusal (422), and SQL that
-  does not plan or fails while it runs (400, `query_invalid` and
-  `query_failed`). Probing the plan gate therefore costs budget, and so does an
-  outage after the charge, which the steward can top up. A charge the
+  malformed request, no active grant or a dataset its steward deleted
+  (403), failed attestation (503), a snapshot record the steward's key can
+  never open or a storage failure reading it, a sealed request's replay
+  check, and exhaustion itself, which returns 429 with a `research.budget`
+  event. Everything after the charge costs the unit, failures included: no
+  plaintext slot (503), a key release, storage or decode failure, a
+  dataset that does not match its declaration, a resource limit, a
+  plan-gate refusal (422), SQL that does not plan or fails while it runs
+  (400, `query_invalid` and `query_failed`), and a dataset deleted while
+  the query ran (502). Probing the plan gate therefore costs budget, and
+  so does an outage after the charge, which the steward can top up. A
+  charge the
   ledger cannot make because its store is down is neither: it returns 502
   with a `research.budget` "failed" event, never the 429 of exhaustion,
   and may have spent the unit. A registry outage at the grant check is a
@@ -749,12 +777,11 @@ query is charged, and the engine does not run, so the answer is the same
 whatever the SQL. A sealed request's result is this whole payload,
 serialized and sealed (ADR 0010), and its response carries only `version`
 (1), `key_id`, `sealed_result` and `signature` in the clear.
-`platform_api::sealed` builds that response, but the sealed research route
-does not use it yet (P55; "Read results at the API edge" in
-`docs/THREAT_MODEL.md`) and returns the payload as JSON. The payload has
-no `schema_version`, and the result's `info` binds an empty one, until a
-change to the payload would break its clients; the envelope's `version`
-stays as it is. `a_research_result_has_exactly_the_contract_fields`,
+The sealed research route builds that response with `platform_api::sealed`.
+The payload has no `schema_version`, and the result's `info` binds an
+empty one, until a change to the payload would break its clients; the
+envelope's `version` stays as it is.
+`a_research_result_has_exactly_the_contract_fields`,
 `a_dataset_with_no_data_objects_gives_an_empty_result_and_is_charged`
 (`research_api.rs`) and `only_the_envelope_fields_are_in_the_clear`
 (`platform_api::sealed`) pin the contract.
@@ -765,8 +792,9 @@ one steward: another steward's dataset of the same slug, or another of the
 steward's datasets, is refused as if there were no grant. That refusal
 (403, an `auth.decision` denial) comes before the attestation gate and the
 budget charge, and is byte-identical (code `grant_refused`) whether the
-grant never existed or was revoked and whether the steward and dataset
-exist, so it leaks nothing about existence. A malformed steward id or slug
+grant never existed or was revoked, whether the steward and dataset
+exist, and whether the steward deleted the dataset, so it leaks nothing
+about existence. A malformed steward id or slug
 is refused with 400 (`malformed_request`) first, from the request alone. Budget standing is visible to the grant's parties
 only; revoke and top-up are steward-only. `DELETE /api/v1/grants/{id}`,
 `GET /api/v1/grants/{id}/budget` and `POST /api/v1/grants/{id}/budget`
@@ -827,8 +855,9 @@ publishing a listing — title, description, license fee, compute rate,
 included budget, prices in integer cents, and a data dictionary — is the
 steward's opt-in to discoverability. It is refused (404, a `research.catalog` denial) for a
 dataset the steward does not hold, one with no committed snapshot under
-its tenant (`platform_connectors::snapshot::holds`), so the steward's
-dataset listing (section 2) shows exactly what it can publish.
+its tenant or whose deletion it recorded
+(`platform_connectors::snapshot::holds`), so the steward's dataset listing
+(section 2) shows exactly what it can publish.
 
 The data dictionary is how a researcher learns to query a dataset, since
 `DESCRIBE` is refused and every query costs a unit. It holds the SQL table
@@ -875,6 +904,78 @@ only.
 
 **Residual risk:** overlapping-query differencing. See
 `docs/THREAT_MODEL.md`.
+
+### 6. Dataset deletion (steward)
+
+```
+DELETE /api/v1/datasets/{ds}
+  authn (JWT); tenant from the token only
+  research service?                       ──no──▶ 503
+  held, or its deletion recorded?         ──no──▶ 404 + audit
+  1. record the deletion ────────────────────────────▶ tenants/{t}/dataset-deletions/{ds} (empty, kept)
+  2. unpublish the listing, deny pending requests,
+     revoke every grant (GrantRegistry::revoke_all) ──▶ control/registry/ (budget entries kept)
+  3. delete every manifest, oldest first, then
+     everything else under the dataset ──────────────▶ tenants/{t}/connectors/{ds}/ (empty)
+```
+
+`DELETE /api/v1/datasets/{dataset}` (`platform_api::datasets`) deletes a
+dataset of the caller's tenant, a connector's or an upload's. The tenant
+comes from the token only, so another tenant's dataset of that name is one
+the caller does not hold, and its 404 is byte for byte the one for a name
+no one holds. The steps run in order, each idempotent:
+
+* **Recorded first.** The deletion's marker is written before anything
+  else changes and is never removed (`snapshot::record_deletion`). From
+  then on the steward no longer holds the dataset ("holds" checks the
+  marker), so it is not listed and cannot be published; a research query
+  on it is refused exactly as one without a grant (403 `grant_refused`),
+  checked right after the grant and again once the snapshot is resolved,
+  before the charge, so a re-grant reads nothing either; a research query
+  already charged fails closed (502) when it resolves the snapshot it
+  would read, which it does after the marker check, since the marker is
+  written before any manifest is deleted, so it never answers with the
+  empty result of a dataset with nothing committed, or with an older
+  snapshot; a sync of the dataset is refused, and so is an upload to its
+  name (409 `dataset_deleted`): a deleted dataset's name is not used
+  again. Both writers check the marker again just before the manifest
+  that commits a snapshot. The steward's own query (`POST /api/v1/query`)
+  reads what is committed, so it finds nothing once the manifests are
+  gone.
+* **Access withdrawn.** The listing is unpublished, every access request
+  still pending on the dataset is denied, and every grant on it is
+  revoked (`ResearchService::withdraw_dataset`), each revoke raising the
+  grant's revocation generation, so no approval decided earlier
+  re-activates one. Budget entries are kept: spend stays monotonic, and a
+  re-grant of the same researcher keeps it (and still reads nothing). The
+  steps hold every grant lock, so a grant, approval or revoke in flight on
+  this instance lands before them, and an approval that starts after finds
+  the listing withdrawn. Across instances, an approval decided before the
+  withdrawal can still mint a grant after it; the marker refuses every
+  query that grant names, and repeating the deletion revokes it.
+* **Data deleted.** Every manifest goes first, oldest to newest, so the
+  current snapshot is the last to leave the read path and no older one
+  becomes current, then every other object under the dataset's prefix:
+  the snapshots' objects and plaintext records, those of writes that never
+  committed included (`snapshot::Deletion::delete_stored`).
+
+A failure at any step returns its error (502 for the registry, 503 or 502
+for storage) with the deletion still recorded, so the dataset is never
+readable half-deleted. The same request finishes it, and answers 200, as a
+repeat after it finished does. Until nothing is left under the dataset,
+`GET /api/v1/datasets` names it in `unfinished_deletions`, and the console
+offers to finish it; ciphertext a writer stored after the deletion, from
+another process, is listed the same way. The steward's uploads and
+deletions take turns in one process (`datasets::lock_steward`).
+
+The response says what the call withdrew and deleted
+(`listings_withdrawn`, `requests_denied`, `grants_revoked`,
+`manifests_deleted`, `objects_deleted`). The deletion is audited as
+`data.access` (recorded, deleted, refused, failed), the listing and each
+request as `research.catalog`, and each revoked grant as
+`tenant.provisioned`, as every revoke is. The bucket keeps deleted objects
+as noncurrent versions until their retention ends (ADR 0016), which P76
+sets with backups; they are ciphertext sealed to the steward's key.
 
 ## Authorization model (target)
 
@@ -935,7 +1036,7 @@ browser ──redirect──▶ Auth0 Universal Login (OIDC code + PKCE)
 | platform-auth | JWT verification (HS256 dev / RS256+JWKS), `TokenSigner`, keygen | Signing keys on verify-only replicas |
 | platform-storage | `TenantPaths` (sole `VaultPath` factory), `VaultStore` trait, the plaintext `SnapshotRecord` | Raw-string storage paths |
 | platform-enclave | `AttestationProvider` seam, Confidential Space token verifier, the evidence-bundle wire types and `verify_bundle` (builds for wasm32, because `enclave-check-wasm` links it), fail-closed dev stub; token simulator behind the dev-only `simulated` feature | "Trust me" attestation bypasses |
-| platform-connectors | Connector catalog with each mapper's columns, OAuth2 grants, NDJSON bounds, Parquet-out, dataset snapshots (commit, prune, "holds"), the upload body parser and writer | Plaintext persistence |
+| platform-connectors | Connector catalog with each mapper's columns, OAuth2 grants, NDJSON bounds, Parquet-out, dataset snapshots (commit, prune, "holds", deletion), the upload body parser and writer | Plaintext persistence |
 | platform-tenancy | Tenant/grant/budget/catalog registries (traits + in-memory), the registry store in the vault and its durable backends (ADR 0016), listings' data dictionaries, the backend conformance checks (test-only) | Disclosure decisions |
 | platform-billing | MoR (Paddle) webhook signature verification, replay guard, status-change ordering by `occurred_at` | Webhook secrets in Debug output |
 | quackxide-engine | `QueryScope` RAII, declared-shape check, plan gate, p% rule, disclosure policies, SQL table names | Customer-facing naming |
@@ -1052,13 +1153,14 @@ record per security-relevant action, `target: SECURITY_AUDIT_EVENT`, fields
 | `crypto.key_enrollment` | Tenant HPKE public-key enrollment (ok/denied; every refusal, a suite refusal included, is a denial) |
 | `crypto.key_release` | Attestation-gated tenant key release into enclave memory (ok/denied/failed) |
 | `tee.attestation` | Every pipeline and query attestation decision |
-| `tenant.provisioned` | Provisioning, suspension, connector toggles; research grants created, re-activated, refused and revoked, and refused revokes |
-| `data.access` | Every vault read, write, delete, and list — including misses; each steward upload's stored object, commit, pruned or unprunable superseded snapshot, pruned leftover objects at the committed version, and refusal |
-| `connector.sync` | Each sealed dataset flush, snapshot commit, and pruned or unprunable superseded snapshot |
-| `engine.query` | Every confidential query that passes the attestation gate (a research query also its charge), with metering fields: "ok"; "denied" for a refusal, with its reason class `reason=plan`, `count_column`, `threshold_configuration`, `execution` (SQL that does not plan or fails while it runs) or `resource` (a resource limit also names it, `limit=<name>`); and "failed" for a failure (5xx), before or in the engine. Never the SQL, and never the finer reason the caller is told, which would tell the operator about a sealed query's SQL. Every charged research query is one record |
-| `auth.decision` | Every rejected token, admin denial, signature rejection, and research query without an active grant |
+| `tenant.provisioned` | Provisioning, suspension, connector toggles; research grants created, re-activated, refused and revoked (one at a time or by a dataset deletion), and refused revokes |
+| `data.access` | Every vault read, write, delete, and list — including misses; each steward upload's stored object, commit, pruned or unprunable superseded snapshot, pruned leftover objects at the committed version, and refusal; each dataset deletion recorded, its objects deleted, a refused or failed deletion, and a charged research query refused because its dataset was deleted |
+| `connector.sync` | Each sealed dataset flush, snapshot commit, and pruned or unprunable superseded snapshot; a sync or commit refused because the steward deleted the dataset |
+| `engine.query` | Every confidential query that passes the attestation gate (a research query, and an own-data query in ZK mode, also its charge), with metering fields: "ok"; "denied" for a refusal, with its reason class `reason=plan`, `count_column`, `threshold_configuration`, `execution` (SQL that does not plan or fails while it runs) or `resource` (a resource limit also names it, `limit=<name>`); and "failed" for a failure (5xx), before or in the engine. Never the SQL, and never the finer reason the caller is told, which would tell the operator about a sealed query's SQL. Every charged research query is one record |
+| `auth.decision` | Every rejected token, admin denial, signature rejection, and research query without an active grant or on a deleted dataset |
 | `research.budget` | Budget top-ups, exhaustion refusals, refused top-ups and budget reads, and a research query's charge that the ledger could not make ("failed") |
-| `research.catalog` | Listing and access-request lifecycle, including a refused publish |
+| `own_data.budget` | Own-data query budgets (ADR 0018), under the tenant they belong to: exhaustion refusals ("denied"), the operator's top-ups ("ok"), and a charge or top-up the ledger could not make ("failed") |
+| `research.catalog` | Listing and access-request lifecycle, including a refused publish, and the listing withdrawn and pending requests denied by a dataset deletion |
 | `research.replay` | A sealed research query's envelope sent again: its stored response ("replayed") or a retry while it runs or after that response expired ("retry"). Never charged, so never `engine.query` |
 | `crypto.suite_refused` | A key or envelope of a suite the deployment refuses (`HPK1` in production), or an envelope, upload or snapshot record whose suite does not match its key |
 
@@ -1094,6 +1196,8 @@ Rules, enforced by the capture tests:
    class and each kind of resource limit (denied), a charged research
    query that fails (failed), provisioning, steward uploads (ok, committed,
    pruned, denied), the dataset listing (ok + denied over its cap),
+   dataset deletion (ok, denied, failed, and the refusals it causes: the
+   research query, before and after its charge, the upload and the sync),
    connector snapshot commit and prune, the research catalog (ok +
    denied): publish and its refusal, request, approval and its retry, deny,
    and the refused retry and deny, and research grants and budgets (ok +
@@ -1102,8 +1206,9 @@ Rules, enforced by the capture tests:
    make (failed), and refused revokes, top-ups and
    budget reads of unknown, foreign and malformed grant ids, and sealed
    research queries refused (an unsupported version, an unknown key set, a
-   frame that does not open, a reused nonce), each an `auth.decision`
-   naming its reason, key release refusing a deployment's configuration
+   frame that does not open, a reused nonce, no enrolled key, a recipient
+   key other than the enrolled one, an enrollment record that does not
+   verify), each an `auth.decision` naming its reason, key release refusing a deployment's configuration
    (a digest the token does not carry, or a loosened control), each a
    `crypto.key_release` denial naming its reason, and a replayed stored
    response (`research.replay` "replayed", with no second `engine.query`).
@@ -1124,7 +1229,9 @@ cell values: `QueryError::Parquet` and `QueryError::Execution` hold a fixed
 stage, and planning and serialization failures hold nothing.
 `platform-api/tests/log_leak.rs` runs a research query at `RUST_LOG=trace`
 whose SQL literal and failing cell value are unique, and checks that
-neither reaches a log line, an audit record or the HTTP response.
+neither reaches a log line, an audit record or the HTTP response, including
+a sealed research query whose released cohort is that cell value: it opens
+only with the researcher's key.
 
 Readiness probes (`GET /readyz`) emit no events. They run every few
 seconds, touch no tenant data, and only list an empty control prefix and

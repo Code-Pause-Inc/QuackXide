@@ -3,7 +3,10 @@
 //! the enclave refuses a stale key set, a frame that does not open and a
 //! grant id that is not the grant, without spending budget; and a replayed
 //! envelope gets its stored response with no new charge, while another
-//! envelope under a used nonce is refused.
+//! envelope under a used nonce is refused. A result is sealed to the
+//! researcher's enrolled key and signed (ADR 0010 "Sealed and signed
+//! result"); a recipient that is not the enrolled key is refused before any
+//! charge, and no error body carries result data.
 mod common;
 
 use std::sync::Arc;
@@ -16,8 +19,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use bytes::Bytes;
 use platform_api::edge::EdgeTimeouts;
-use platform_api::{build_apps, build_apps_with};
+use platform_api::{build_app, build_apps, build_apps_with};
 use platform_core::TenantId;
+use platform_crypto::{EnvelopeSuite, TenantKeypair};
 use platform_storage::{
     ObjectStoreVault, StorageError, StorageUsage, VaultEntry, VaultPath, VaultStore,
 };
@@ -57,6 +61,27 @@ async fn grant(app: &Router, steward: TenantId, researcher: TenantId, budget: u6
     grant["grant_id"].as_str().expect("grant id").to_owned()
 }
 
+/// [`granted`] over `vault`, for tests that write to storage as an
+/// operator could.
+async fn granted_over(
+    vault: Arc<ObjectStoreVault>,
+    budget: u64,
+) -> (Router, TenantId, TenantId, String) {
+    let (steward, researcher) = (TenantId::generate(), TenantId::generate());
+    let (state, _) = common::sealed_research_state(SECRET, steward, vault).await;
+    let app = build_app(state);
+    let grant_id = grant(&app, steward, researcher, budget).await;
+    (app, steward, researcher, grant_id)
+}
+
+/// An error body names its class only: no rows, cohorts or SQL.
+fn assert_no_result_data(body: &Value) {
+    let text = body.to_string();
+    for value in ["rows", "flu", "condition", "budget_remaining"] {
+        assert!(!text.contains(value), "{value} in {text}");
+    }
+}
+
 async fn query(app: &Router, researcher: TenantId, body: &str) -> (StatusCode, Value) {
     post(app, "/api/v1/research/query", &token_for(researcher), body).await
 }
@@ -77,9 +102,10 @@ async fn remaining(app: &Router, steward: TenantId, grant_id: &str) -> u64 {
 #[tokio::test]
 async fn a_sealed_query_runs_and_charges_once() {
     let (app, steward, researcher, grant_id) = granted(100).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let (status, body) = query(&app, researcher, &sealer.body(&grant_id, 1, AGG_SQL)).await;
     assert_eq!(status, StatusCode::OK, "query: {body}");
+    let body = sealer.open(&body, &grant_id, 1, AGG_SQL).expect("opens");
     assert_eq!(body["mode"], "research");
     assert_eq!(body["suppressed_rows"], 1);
     assert_eq!(body["rows"], json!([{ "condition": "flu", "n": 6 }]));
@@ -89,19 +115,21 @@ async fn a_sealed_query_runs_and_charges_once() {
 #[tokio::test]
 async fn replaying_the_same_envelope_returns_the_stored_response() {
     let (app, steward, researcher, grant_id) = granted(100).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let body = sealer.body(&grant_id, 1, AGG_SQL);
     let first = query(&app, researcher, &body).await;
     let again = query(&app, researcher, &body).await;
     assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    // The same sealed bytes: the store keeps the sealed response.
     assert_eq!(again, first);
+    assert!(sealer.open(&first.1, &grant_id, 1, AGG_SQL).is_some());
     assert_eq!(remaining(&app, steward, &grant_id).await, 99);
 }
 
 #[tokio::test]
 async fn the_same_nonce_with_another_envelope_is_refused() {
     let (app, steward, researcher, grant_id) = granted(100).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let (status, _) = query(&app, researcher, &sealer.body(&grant_id, 1, AGG_SQL)).await;
     assert_eq!(status, StatusCode::OK);
     // Sealing again draws a new ephemeral key, so the frame differs.
@@ -111,48 +139,52 @@ async fn the_same_nonce_with_another_envelope_is_refused() {
         refusal,
         json!({ "error": "nonce_used", "code": "nonce_used" })
     );
+    assert_no_result_data(&refusal);
     assert_eq!(remaining(&app, steward, &grant_id).await, 99);
 }
 
 #[tokio::test]
 async fn a_stale_key_id_asks_to_reattest() {
     let (app, steward, researcher, grant_id) = granted(100).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let mut body: Value = serde_json::from_str(&sealer.body(&grant_id, 1, AGG_SQL)).unwrap();
     body["key_id"] = json!(B64URL.encode([0u8; 32]));
     let (status, refusal) = query(&app, researcher, &body.to_string()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(refusal, json!({ "error": "reattest", "code": "reattest" }));
+    assert_no_result_data(&refusal);
     assert_eq!(remaining(&app, steward, &grant_id).await, 100);
 }
 
 #[tokio::test]
 async fn a_frame_that_does_not_open_is_refused() {
     let (app, steward, researcher, grant_id) = granted(100).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let mut body: Value = serde_json::from_str(&sealer.body(&grant_id, 1, AGG_SQL)).unwrap();
     let mut frame = B64URL.decode(body["envelope"].as_str().unwrap()).unwrap();
     *frame.last_mut().unwrap() ^= 1;
     body["envelope"] = json!(B64URL.encode(frame));
-    let (status, _) = query(&app, researcher, &body.to_string()).await;
+    let (status, refusal) = query(&app, researcher, &body.to_string()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_no_result_data(&refusal);
     assert_eq!(remaining(&app, steward, &grant_id).await, 100);
 }
 
 #[tokio::test]
 async fn a_grant_id_that_is_not_the_grant_is_refused() {
     let (app, steward, researcher, grant_id) = granted(100).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let other = "66666666-7777-4888-9999-000000000000";
-    let (status, _) = query(&app, researcher, &sealer.body(other, 1, AGG_SQL)).await;
+    let (status, refusal) = query(&app, researcher, &sealer.body(other, 1, AGG_SQL)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_no_result_data(&refusal);
     assert_eq!(remaining(&app, steward, &grant_id).await, 100);
 }
 
 #[tokio::test]
 async fn sealed_body_with_an_unknown_field_is_refused() {
     let (app, steward, researcher, grant_id) = granted(100).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let mut body: Value = serde_json::from_str(&sealer.body(&grant_id, 1, AGG_SQL)).unwrap();
     body["sql"] = json!(AGG_SQL);
     let (status, _) = query(&app, researcher, &body.to_string()).await;
@@ -166,7 +198,7 @@ async fn sealed_body_with_an_unknown_field_is_refused() {
 #[tokio::test]
 async fn a_sealed_body_with_the_plaintext_fields_does_not_run() {
     let (app, steward, researcher, grant_id) = granted(100).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let mut body: Value = serde_json::from_str(&sealer.body(&grant_id, 1, AGG_SQL)).unwrap();
     body["steward_tenant"] = json!(steward.to_string());
     body["connector"] = json!("health");
@@ -179,7 +211,7 @@ async fn a_sealed_body_with_the_plaintext_fields_does_not_run() {
 #[tokio::test]
 async fn replay_after_revoke_is_refused() {
     let (app, steward, researcher, grant_id) = granted(100).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let body = sealer.body(&grant_id, 1, AGG_SQL);
     let (status, _) = query(&app, researcher, &body).await;
     assert_eq!(status, StatusCode::OK);
@@ -202,12 +234,13 @@ async fn replay_after_revoke_is_refused() {
 #[tokio::test]
 async fn a_refused_charge_is_not_recorded() {
     let (app, steward, researcher, grant_id) = granted(1).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let (status, _) = query(&app, researcher, &sealer.body(&grant_id, 1, AGG_SQL)).await;
     assert_eq!(status, StatusCode::OK);
     let refused = sealer.body(&grant_id, 2, AGG_SQL);
-    let (status, _) = query(&app, researcher, &refused).await;
+    let (status, refusal) = query(&app, researcher, &refused).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_no_result_data(&refusal);
     let (status, _) = post(
         &app,
         &format!("/api/v1/grants/{grant_id}/budget"),
@@ -219,6 +252,100 @@ async fn a_refused_charge_is_not_recorded() {
     let (status, body) = query(&app, researcher, &refused).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(remaining(&app, steward, &grant_id).await, 0);
+}
+
+/// A sealed query's 200 is the result sealed to the enrolled key and signed
+/// by the enclave: the body holds nothing readable without that key.
+#[tokio::test]
+async fn a_sealed_result_opens_only_with_the_enrolled_key() {
+    let (app, steward, researcher, grant_id) = granted(100).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
+    let (status, body) = query(&app, researcher, &sealer.body(&grant_id, 1, AGG_SQL)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut fields: Vec<&str> = body
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["key_id", "sealed_result", "signature", "version"]);
+    assert_no_result_data(&body);
+    let opened = sealer.open(&body, &grant_id, 1, AGG_SQL).expect("opens");
+    assert_eq!(opened["rows"], json!([{ "condition": "flu", "n": 6 }]));
+    assert_eq!(opened["suppressed_rows"], 1);
+    assert_eq!(opened["budget_remaining"], 99);
+    let other = TenantKeypair::generate(EnvelopeSuite::Hpk2);
+    assert!(
+        sealer
+            .open_with(&other, &body, &grant_id, 1, AGG_SQL)
+            .is_none()
+    );
+}
+
+/// The signature covers the request it answers, so the same response
+/// presented for another nonce or other SQL does not open.
+#[tokio::test]
+async fn a_result_does_not_open_for_another_request() {
+    let (app, steward, researcher, grant_id) = granted(100).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
+    let (status, body) = query(&app, researcher, &sealer.body(&grant_id, 1, AGG_SQL)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(sealer.open(&body, &grant_id, 1, AGG_SQL).is_some());
+    assert!(sealer.open(&body, &grant_id, 2, AGG_SQL).is_none());
+    assert!(
+        sealer
+            .open(&body, &grant_id, 1, "SELECT COUNT(*) AS n FROM health")
+            .is_none()
+    );
+}
+
+/// A refusal after the charge is stored and replayed like a result, and,
+/// like every error body, it carries no result data.
+#[tokio::test]
+async fn a_refusal_after_the_charge_carries_no_result_data() {
+    let (app, steward, researcher, grant_id) = granted(100).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
+    let body = sealer.body(&grant_id, 1, "SELECT condition FROM health");
+    let (status, refusal) = query(&app, researcher, &body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refusal}");
+    assert_no_result_data(&refusal);
+    assert_eq!(query(&app, researcher, &body).await, (status, refusal));
+    assert_eq!(remaining(&app, steward, &grant_id).await, 99);
+}
+
+/// An enrollment record an operator rewrote in storage names a key the
+/// researcher's request does not: refused before any charge.
+#[tokio::test]
+async fn a_key_substituted_in_the_enrollment_record_is_refused_before_any_charge() {
+    let vault = Arc::new(ObjectStoreVault::new_in_memory());
+    let (app, steward, researcher, grant_id) = granted_over(vault.clone(), 100).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
+    let substitute = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
+    common::write_enrollment(&*vault, researcher, &substitute).await;
+    let (status, refusal) = query(&app, researcher, &sealer.body(&grant_id, 1, AGG_SQL)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refusal}");
+    assert_no_result_data(&refusal);
+    assert_eq!(remaining(&app, steward, &grant_id).await, 100);
+}
+
+/// The recipient is checked on every call: once the enrolled key changes, a
+/// retry of the same envelope is refused instead of getting the response
+/// stored for the old key.
+#[tokio::test]
+async fn a_key_swapped_before_the_retry_gets_403_not_the_stored_response() {
+    let vault = Arc::new(ObjectStoreVault::new_in_memory());
+    let (app, steward, researcher, grant_id) = granted_over(vault.clone(), 100).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
+    let body = sealer.body(&grant_id, 1, AGG_SQL);
+    let (status, first) = query(&app, researcher, &body).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let substitute = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
+    common::write_enrollment(&*vault, researcher, &substitute).await;
+    let (status, refusal) = query(&app, researcher, &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refusal}");
+    assert_no_result_data(&refusal);
+    assert_eq!(remaining(&app, steward, &grant_id).await, 99);
 }
 
 /// Delays every read of a snapshot's Parquet object by `delay`. Only the
@@ -278,11 +405,12 @@ async fn timed_out_sealed_query_is_retrievable() {
     // would end the loop on the edge's empty 503, not the stored response.
     let (retry_app, _) = build_apps(state);
     let grant_id = grant(&app, steward, researcher, 100).await;
-    let sealer = Sealer::new(&app, researcher, steward).await;
+    let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
     let body = sealer.body(&grant_id, 1, AGG_SQL);
 
-    let (status, _) = query(&app, researcher, &body).await;
+    let (status, cut) = query(&app, researcher, &body).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "cut by the edge");
+    assert_no_result_data(&cut);
 
     // Until the query finishes, the same envelope is told it still runs.
     let (status, stored) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -298,6 +426,7 @@ async fn timed_out_sealed_query_is_retrievable() {
     .await
     .expect("the query finished");
     assert_eq!(status, StatusCode::OK, "stored response: {stored}");
+    let stored = sealer.open(&stored, &grant_id, 1, AGG_SQL).expect("opens");
     assert_eq!(stored["rows"], json!([{ "condition": "flu", "n": 6 }]));
     assert_eq!(stored["budget_remaining"], 99);
     assert_eq!(

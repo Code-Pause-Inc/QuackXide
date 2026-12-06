@@ -108,6 +108,9 @@ pub(crate) struct OpenedQuery {
     pub grant_id: String,
     /// SHA-256 of the sealed frame, which the replay store records.
     pub envelope_digest: [u8; 32],
+    /// The key the result is sealed to, once [`verify_recipient`] has
+    /// matched it to the enrolled key.
+    pub recipient_key: TenantPublicKey,
 }
 
 /// Open `request` as `researcher` sent it, in ADR 0010's order: the version,
@@ -164,10 +167,9 @@ fn open_checked(
         .map_err(|_| does_not_open(()))?;
     let plaintext = SealedQueryPlaintext::parse(opened.expose()).map_err(malformed)?;
     let request_nonce = plaintext.request_nonce_bytes().map_err(malformed)?;
-    // Only checked here: P55 keeps it, matches it to the enrolled key and
-    // seals the result to it. Either suite until the browser seals with HPK2
-    // (P36; ADR 0010 "Recipient key", "No downgrade").
-    plaintext
+    // Either suite until the browser seals with HPK2 (P36; ADR 0010
+    // "Recipient key", "No downgrade").
+    let recipient_key = plaintext
         .recipient_key
         .to_public_key(SuitePolicy::DEVELOPMENT)
         .map_err(|_| malformed(ApiError::BadRequest("malformed recipient key")))?;
@@ -184,6 +186,7 @@ fn open_checked(
         request_nonce,
         grant_id: request.grant_id.clone(),
         envelope_digest: Sha256::digest(&frame).into(),
+        recipient_key,
     })
 }
 
@@ -243,28 +246,9 @@ pub fn recipient_key_fingerprint(key: &TenantPublicKey) -> String {
     URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
 
-/// Refuses sealed research queries with 503 unless `dev_build`: until
-/// create-once enrollment (P33) lands, the enrolled key a result is sealed
-/// to can be overwritten through the API, so only `dev` builds, which run
-/// on the simulated TEE, accept them (ADR 0010 "Recipient key"). Only
-/// [`verify_recipient`] calls it, so no recipient is checked without it.
-fn sealed_research_gate(dev_build: bool, researcher: TenantId) -> Result<(), ApiError> {
-    if dev_build {
-        return Ok(());
-    }
-    security_audit_event(
-        AuditKind::AuthDecision,
-        Some(researcher),
-        "denied",
-        "sealed research query refused: create-once enrollment (P33) is not built",
-    );
-    Err(ApiError::ResearchUnavailable)
-}
-
 /// A recipient key equal, by suite and bytes, to the key enrolled for its
-/// researcher. Only [`verify_recipient`] builds one, after the release-build
-/// gate and with the enrolled key it read itself, so a result can be sealed
-/// only to a checked key.
+/// researcher. Only [`verify_recipient`] builds one, with the enrolled key it
+/// read itself, so a result can be sealed only to a checked key.
 #[derive(Clone)]
 pub struct VerifiedRecipient {
     researcher: TenantId,
@@ -297,22 +281,17 @@ impl std::fmt::Debug for VerifiedRecipient {
 }
 
 /// Check a sealed request's `recipient_key` against the key enrolled for
-/// `researcher` in `vault` (ADR 0010 "Recipient key"). The release-build
-/// gate, the enrollment read and the compare run here together, so no
-/// caller can supply the enrolled key or skip the gate. `dev_build` is
-/// `cfg!(feature = "dev")` outside tests; it is a parameter so the release
-/// branch is tested.
+/// `researcher` in `vault` (ADR 0010 "Recipient key"). The enrollment read
+/// and the compare run here together, so no caller can supply the enrolled
+/// key.
 ///
-/// A release build is a 503 before anything is read. An enrollment record
-/// that fails [`crate::verify_enrollment_record`] is a 500. Otherwise see
-/// [`check_recipient`]. Every refusal is audited once.
+/// An enrollment record that fails [`crate::verify_enrollment_record`] is
+/// a 500. Otherwise see [`check_recipient`]. Every refusal is audited once.
 pub async fn verify_recipient(
-    dev_build: bool,
     vault: &dyn VaultStore,
     researcher: TenantId,
     presented: &TenantPublicKey,
 ) -> Result<VerifiedRecipient, ApiError> {
-    sealed_research_gate(dev_build, researcher)?;
     let enrolled = crate::enrolled_key(vault, researcher)
         .await
         .inspect_err(|_| {
@@ -885,36 +864,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_release_build_refuses_even_the_enrolled_key_with_503() {
-        let researcher = TenantId::generate();
-        let enrolled = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
-        let vault = enrolled_vault(researcher, &enrolled).await;
-        assert!(matches!(
-            verify_recipient(false, &vault, researcher, &enrolled).await,
-            Err(ApiError::ResearchUnavailable)
-        ));
-        // The same request in a `dev` build is accepted, so the refusal
-        // above is the gate.
-        let verified = verify_recipient(true, &vault, researcher, &enrolled)
-            .await
-            .unwrap_or_else(|_| panic!("enrolled"));
-        assert_eq!(verified.key().to_raw(), enrolled.to_raw());
-    }
-
-    #[tokio::test]
     async fn verify_recipient_reads_the_enrolled_key_itself() {
         let researcher = TenantId::generate();
         let enrolled = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
         let other = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
         let vault = enrolled_vault(researcher, &enrolled).await;
         assert!(matches!(
-            verify_recipient(true, &vault, researcher, &other).await,
+            verify_recipient(&vault, researcher, &other).await,
             Err(ApiError::Forbidden)
         ));
         // Not enrolled, and an enrollment record that does not parse.
         let empty = ObjectStoreVault::new_in_memory();
         assert!(matches!(
-            verify_recipient(true, &empty, researcher, &enrolled).await,
+            verify_recipient(&empty, researcher, &enrolled).await,
             Err(ApiError::Forbidden)
         ));
         vault
@@ -925,7 +887,7 @@ mod tests {
             .await
             .expect("put");
         assert!(matches!(
-            verify_recipient(true, &vault, researcher, &enrolled).await,
+            verify_recipient(&vault, researcher, &enrolled).await,
             Err(ApiError::Internal)
         ));
     }

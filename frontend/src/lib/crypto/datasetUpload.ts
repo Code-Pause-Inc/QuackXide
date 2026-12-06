@@ -157,14 +157,17 @@ function bearer(token: string): HeadersInit {
   return { Authorization: `Bearer ${token}` };
 }
 
-/** The message for a refusal the API answered with. Its `error` field is a
- *  fixed reason, never input. */
-async function apiMessage(response: Response): Promise<string | null> {
+/** The refusal the API answered with: its `error` field, a fixed reason
+ *  that never holds input, and its stable `code`. */
+async function apiRefusal(response: Response): Promise<{ message: string | null; code: string | null }> {
   try {
-    const body = (await response.json()) as { error?: unknown };
-    return typeof body.error === "string" ? body.error : null;
+    const body = (await response.json()) as { error?: unknown; code?: unknown };
+    return {
+      message: typeof body.error === "string" ? body.error : null,
+      code: typeof body.code === "string" ? body.code : null,
+    };
   } catch {
-    return null;
+    return { message: null, code: null };
   }
 }
 
@@ -176,15 +179,22 @@ async function refusalFor(response: Response, dataset: string): Promise<Error> {
       return new UploadRefused("Not authorized: this account may not upload datasets.");
     case 404:
       return new UploadRefused(`${dataset} is not a dataset name you can upload to.`);
-    case 409:
+    case 409: {
+      const { code } = await apiRefusal(response);
+      if (code === "dataset_deleted") {
+        return new UploadRefused(
+          `${dataset} was deleted, and a deleted dataset's name is not used again. Upload under another name.`,
+        );
+      }
       return new UploadRefused(
         "A newer snapshot of this dataset was stored first. Reload your datasets, then upload again.",
       );
+    }
     case 413:
       return new UploadRefused("The file is larger than this deployment's upload limit.");
     case 422: {
-      const reason = await apiMessage(response);
-      return new UploadRefused(`The upload was refused: ${reason ?? "malformed upload"}.`);
+      const { message } = await apiRefusal(response);
+      return new UploadRefused(`The upload was refused: ${message ?? "malformed upload"}.`);
     }
     case 502:
     case 503:

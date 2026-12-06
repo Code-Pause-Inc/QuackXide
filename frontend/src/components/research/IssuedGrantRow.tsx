@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { shortId, type BudgetView, type GrantView } from "../../lib/research/client";
-import { inputCls, primaryBtnCls, quietBtnCls } from "./styles";
+import { dangerBtnCls, inputCls, primaryBtnCls, quietBtnCls } from "./styles";
 import { Meter } from "./ui";
 
 /** An issued grant with allowance meter, top-up, and two-step revoke. */
@@ -65,11 +65,7 @@ export default function IssuedGrantRow({
             if (confirmRevoke) onRevoke(grant.grant_id);
             setConfirmRevoke(!confirmRevoke);
           }}
-          className={
-            confirmRevoke
-              ? "rounded-md bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
-              : quietBtnCls
-          }
+          className={confirmRevoke ? dangerBtnCls : quietBtnCls}
         >
           {confirmRevoke ? "Confirm revoke" : "Revoke"}
         </button>

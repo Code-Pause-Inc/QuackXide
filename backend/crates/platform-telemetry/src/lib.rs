@@ -94,6 +94,9 @@ pub enum AuditKind {
     /// Query-budget top-ups, exhaustion refusals, refused top-ups and
     /// budget reads, and ledger anomalies.
     ResearchBudget,
+    /// Own-data query budgets (ADR 0018): exhaustion refusals, charges the
+    /// ledger could not make, and the operator's top-ups.
+    OwnDataBudget,
     /// Listings published/withdrawn and access requests filed/resolved.
     /// Identifiers only, never titles or notes.
     ResearchCatalog,
@@ -119,6 +122,7 @@ impl AuditKind {
             AuditKind::QueryExecuted => "engine.query",
             AuditKind::AuthDecision => "auth.decision",
             AuditKind::ResearchBudget => "research.budget",
+            AuditKind::OwnDataBudget => "own_data.budget",
             AuditKind::ResearchCatalog => "research.catalog",
             AuditKind::ResearchReplay => "research.replay",
             AuditKind::SuiteRefused => "crypto.suite_refused",
