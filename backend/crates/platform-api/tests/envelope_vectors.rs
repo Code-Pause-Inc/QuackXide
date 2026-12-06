@@ -1,8 +1,8 @@
-//! The shared envelope vectors (`fixtures/envelope/hpk1.json`) against the
+//! The shared envelope vectors (`fixtures/envelope/hpk2.json`) against the
 //! API: the enrollment keys the browser accepts and refuses are the ones the
 //! enrollment route accepts and refuses, and the upload route refuses the
-//! envelopes whose framing is broken. The keys are `HPK1` (X25519), so they
-//! enroll only in development; production refuses every one of them.
+//! envelopes whose framing is broken. The keys are `HPK2` (X-Wing); the
+//! classical one enrolls only in development, which still accepts `HPK1`.
 
 mod common;
 
@@ -30,7 +30,7 @@ async fn enrollment_vectors_are_accepted_or_refused_as_recorded() {
     };
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../fixtures/envelope/hpk1.json"
+        "/../../../fixtures/envelope/hpk2.json"
     );
     let vectors: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).expect("vector file")).expect("json");
@@ -54,14 +54,16 @@ async fn enrollment_vectors_are_accepted_or_refused_as_recorded() {
             body.to_string().into_bytes(),
         )
         .await;
-        let expected = if case["valid"] == true {
+        let error = case["error"].as_str();
+        let accepted = error.is_none() || error == Some("envelope suite not accepted");
+        let expected = if accepted {
             StatusCode::NO_CONTENT
         } else {
             StatusCode::BAD_REQUEST
         };
         assert_eq!(status, expected, "{}", case["name"]);
         // Every refused key is audited, whatever the reason.
-        let refused = usize::from(case["valid"] != true);
+        let refused = usize::from(!accepted);
         assert_eq!(denied() - before, refused, "audit: {}", case["name"]);
 
         let (status, _) = send(
@@ -72,15 +74,15 @@ async fn enrollment_vectors_are_accepted_or_refused_as_recorded() {
             body.to_string().into_bytes(),
         )
         .await;
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "production: {}",
-            case["name"]
-        );
+        let expected = if error.is_none() {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        assert_eq!(status, expected, "production: {}", case["name"]);
         assert_eq!(
             denied() - before - refused,
-            1,
+            usize::from(error.is_some()),
             "production audit: {}",
             case["name"]
         );
@@ -94,7 +96,7 @@ async fn badly_framed_envelope_vectors_are_refused_by_the_upload_route() {
 
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../fixtures/envelope/hpk1.json"
+        "/../../../fixtures/envelope/hpk2.json"
     );
     let vectors: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).expect("vector file")).expect("json");
@@ -104,11 +106,10 @@ async fn badly_framed_envelope_vectors_are_refused_by_the_upload_route() {
     ));
     let steward = TenantId::generate();
     let token = common::token_for(SECRET, steward);
-    // The browser seals uploads under HPK1 until P36.
-    let keypair = platform_crypto::TenantKeypair::generate(platform_crypto::EnvelopeSuite::Hpk1);
+    let keypair = platform_crypto::TenantKeypair::generate(platform_crypto::EnvelopeSuite::Hpk2);
 
-    // Opening the relabelled frame is a suite mismatch, since `HPK2` is a
-    // known magic; without a key the route refuses it as too short for one.
+    // The relabelled frame's suite (`HPK1`) is not the upload's (`HPK2`), and
+    // the truncated frame is too short for any suite.
     let framing = vectors["envelopes"]
         .as_array()
         .expect("envelope cases")
