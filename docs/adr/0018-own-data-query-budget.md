@@ -1,6 +1,6 @@
 # 0018. A query budget on own-data queries
 
-* Status: Proposed
+* Status: Accepted (2026-12-05, with #298)
 * Date: 2026-12-04
 
 ## Context
@@ -78,11 +78,19 @@ missed wiring step cannot reset budgets on every restart.
 **The operator sets the limit and tops it up.**
 
 * A new entry starts at `OWN_DATA_QUERY_BUDGET`. Its range is 1 to 10⁶,
-  with a default of 1000 until real use says otherwise. No value turns the
-  budget off, and an invalid value refuses startup. The first query on a
-  dataset charges; if no entry exists yet, it opens one at the default
-  (insert-if-absent, so a concurrent first query cannot reset spend) and
-  charges again. A changed default applies only to new entries.
+  with a default of 1000, ten times the research default, until
+  `budget_remaining` and the audit records show real use. No value turns
+  the budget off, and an invalid value refuses startup. The first query
+  on a dataset charges; if no entry exists yet, it opens one at the
+  default (insert-if-absent, so a concurrent first query cannot reset
+  spend) and charges again. A changed default applies only to new
+  entries, so raising it later means topping up the datasets that
+  already have one.
+* `OWN_DATA_QUERY_BUDGET` is not a bound value in the attested
+  configuration, like `RESEARCH_DEFAULT_QUERY_BUDGET`. The operator can
+  raise any budget, so binding the starting value would constrain
+  nothing, and a new bound name would change the configuration digest
+  the browser module checks.
 * Top-ups go through a new route on the operator's tenant routes, behind
   `require_admin`:
   `POST /admin/tenants/{tenant_id}/connectors/{slug}/query-budget` raises
@@ -142,28 +150,18 @@ missed wiring step cannot reset budgets on every restart.
   a stored record, since the registry store never deletes. The
   privacy-loss accountant that would replace both budgets counts
   cumulative loss, which is a lifetime measure.
-* **A daily cap as well as the lifetime budget.** Not chosen for now;
-  see open question 1. Each query would charge two entries: the day's,
-  then the lifetime one. A burned day would recover on its own, and the
-  lifetime budget would still bound the total. The cost is one more
-  store round trip per query, and a day's unit lost when the lifetime
-  charge refuses after the daily one succeeded.
+* **A daily cap as well as the lifetime budget.** Not chosen. Each query
+  would charge two entries: the day's, then the lifetime one. A burned
+  day would recover on its own, and the lifetime budget would still
+  bound the total. But it doubles the store writes per query, loses a
+  day's unit when the lifetime charge refuses after the daily one
+  succeeded, and leaves a record per tenant, dataset and day that the
+  registry store never deletes, while no UI calls this route yet and an
+  operator top-up covers a burned budget. Revisit if a UI starts calling
+  the route or tenants reach the limit.
 * **Grant-style string keys in the research ledger.** Rejected. The
   durable store keys budgets by `RecordId` and would refuse them, and
   sharing one namespace with grants would invite a collision.
 * **Leave the route unbounded.** That is the status quo #92 accepted only
   for now. It leaves a way around the no-naked-data invariant for the
   tenant's own users.
-
-## Open questions
-
-1. Lifetime only, as built, or lifetime with a daily cap as well? With
-   lifetime only, a tenant that reaches the limit, or whose budget a
-   thief spends, waits for the operator to top it up. A daily cap lets a
-   burned day recover on its own while the lifetime budget still bounds
-   the total. Daily only is rejected above.
-2. Is 1000 queries per dataset, for the dataset's lifetime, enough? No
-   UI calls `POST /api/v1/query` today, so its users are API clients.
-3. Should `OWN_DATA_QUERY_BUDGET` be a bound value in the attested
-   deployment configuration, like the k floor?
-   `RESEARCH_DEFAULT_QUERY_BUDGET` is not.
