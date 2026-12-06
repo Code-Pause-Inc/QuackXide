@@ -154,6 +154,17 @@ uses [Semantic Versioning](https://semver.org/).
   suppressed count, the remaining allowance and the TEE platform, or the
   API's fixed refusal message. The allowance meter reloads after every run,
   refused or not. The browser-sealed query (#239) replaces the request body.
+* Research query refusals and results in the portal (#220): each refusal
+  shows its own message, chosen by the API's stable `code` (P60) and never
+  by the status alone, with the `reason` code where there is one; a refused
+  grant reads the same whether it never existed, was revoked or belongs to
+  someone else. The refusal says whether the attempt was charged only when
+  its code settles it, and shows the remaining allowance as re-fetched after
+  the run. The result view takes the decoded result, so opening a sealed
+  result (#222) can sit in front of it, and shows the released rows, the
+  suppressed count, the minimum cohort and the queries left, with a
+  persistent notice when the TEE is simulated (#49). Errors are announced
+  to assistive technology and the query box and token field are labelled.
 * A regression check for the browser timings (P73, #185). On pull requests
   that touch the timed code or the wasm envelope module, the `bench`
   workflow's `browser-timings` job runs `npm run bench:browser` in Chromium
