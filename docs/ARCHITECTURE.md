@@ -106,19 +106,21 @@ Client key architecture:
   `lib/crypto/envelope.ts` and the worker protocol. `envelope.ts` loads the
   wasm32 build of the backend's own envelope code (`envelope-wasm`, built by
   `scripts/build-wasm.sh`), so the browser and the enclave share one
-  implementation. It seals to a tenant's raw public key, opens with the
-  device's HPKE private key (`openWithDeviceKey`) and derives the public
-  key it enrolls. `enclaveCheck.ts` loads a second module, the backend's
-  own evidence checks (`enclave-check-wasm`), and runs ADR 0010's enclave
+  implementation. It seals to a tenant's raw public key, seals a research
+  query to the enclave's `HPK2` request key (`sealResearchQuery`), opens
+  with the device's HPKE private key (`openWithDeviceKey`) and derives the
+  public key it enrolls. `enclaveCheck.ts` loads a second module, the
+  backend's own evidence checks (`enclave-check-wasm`), and runs ADR 0010's enclave
   checks on an evidence bundle (`verifyAttestation`); only the researcher's
   attestation path loads it, so steward pages never download it. Neither
   module sees the KEK or file keys. The frame magic names the suite, so a
   new suite changes no caller. Only the worker loads the modules (an ESLint
-  rule refuses their glue elsewhere). One worker
-  operation seals: `uploadDataset`, a steward's upload (section 2); none
-  exposes opening to the UI. The worker's `verifyEnclave` fetches the
-  attestation bundle and the issuer's key set, runs the checks and keeps the
-  verified enclave in worker memory until its token nears expiry.
+  rule refuses their glue elsewhere). Two worker operations seal:
+  `uploadDataset`, a steward's upload (section 2), and `researchQuery`
+  (section 5); none exposes opening to the UI. The worker's `verifyEnclave`
+  fetches the attestation bundle and the issuer's key set, runs the checks
+  and keeps the verified enclave in worker memory until its token nears
+  expiry.
 * **Vault backends** — the worker picks by `VITE_VAULT_MODE`: `LocalVault`
   (IndexedDB, offline) or `HttpVault` (drive API), both behind the same
   ciphertext-only `VaultClient` interface. Server side, one
@@ -662,10 +664,20 @@ simulator's, and any other build without them refuses to verify. The worker
 reads the key set through the browser's HTTP cache and fetches it once more,
 past the cache, when the token names a key the set does not hold.
 
-The worker has no seal operation yet (#239 part 2). Sealing a query to the
-bundle's request key (ADR 0010 "Sealed request") is done by
-`enclave-check seal-query`, so its SQL is plaintext only in the researcher's
-client and inside the enclave. A sealed query runs in a task of its own, so a client that
+The worker's `researchQuery` operation then seals the query to the
+bundle's request key (ADR 0010 "Sealed request"), so its SQL is plaintext
+only in the researcher's client and inside the enclave; `enclave-check
+seal-query` does the same from the command line. The worker verifies (or
+reuses the verified enclave) before anything about the query leaves it,
+seals under the session's tenant and a fresh request nonce, and sends.
+On 409 `reattest` it verifies again, re-seals and sends once more. When no
+answer arrives, or a 502, 503 or 504 does, it sends the identical body
+once more, never a new nonce, which would be a second charged query;
+whatever answers that resend, short of a result, is reported as possibly
+charged. It returns the sealed result and its request nonce as received;
+opening it is P56 (#222), so the portal still sends development's
+plaintext body.
+A sealed query runs in a task of its own, so a client that
 disconnects does not cancel it: its response is stored for an hour, and
 the same envelope sent again gets it with no new charge. A stored error
 replays unchanged, `Retry-After` included, so a client retries an error
@@ -1100,12 +1112,13 @@ falls.
 
 The release target is hybrid post-quantum cryptography, so ciphertext
 stored today stays protected against a future quantum adversary ("harvest
-now, decrypt later"). Tenant envelopes are hybrid on the backend; the
-browser and signatures are still classical.
+now, decrypt later"). Tenant envelopes are hybrid on the backend, and so
+is the browser's research query seal; the browser's device keys and
+signatures are still classical.
 
 | Use | Current | Target |
 | --- | --- | --- |
-| Key encapsulation (envelopes, enrollment) | HPKE base mode, X-Wing (X25519 + ML-KEM-768, KEM 0x647a, draft-06) with HKDF-SHA256 and AES-256-GCM, frame `HPK2`, on the backend. The enclave's request key is `HPK2` too. The browser (`envelope-wasm`) is still X25519, frame `HPK1`, accepted in development only | `HPK2` everywhere (browser: P36, #186) |
+| Key encapsulation (envelopes, enrollment) | HPKE base mode, X-Wing (X25519 + ML-KEM-768, KEM 0x647a, draft-06) with HKDF-SHA256 and AES-256-GCM, frame `HPK2`, on the backend. The enclave's request key is `HPK2` too. The browser (`envelope-wasm`) seals research queries `HPK2`; its device keys and uploads are still X25519, frame `HPK1`, accepted in development only | `HPK2` everywhere (browser: P36, #186) |
 | Bulk encryption | AES-256-GCM | AES-256-GCM |
 | Signatures (tokens, attestation-bound material) | RS256 (RSA); HS256 for local development | Hybrid Ed25519 + ML-DSA-65 for keys only an attested workload holds; tokens per ADR 0006 |
 

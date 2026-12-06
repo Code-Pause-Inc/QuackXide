@@ -63,6 +63,35 @@ describe("parseWorkerRequest", () => {
   });
 });
 
+describe("parseWorkerRequest: research queries", () => {
+  const query = {
+    id: 9,
+    op: "researchQuery",
+    grantId: "grant-1",
+    steward: "6f2c8a2e-1111-4222-8333-444455556666",
+    connector: "upload-cohort",
+    sql: "SELECT 1",
+  };
+
+  it("accepts a well-formed query, keeping only its fields", () => {
+    expect(parseWorkerRequest({ ...query, extra: "x" })).toEqual(query);
+  });
+
+  it.each([
+    ["a steward that is not a canonical UUID", { steward: "6F2C8A2E-1111-4222-8333-444455556666" }],
+    ["a connector that is not a slug", { connector: "Upload Cohort" }],
+    ["a connector over 64 characters", { connector: "a".repeat(65) }],
+    ["an empty grant id", { grantId: "" }],
+    ["a grant id over 128 characters", { grantId: "g".repeat(129) }],
+    ["a grant id with the info separator", { grantId: "a|b" }],
+    ["empty SQL", { sql: "" }],
+    ["SQL that is not a string", { sql: 1 }],
+    ["SQL over 65,536 UTF-8 bytes", { sql: "é".repeat(32_769) }],
+  ])("rejects %s", (_name, override) => {
+    expect(parseWorkerRequest({ ...query, ...override })).toBeNull();
+  });
+});
+
 describe("parseWorkerRequest: dataset uploads", () => {
   const file = new File(["PAR1"], "cohort.parquet");
   const upload = {
