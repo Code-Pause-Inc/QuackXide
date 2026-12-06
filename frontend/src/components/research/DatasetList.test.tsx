@@ -50,6 +50,22 @@ describe("DatasetList", () => {
     expect(cohorts.queryByText(/cannot be undone/)).not.toBeInTheDocument();
   });
 
+  it("warns that deleting a connector's dataset stops that connector syncing", async () => {
+    const user = userEvent.setup();
+    render(<DatasetList datasets={[stored("odoo"), stored("upload_cohorts")]} onDelete={vi.fn()} />);
+
+    const odoo = row("odoo");
+    await user.click(odoo.getByRole("button", { name: "Delete odoo" }));
+    expect(odoo.getByText(/revokes every grant on it/)).toHaveTextContent(
+      "The odoo connector will not sync for this tenant again.",
+    );
+
+    // An upload is no connector: its warning says nothing of syncing.
+    const cohorts = row("upload_cohorts");
+    await user.click(cohorts.getByRole("button", { name: "Delete upload_cohorts" }));
+    expect(cohorts.getByText(/revokes every grant on it/).textContent).not.toMatch(/sync/);
+  });
+
   it("cancels a deletion without deleting anything", async () => {
     const user = userEvent.setup();
     const onDelete = vi.fn();

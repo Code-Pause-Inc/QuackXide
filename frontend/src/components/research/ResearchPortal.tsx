@@ -18,7 +18,7 @@ import {
   shortId,
   tenantFromJwt,
 } from "../../lib/research/client";
-import { quotedTableName } from "../../lib/research/dictionary";
+import { exampleQuery, quotedTableName } from "../../lib/research/dictionary";
 import DataDictionaryPanel from "./DataDictionaryPanel";
 import DatasetList from "./DatasetList";
 import DatasetUploadForm from "./DatasetUploadForm";
@@ -247,11 +247,15 @@ export default function ResearchPortal() {
   return (
     <section className="space-y-4">
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
-        <label className="block text-xs font-medium uppercase tracking-widest text-slate-400">
+        <label
+          htmlFor="research-token"
+          className="block text-xs font-medium uppercase tracking-widest text-slate-400"
+        >
           Research access token
         </label>
         <div className="mt-2 flex gap-2">
           <input
+            id="research-token"
             type="password"
             value={token}
             onChange={(ev) => setToken(ev.target.value)}
@@ -270,7 +274,7 @@ export default function ResearchPortal() {
       </div>
 
       {error && (
-        <p className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+        <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
           {error}
         </p>
       )}
@@ -322,15 +326,17 @@ export default function ResearchPortal() {
                         <DataDictionaryPanel dictionary={listing.data_dictionary} />
                         {PLAIN_QUERY && (
                           <QueryPanel
-                            initialSql={`SELECT COUNT(*) AS n FROM ${listing.data_dictionary.table}`}
+                            initialSql={exampleQuery(listing.data_dictionary.table)}
+                            table={listing.data_dictionary.table}
+                            budget={budget}
                             run={(sql) =>
                               client().researchQuery(grant.steward_tenant, grant.connector, sql)
                             }
-                            onRan={() => {
+                            onRan={() =>
                               refresh().catch((err: unknown) =>
                                 setError(errorMessage(err, "failed to reload the portal")),
-                              );
-                            }}
+                              )
+                            }
                           />
                         )}
                       </>

@@ -928,10 +928,14 @@ no one holds. The steps run in order, each idempotent:
 * **Recorded first.** The deletion's marker is written before anything
   else changes and is never removed (`snapshot::record_deletion`). From
   then on the steward no longer holds the dataset ("holds" checks the
-  marker), so it is not listed and cannot be published; a research query
+  marker), so it is not listed and cannot be published (a publish that
+  passed that check as the marker was written checks the marker again
+  once its listing is written, withdraws the listing and is refused);
+  no grant or approval is made on it (404, audited); a research query
   on it is refused exactly as one without a grant (403 `grant_refused`),
   checked right after the grant and again once the snapshot is resolved,
-  before the charge, so a re-grant reads nothing either; a research query
+  before the charge, so a grant made on another instance meanwhile reads
+  nothing either; a research query
   already charged fails closed (502) when it resolves the snapshot it
   would read, which it does after the marker check, since the marker is
   written before any manifest is deleted, so it never answers with the
@@ -946,13 +950,14 @@ no one holds. The steps run in order, each idempotent:
   still pending on the dataset is denied, and every grant on it is
   revoked (`ResearchService::withdraw_dataset`), each revoke raising the
   grant's revocation generation, so no approval decided earlier
-  re-activates one. Budget entries are kept: spend stays monotonic, and a
-  re-grant of the same researcher keeps it (and still reads nothing). The
-  steps hold every grant lock, so a grant, approval or revoke in flight on
-  this instance lands before them, and an approval that starts after finds
-  the listing withdrawn. Across instances, an approval decided before the
-  withdrawal can still mint a grant after it; the marker refuses every
-  query that grant names, and repeating the deletion revokes it.
+  re-activates one. Budget entries are kept, so spend stays monotonic.
+  The steps hold every grant lock, so a grant, approval or revoke in
+  flight on this instance lands before them, and a grant or approval that
+  starts after, an approval's retry included, finds the marker under its
+  grant's lock and is refused. Across instances, a grant path that read
+  no marker just before it was written can still mint a grant after the
+  withdrawal; the marker refuses every query that grant names, and
+  repeating the deletion revokes it.
 * **Data deleted.** Every manifest goes first, oldest to newest, so the
   current snapshot is the last to leave the read path and no older one
   becomes current, then every other object under the dataset's prefix:
