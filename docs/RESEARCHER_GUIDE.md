@@ -147,7 +147,9 @@ SELECT dept, COUNT(*) AS n FROM people WHERE lower(dept) LIKE 'e%' GROUP BY dept
 A result has `rows`, the released groups; `row_count`; `suppressed_rows`;
 `min_cohort`, the deployment's minimum cohort size; `budget_remaining`, the
 grant's units left after this query; `mode`; `tee_platform`; and
-`object_count`, which clients must not depend on.
+`object_count`, which clients must not depend on. A sealed query's result
+is this payload sealed to your enrolled key and signed by the enclave
+(ADR 0010); only your key opens it.
 
 **Suppression.** A group whose `n` is below `min_cohort` is withheld, and
 `suppressed_rows` counts the withheld groups. Here `legal` (2 rows) and
@@ -190,6 +192,8 @@ Free, because they come before the charge:
 
 * a malformed request (400 `malformed_request`), a body over the size limit
   (413) or not sent as JSON (415), and a missing or invalid token (401);
+* a sealed query whose recipient key is not your enrolled key, or with no
+  key enrolled (403 `forbidden`);
 * no active grant for the dataset (403 `grant_refused`), which is also the
   answer once the steward has deleted the dataset, or a grant registry that
   cannot be read (502 `backend`);
@@ -429,7 +433,7 @@ fewer groups, or a tighter `WHERE`.
 | 400 | `query_failed` | The query failed while it ran | Yes |
 | 401 | `unauthorized` | No valid access token | No |
 | 403 | `grant_refused` | No active grant for the dataset; the same whether the grant never existed or was revoked, whether the steward and dataset exist, and whether the steward deleted the dataset | No |
-| 403 | `forbidden` | The caller may not do this (an administrator route, or a key rotation) | No |
+| 403 | `forbidden` | The caller may not do this (an administrator route, or a key rotation), or a sealed query's recipient key is not the researcher's enrolled key, or no key is enrolled | No |
 | 404 | `not_found` | No such object, grant, listing or request that the caller may see | No |
 | 408 | `request_timeout` | An upload body stopped arriving | No |
 | 409 | `conflict` | The request conflicts with what is stored; the message says what to do | No |

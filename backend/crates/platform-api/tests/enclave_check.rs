@@ -1,7 +1,9 @@
 //! `enclave-check` against a running simulated enclave: `verify` runs ADR
 //! 0010's checks on the live evidence bundle, fetching the key set itself,
 //! and `seal-query` prints a sealed request the enclave runs. A failed check
-//! names itself, and nothing is sealed after one.
+//! names itself, and nothing is sealed after one. `open-result` checks a
+//! sealed result as the browser does and prints it only when every check
+//! passes.
 mod common;
 
 use std::sync::Arc;
@@ -136,11 +138,14 @@ async fn seal_query_output_runs() {
     .await;
     assert_eq!(status, StatusCode::OK, "grant: {grant}");
     let grant_id = grant["grant_id"].as_str().expect("grant id");
-    let recipient = B64URL.encode(
-        TenantKeypair::generate(EnvelopeSuite::Hpk2)
-            .public_key()
-            .to_raw(),
+    // The researcher's enrolled key: the enclave seals only to it.
+    let key = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
+    let token = common::token_for(SECRET, researcher);
+    assert_eq!(
+        common::enroll_key(&d.app, &token, &key).await,
+        StatusCode::NO_CONTENT
     );
+    let recipient = B64URL.encode(key.to_raw());
     let nonce = B64URL.encode([5u8; 32]);
     let body = run(&[
         "seal-query",
@@ -167,15 +172,9 @@ async fn seal_query_output_runs() {
     ])
     .await
     .expect("sealed");
-    let (status, result) = post(
-        &d.app,
-        "/api/v1/research/query",
-        &common::token_for(SECRET, researcher),
-        &body,
-    )
-    .await;
+    let (status, result) = post(&d.app, "/api/v1/research/query", &token, &body).await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["rows"][0]["condition"], "flu");
+    assert!(result["sealed_result"].is_string(), "{result}");
 }
 
 #[tokio::test]
@@ -216,4 +215,121 @@ async fn seal_query_seals_nothing_after_a_failed_check() {
     .await
     .expect_err("refused");
     assert!(err.starts_with("check 3"), "{err}");
+}
+
+const OPEN_SQL: &str = "SELECT condition, COUNT(*) AS n FROM health GROUP BY condition";
+
+/// A sealed result from the deployment for `researcher`, the private key it
+/// opens with, and the flags naming its request.
+async fn sealed_result(d: &Deployment) -> (String, String, Vec<String>) {
+    let researcher = TenantId::generate();
+    let (status, grant) = post(
+        &d.app,
+        "/api/v1/grants",
+        &common::token_for(SECRET, d.steward),
+        &format!(r#"{{"researcher_tenant":"{researcher}","connector":"health"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "grant: {grant}");
+    let grant_id = grant["grant_id"].as_str().expect("grant id").to_owned();
+    let sealer = common::Sealer::new(&d.app, SECRET, researcher, d.steward).await;
+    let (status, response) = post(
+        &d.app,
+        "/api/v1/research/query",
+        &common::token_for(SECRET, researcher),
+        &sealer.body(&grant_id, 1, OPEN_SQL),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let key = B64URL.encode(sealer.keypair().to_private_key_bytes().expose());
+    let flags = args(&[
+        "--api",
+        &d.api,
+        "--issuer",
+        ISSUER,
+        "--jwks-url",
+        &d.jwks_url,
+        "--researcher",
+        &researcher.to_string(),
+        "--grant",
+        &grant_id,
+        "--nonce",
+        &B64URL.encode([1u8; 32]),
+        "--sql",
+        OPEN_SQL,
+    ]);
+    (response.to_string(), key, flags)
+}
+
+async fn open(flags: &[String], response: &str, key: &str) -> Result<String, String> {
+    checker::open_result(flags, response, key, &reqwest::Client::new()).await
+}
+
+#[tokio::test]
+async fn open_result_opens_a_sealed_result() {
+    let d = deployment().await;
+    let (response, key, flags) = sealed_result(&d).await;
+    let opened: serde_json::Value =
+        serde_json::from_str(&open(&flags, &response, &key).await.expect("opens")).expect("json");
+    assert_eq!(opened["rows"][0]["condition"], "flu");
+    assert!(opened["budget_remaining"].is_u64(), "{opened}");
+}
+
+/// Each tampering fails at its own step, and no refusal prints any of the
+/// result.
+#[tokio::test]
+async fn open_result_refuses_each_tampering() {
+    let d = deployment().await;
+    let (response, key, flags) = sealed_result(&d).await;
+    let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut value: serde_json::Value = serde_json::from_str(&response).expect("json");
+        edit(&mut value);
+        value.to_string()
+    };
+    let flipped = edited(&|v| {
+        let mut frame = B64URL
+            .decode(v["sealed_result"].as_str().expect("frame"))
+            .expect("b64");
+        *frame.last_mut().expect("byte") ^= 1;
+        v["sealed_result"] = serde_json::json!(B64URL.encode(frame));
+    });
+    let other_nonce: Vec<String> = flags
+        .iter()
+        .map(|f| {
+            if *f == B64URL.encode([1u8; 32]) {
+                B64URL.encode([2u8; 32])
+            } else {
+                f.clone()
+            }
+        })
+        .collect();
+    let other_key = B64URL.encode(
+        TenantKeypair::generate(EnvelopeSuite::Hpk2)
+            .to_private_key_bytes()
+            .expose(),
+    );
+    let cases: [(&[String], String, &str, &str); 5] = [
+        (&flags, flipped, &key, "signature:"),
+        (&other_nonce, response.clone(), &key, "signature:"),
+        (
+            &flags,
+            edited(&|v| v["key_id"] = serde_json::json!(B64URL.encode([0u8; 32]))),
+            &key,
+            "response: key id",
+        ),
+        (&flags, response.clone(), &other_key, "open:"),
+        (
+            &flags,
+            edited(&|v| v["version"] = serde_json::json!(2)),
+            &key,
+            "response: version",
+        ),
+    ];
+    for (case_flags, case_response, case_key, step) in cases {
+        let err = open(case_flags, &case_response, case_key)
+            .await
+            .expect_err(step);
+        assert!(err.starts_with(step), "{step}: {err}");
+        assert!(!err.contains("flu") && !err.contains("rows"), "{err}");
+    }
 }
