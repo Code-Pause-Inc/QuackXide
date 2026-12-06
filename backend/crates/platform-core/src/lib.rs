@@ -118,6 +118,12 @@ impl RecordId {
     pub fn generate() -> Self {
         Self(Uuid::new_v4())
     }
+
+    /// A version-8 id from 16 bytes of a digest, for a record whose id is a
+    /// function of what it is about rather than minted.
+    pub fn derived(digest: [u8; 16]) -> Self {
+        Self(uuid::Builder::from_custom_bytes(digest).into_uuid())
+    }
 }
 
 impl FromStr for RecordId {
@@ -338,6 +344,15 @@ impl ZkMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derived_record_ids_are_canonical_and_keep_their_digest() {
+        let id = RecordId::derived([0xab; 16]);
+        assert_eq!(id.to_string().parse::<RecordId>(), Ok(id));
+        assert_eq!(id, RecordId::derived([0xab; 16]));
+        assert_ne!(id, RecordId::derived([0xac; 16]));
+        assert_eq!(id.0.get_version_num(), 8);
+    }
 
     #[test]
     fn record_ids_parse_only_in_canonical_form() {

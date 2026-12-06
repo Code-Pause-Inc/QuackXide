@@ -37,6 +37,9 @@ const fn min_cohort_floor(dev_build: bool) -> u64 {
 /// 10%.
 pub const DEFAULT_DOMINANCE_PERCENT: u64 = 10;
 const DEFAULT_QUERY_BUDGET: u64 = 100;
+/// `OWN_DATA_QUERY_BUDGET`'s default and ceiling (ADR 0018).
+pub const DEFAULT_OWN_DATA_QUERY_BUDGET: u64 = 1_000;
+const MAX_OWN_DATA_QUERY_BUDGET: u64 = 1_000_000;
 const DEFAULT_SIGNATURE_TOLERANCE_SECS: u64 = 300;
 pub const DEFAULT_QUERY_MAX_CONCURRENT: usize = 4;
 pub const MAX_QUERY_MAX_CONCURRENT: usize = 64;
@@ -161,6 +164,10 @@ pub struct EnclaveConfig {
     /// (`1..=1048576`, `8192`): `QUERY_MAX_CONCURRENT` times
     /// `QueryLimits::worst_case_bytes`, or startup is refused.
     pub query_limits: QueryLimits,
+    /// `OWN_DATA_QUERY_BUDGET` (`1..=1000000`, default `1000`) — query units
+    /// a tenant's own-data budget for one dataset starts with (ADR 0018).
+    /// Charged only in ZK mode; only the operator raises it.
+    pub own_data_query_budget: u64,
     /// `SIM_ATTESTATION_URL` — the simulated attestation service. Dev only;
     /// `platform_enclave::provider_for` reads the same key.
     pub sim_attestation_url: Option<String>,
@@ -601,6 +608,12 @@ impl PlatformConfig {
             key_release_url: get_nonempty(&get, "KEY_RELEASE_URL"),
             query_max_concurrent: raw_max_concurrent as usize,
             query_limits,
+            own_data_query_budget: parse_bounded(
+                &get,
+                "OWN_DATA_QUERY_BUDGET",
+                DEFAULT_OWN_DATA_QUERY_BUDGET,
+                1..=MAX_OWN_DATA_QUERY_BUDGET,
+            )?,
             sim_attestation_url: get_nonempty(&get, "SIM_ATTESTATION_URL"),
             attested_env: platform_enclave::config::bound_env(&get),
         };
@@ -1332,6 +1345,21 @@ mod tests {
             PlatformConfig::from_source(source(&[("RESEARCH_DEFAULT_QUERY_BUDGET", "lots")]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn own_data_budget_is_bounded_with_no_value_that_turns_it_off() {
+        let budget = |value: &str| {
+            PlatformConfig::from_source(source(&[("OWN_DATA_QUERY_BUDGET", value)]))
+                .map(|cfg| cfg.enclave.own_data_query_budget)
+        };
+        let default = PlatformConfig::from_source(source(&[])).expect("loads");
+        assert_eq!(default.enclave.own_data_query_budget, 1_000);
+        assert_eq!(budget("1").ok(), Some(1));
+        assert_eq!(budget("1000000").ok(), Some(1_000_000));
+        for refused in ["0", "1000001", "-1", "lots"] {
+            assert!(budget(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

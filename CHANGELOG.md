@@ -8,6 +8,18 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* A query budget on own-data queries (#298; ADR 0018). In ZK mode, each
+  `POST /api/v1/query` spends one unit of the tenant's budget for the
+  dataset, after the attestation gate and before key release, so
+  differencing through the tenant's own queries, or a stolen access
+  token's, is bounded. A budget starts at `OWN_DATA_QUERY_BUDGET`
+  (1–10⁶, default 1000), lives in the registry store apart from grants'
+  budgets, and only the operator raises it
+  (`POST /admin/tenants/{tenant_id}/connectors/{slug}/query-budget`). An
+  exhausted budget is 429 `own_data_budget_exhausted`, a ledger outage
+  502; responses carry `budget_remaining`, and refusals, top-ups and
+  outages are `own_data.budget` audit records.
+
 * Steward dataset deletion (P42, #219). `DELETE /api/v1/datasets/{dataset}`
   records the deletion first, with a marker that stays, then unpublishes
   the dataset's listing, denies its pending access requests, revokes every

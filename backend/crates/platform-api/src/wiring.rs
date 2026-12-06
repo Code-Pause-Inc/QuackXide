@@ -135,6 +135,12 @@ pub async fn build_state(config: PlatformConfig) -> anyhow::Result<AppState> {
             &vault,
             attestation,
             &research,
+            // Own-data query budgets (ADR 0018), in the registry store
+            // beside the grants' budgets.
+            match &registry_store {
+                Some(store) => Arc::new(store.own_data_budgets()),
+                None => Arc::new(platform_tenancy::InMemoryBudgetLedger::default()),
+            },
         )?)),
         // The key-release service is the simulated TEE's stand-in for Cloud
         // KMS (ADR 0004); a production build must not release keys through it.
@@ -211,6 +217,7 @@ fn key_release_query_service(
     vault: &Arc<dyn VaultStore>,
     attestation: Arc<dyn platform_enclave::AttestationProvider>,
     research: &Arc<ResearchService>,
+    own_data_budgets: Arc<dyn platform_tenancy::BudgetLedger>,
 ) -> anyhow::Result<crate::query::ConnectorQueryService> {
     use crate::key_release::{AttestedKeyProvider, EnclaveIdentity, HttpKeyReleaseClient};
     use crate::query::ConnectorQueryService;
@@ -237,7 +244,8 @@ fn key_release_query_service(
         config.features.tee_attestation_required,
     )
     .with_enclave_identity(identity)
-    .with_research(research.clone());
+    .with_research(research.clone())
+    .with_own_data_budget(own_data_budgets, config.enclave.own_data_query_budget);
     Ok(service)
 }
 
@@ -329,6 +337,7 @@ mod tests {
             &vault,
             platform_enclave::provider_for(false, config.enclave.attested_env.clone()),
             &research,
+            Arc::new(platform_tenancy::InMemoryBudgetLedger::default()),
         )
         .expect("service");
         let env = &config.enclave.attested_env;

@@ -127,7 +127,7 @@ Goal: gain access through the API.
 | Self-assigned administrator access | `adm` set only from a server-side allowlist keyed by the provider's `(iss, sub)`, never from a provider attribute (ADR 0006) | **To build** (P29) |
 | Access by a suspended or unknown tenant | The exchange and `require_tenant` / `require_admin` refuse unknown, Suspended or Canceled tenants with 403 (ADR 0006) | **To build** (P29) — today any validly signed `tid` passes |
 | Login CSRF or a replayed sign-in response | Authorization code with PKCE (S256), single-use `state` and OIDC `nonce` checked by the identity service, exact-match redirect URIs; no token in a URL (ADR 0006) | **To build** (P13, P29, P32) |
-| Rebuilding records through own-data queries with a stolen access token | ZK gate stops single-query row export; `POST /api/v1/query` has no query budget, so differencing is unbounded | **Residual risk** — see below |
+| Rebuilding records through own-data queries with a stolen access token | ZK gate stops single-query row export; in ZK mode each own-data query spends one unit of the tenant's budget for the dataset, which only the operator can raise (ADR 0018), so differencing is bounded by what is left | **Residual risk** — see below |
 | Stolen or replayed refresh token | Rotation on every use; reuse revokes the token family; sign-out and administrator disable revoke immediately (ADR 0006) | **To build** (P30) |
 | Token theft from browser storage | Access token held in memory only, never `localStorage`, `sessionStorage` or IndexedDB; provider tokens never reach the browser (ADR 0006) | **To build** (P31, P32) |
 
@@ -195,14 +195,17 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   choke point, followed by a formal privacy-loss accountant in place of the
   constant per-query cost.
 * **Differencing on own-data queries.** `ZkMode::Enabled` on
-  `POST /api/v1/query` stops a single query from exporting rows. It does
-  not bound differencing across queries: the route has no budget, so the
-  tenant's own users, or anyone who steals one of their access tokens, can
-  run overlapping aggregates without limit and rebuild suppressed cohorts
-  one record at a time. Only research queries are budget-bounded. A stolen
-  access token can't be revoked; it works until it expires (10 minutes
-  under ADR 0006). A per-tenant, per-dataset budget on this route is
-  planned, with its own ADR for who sets and tops up the limit.
+  `POST /api/v1/query` stops a single query from exporting rows, and each
+  query spends one unit of the tenant's budget for the dataset
+  (`OWN_DATA_QUERY_BUDGET` to start; ADR 0018). The budget bounds
+  differencing, not prevents it: the tenant's own users, or anyone who
+  steals one of their access tokens, can run as many overlapping
+  aggregates as the budget has left. A stolen access token can't be
+  revoked; it works until it expires (10 minutes under ADR 0006). Only the
+  operator can raise the budget, so the token cannot refill it. In turn, a
+  thief, or the tenant's own heavy use, can spend the budget and stop the
+  tenant's analysis of that dataset until the operator tops it up; both
+  show in the `own_data.budget` audit records.
 * **Unzeroized working memory.** Decrypted Parquet bytes, OAuth secrets,
   connector response bodies, `Dataset` cells, the Parquet output buffer
   and the query-result JSON buffer are zeroized. Decoded Arrow arrays, the
@@ -242,8 +245,8 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   only after the time limit, as response time otherwise shows. Size limits
   on the input and on decoding depend only on the dataset and the columns
   the SQL reads, and the result limits only on the rows released. Each
-  probe costs a research query one unit; own-data queries have no budget
-  (see above).
+  probe costs a query one unit: a research query's from its grant, an
+  own-data query's from the tenant's budget for the dataset.
 * **Rows, not people.** The cohort threshold and the p% rule count rows.
   A dataset in which one person has several rows (visits, transactions)
   must be prepared one row per person; otherwise a cohort of *k* rows can
@@ -335,6 +338,7 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
 * **Differencing across snapshots.** Querying before and after a dataset
   update, a connector sync or a steward re-upload, can reveal the rows
   that changed. On research queries the budget bounds it like any other
-  overlapping-query differencing; on own-data queries nothing does.
+  overlapping-query differencing, and so does the own-data budget on
+  own-data queries.
 * **Unfinished controls.** Every item marked "to build" above is a gap, and
   the corresponding path fails closed until it is built.

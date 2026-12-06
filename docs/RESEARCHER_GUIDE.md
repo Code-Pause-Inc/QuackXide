@@ -447,6 +447,7 @@ fewer groups, or a tighter `WHERE`.
 | 422 | `malformed_upload` | An upload body is malformed | No |
 | 422 | `schema_mismatch` | An upload declares another schema than the dataset's recorded one | No |
 | 429 | `budget_exhausted` | The grant's budget is spent: ask the steward for a top-up | No |
+| 429 | `own_data_budget_exhausted` | An own-data query in zero-knowledge mode: the tenant's budget for the dataset is spent, and only the operator can top it up | No |
 | 500 | `internal` | The server's own state is wrong | Before or after the charge |
 | 502 | `backend` | A backend failed in a way retrying does not fix | Before or after the charge |
 | 502 | `dataset_mismatch` | The stored dataset does not match the schema or row cap its steward declared | Yes |

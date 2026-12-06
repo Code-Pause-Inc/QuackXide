@@ -191,6 +191,9 @@ pub enum ApiError {
     /// Research query refused: the grant's query budget is spent. The
     /// steward can restore access with a top-up.
     BudgetExhausted,
+    /// Own-data query refused: the tenant's budget for the dataset is spent
+    /// (429, ADR 0018). Only the operator can top it up.
+    OwnDataBudgetExhausted,
     /// A listing would return more than [`MAX_LISTED_OBJECTS`] drive
     /// objects, datasets, or dataset objects (422).
     ListTooLarge,
@@ -279,6 +282,7 @@ impl ApiError {
             ApiError::ResponseExpired => "response_expired",
             ApiError::QueryRejected(_) => "query_rejected",
             ApiError::BudgetExhausted => "budget_exhausted",
+            ApiError::OwnDataBudgetExhausted => "own_data_budget_exhausted",
             ApiError::ListTooLarge => "list_too_large",
             ApiError::PayloadTooLarge(_) => "payload_too_large",
             ApiError::MalformedUpload(_) => "malformed_upload",
@@ -324,6 +328,7 @@ impl ApiError {
             ApiError::ResponseExpired => "response_expired",
             ApiError::QueryRejected(_) | ApiError::GatedQueryLimit(_) => "query_rejected",
             ApiError::BudgetExhausted => "budget_exhausted",
+            ApiError::OwnDataBudgetExhausted => "own_data_budget_exhausted",
             ApiError::ListTooLarge => "list_too_large",
             ApiError::PayloadTooLarge(_) => "payload_too_large",
             ApiError::MalformedUpload(_) => "malformed_upload",
@@ -452,6 +457,10 @@ impl IntoResponse for ApiError {
             ApiError::BudgetExhausted => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "research query budget exhausted",
+            ),
+            ApiError::OwnDataBudgetExhausted => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "own-data query budget exhausted for this dataset",
             ),
             ApiError::ListTooLarge => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "too many objects to list")
@@ -732,6 +741,10 @@ fn routes(state: AppState, timeouts: edge::EdgeTimeouts) -> Router {
             "/{tenant_id}/connectors/{slug}",
             post(admin_toggle_connector),
         )
+        .route(
+            "/{tenant_id}/connectors/{slug}/query-budget",
+            post(admin_top_up_own_data_budget),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), require_admin))
         .layer(total(timeouts.default));
 
@@ -888,6 +901,35 @@ async fn admin_toggle_connector(
     Ok(Json(
         admin::toggle_connector(provisioning, tenant, &slug, body.enabled).await?,
     ))
+}
+
+/// Operator raises a tenant's own-data query budget for one dataset
+/// (ADR 0018). Only the operator can: a tenant's own token, which a thief
+/// may hold, cannot raise the budget that bounds it.
+async fn admin_top_up_own_data_budget(
+    State(state): State<AppState>,
+    Path((tenant_id, slug)): Path<(String, String)>,
+    Json(req): Json<TopUpRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let service = query_service(&state)?;
+    let tenant: TenantId = tenant_id
+        .parse()
+        .map_err(|_| ApiError::BadRequest("invalid tenant id"))?;
+    let connector =
+        ConnectorSlug::new(&slug).map_err(|_| ApiError::BadRequest("invalid connector slug"))?;
+    if req.additional == 0 {
+        return Err(ApiError::BadRequest("top-up amount must be positive"));
+    }
+    let budget = service
+        .top_up_own_data_budget(tenant, &connector, req.additional)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "tenant_id": tenant.to_string(),
+        "connector": connector.as_str(),
+        "limit": budget.limit,
+        "spent": budget.spent,
+        "remaining": budget.remaining(),
+    })))
 }
 
 // ── Confidential query ───────────────────────────────────────────────────────
@@ -1779,6 +1821,7 @@ mod error_contract {
             ApiError::QueryRunning,
             ApiError::ResponseExpired,
             ApiError::BudgetExhausted,
+            ApiError::OwnDataBudgetExhausted,
             ApiError::ListTooLarge,
             ApiError::PayloadTooLarge("too large"),
             ApiError::MalformedUpload("malformed"),
@@ -1835,6 +1878,7 @@ mod error_contract {
                 | ApiError::ResponseExpired
                 | ApiError::QueryRejected(_)
                 | ApiError::BudgetExhausted
+                | ApiError::OwnDataBudgetExhausted
                 | ApiError::ListTooLarge
                 | ApiError::PayloadTooLarge(_)
                 | ApiError::MalformedUpload(_)
