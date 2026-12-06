@@ -1,6 +1,6 @@
 //! End-to-end pipeline tests: fixture → Parquet → HPKE envelope → vault,
 //! then open and decode as the tenant; plus the fail-closed attestation
-//! contract.
+//! contract, and a deleted dataset that no sync brings back.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use platform_connectors::dataset::Dataset;
 use platform_connectors::parquet_out::read_parquet_batches;
 use platform_connectors::pipeline::{EnclavePipeline, PipelineError, SyncJob, envelope_info};
-use platform_connectors::snapshot::{SnapshotManifest, manifest_info};
+use platform_connectors::snapshot::{self, SnapshotManifest, manifest_info};
 use platform_connectors::source::{ConnectorSource, FixtureSource, SyncContext};
 use platform_connectors::worker::SyncScheduler;
 use platform_connectors::{ConnectorDescriptor, ConnectorError};
@@ -254,6 +254,44 @@ async fn stopping_the_scheduler_finishes_the_sync_in_flight_and_starts_no_more()
         stored.len(),
         3,
         "only that sync's object, record and manifest; the next job never started"
+    );
+}
+
+/// A sync of a dataset its steward deleted is refused before anything is
+/// fetched or written, so syncing never brings it back.
+#[tokio::test]
+async fn a_sync_of_a_deleted_dataset_is_refused_and_writes_nothing() {
+    let vault: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+    let keypair = TenantKeypair::generate(platform_crypto::EnvelopeSuite::CURRENT);
+    let job = SyncJob {
+        tenant: TenantId::generate(),
+        tenant_public_key: keypair.public_key(),
+        source: Arc::new(FixtureSource::quickbooks_demo().expect("fixture")),
+    };
+    let pipeline = dev_pipeline(vault.clone());
+    pipeline.run_sync(&job).await.expect("sync");
+    let slug = ConnectorSlug::new("quickbooks").expect("slug");
+    snapshot::record_deletion(&*vault, job.tenant, &slug)
+        .await
+        .expect("record")
+        .delete_stored(&*vault)
+        .await
+        .expect("delete");
+
+    let err = pipeline.run_sync(&job).await.expect_err("must refuse");
+    assert!(matches!(err, PipelineError::DatasetDeleted), "{err:?}");
+    assert!(
+        vault
+            .list(&TenantPaths::connector_prefix(job.tenant, &slug))
+            .await
+            .expect("list")
+            .is_empty(),
+        "nothing is written under the deleted dataset"
+    );
+    assert!(
+        !snapshot::holds(&*vault, job.tenant, &slug)
+            .await
+            .expect("holds")
     );
 }
 

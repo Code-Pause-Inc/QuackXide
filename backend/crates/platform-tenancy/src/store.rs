@@ -198,6 +198,11 @@ impl RegistryStore {
         VaultBudgetLedger::new(self.clone())
     }
 
+    /// The own-data query budgets (ADR 0018), apart from grants' budgets.
+    pub fn own_data_budgets(&self) -> VaultBudgetLedger {
+        VaultBudgetLedger::own_data(self.clone())
+    }
+
     /// The catalog: listings and access requests.
     pub fn catalog(&self) -> VaultCatalogRegistry {
         VaultCatalogRegistry::new(self.clone())

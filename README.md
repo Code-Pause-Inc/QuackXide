@@ -64,7 +64,12 @@ key that opens the data.
    dataset's snapshot, and its size is capped by `DATASET_MAX_MIB`.
    `GET /api/v1/datasets` lists the steward's stored datasets as
    ciphertext: object ids and sizes, suite and upload time, and, for an
-   upload, the row cap and schema it declares in plaintext. Connector
+   upload, the row cap and schema it declares in plaintext.
+   `DELETE /api/v1/datasets/{dataset}` deletes one: it records the
+   deletion, so from then on no research query reads it and nothing writes
+   it again, withdraws its listing, declines pending requests, revokes
+   every grant and deletes every snapshot; one that stops partway stays
+   recorded and is finished by the same request. Connector
    pipelines sync external sources into attested enclave memory, shape
    them into Parquet, and seal them to the tenant's HPKE key before
    anything persists. Live connector sync is not in v1.0
@@ -350,10 +355,11 @@ production release (details in `docs/PROJECT_SCOPE.md`):
   concurrent charges never pass a budget, and a restart loses nothing.
   GCS's conditional writes are checked by hand against a real bucket
   (`docs/TESTING.md`), and the identity and session stores follow in P63.
-* **Encrypted results** — results leave as JSON over TLS. The enclave's
-  seal to the researcher's enrolled key, its signature and the recipient-key
-  check are built (`platform_api::sealed`, ADR 0010) but not yet wired into
-  the sealed research route, which returns results as JSON.
+* **Encrypted results** — a sealed research query's result leaves sealed to
+  the researcher's enrolled key and signed by the enclave (ADR 0010), and
+  `enclave-check open-result` checks and opens it; the browser does not open
+  results yet (P56). The own-data endpoint (`POST /api/v1/query`) returns
+  JSON over TLS.
 * **Post-quantum cryptography** — target is X25519 + ML-KEM-768 and
   Ed25519 + ML-DSA-65. Backend tenant envelopes are X-Wing (`HPK2`); the
   browser is X25519 (`HPK1`, development only) and tokens are RS256.

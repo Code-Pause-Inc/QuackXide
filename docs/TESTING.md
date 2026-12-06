@@ -129,7 +129,8 @@ enable it and `cargo test` needs no flag.
 taking the file's secret), the request helpers (`send`, `send_with_headers`,
 `send_json`, `call`, `post`, `post_query`), the app builders (`app_state`,
 `synced_vault`, `research_app`, `research_app_with_stores`,
-`upload_research_app`), the steward upload
+`research_app_over`, which also takes the vault and the attestation
+provider, and `upload_research_app`), the steward upload
 helpers (`sealed_upload` and `cohorts_upload` seal a body as the browser
 does, with `platform_api::dev::seal_upload`, which the `seal-upload` tool
 of the simulated TEE also runs; `put_upload` sends it, `next_version`

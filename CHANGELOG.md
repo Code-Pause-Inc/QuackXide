@@ -8,6 +8,32 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* A query budget on own-data queries (#298; ADR 0018). In ZK mode, each
+  `POST /api/v1/query` spends one unit of the tenant's budget for the
+  dataset, after the attestation gate and before key release, so
+  differencing through the tenant's own queries, or a stolen access
+  token's, is bounded. A budget starts at `OWN_DATA_QUERY_BUDGET`
+  (1–10⁶, default 1000), lives in the registry store apart from grants'
+  budgets, and only the operator raises it
+  (`POST /admin/tenants/{tenant_id}/connectors/{slug}/query-budget`). An
+  exhausted budget is 429 `own_data_budget_exhausted`, a ledger outage
+  502; responses carry `budget_remaining`, and refusals, top-ups and
+  outages are `own_data.budget` audit records.
+
+* Steward dataset deletion (P42, #219). `DELETE /api/v1/datasets/{dataset}`
+  records the deletion first, with a marker that stays, then unpublishes
+  the dataset's listing, denies its pending access requests, revokes every
+  grant on it (`GrantRegistry::revoke_all`, which every grant backend's
+  conformance suite now checks) and deletes every snapshot, manifests
+  first. From the marker on, the steward no longer holds the dataset, a
+  research query is refused as without a grant (403) before its charge and
+  fails closed (502) after it, and syncs and uploads refuse it (an upload,
+  409 `dataset_deleted`). Budget entries are kept. A deletion that stops
+  partway is listed as unfinished in `GET /api/v1/datasets`
+  (`unfinished_deletions`) and finished by the same request. The steward
+  console deletes a stored dataset after a confirming second click and
+  finishes an unfinished deletion.
+
 * A durable catalog (P62, #179; ADR 0016). `VaultCatalogRegistry` keeps
   listings, with their data dictionaries, and access requests in the
   registry store: a listing key per steward and dataset, a marker per
@@ -667,6 +693,18 @@ uses [Semantic Versioning](https://semver.org/).
   key release and the browser refuse a token from a VM booted without
   Secure Boot (ADR 0010 check 2); production Confidential Space images
   always boot with it. The simulator mints `secboot: true`.
+* Sealed research results (P55, #177; ADR 0010). A sealed research query's
+  result leaves the enclave sealed to the recipient key in the researcher's
+  sealed request, which must equal the researcher's enrolled key on every
+  call, retries included, and signed with the attested result-signing key;
+  the response is `{version, key_id, sealed_result, signature}`, and the
+  replay store keeps those sealed bytes, never the rows. A key that is not
+  the enrolled one is refused (403, audited) before any charge. Error
+  responses stay unsealed and carry no result data.
+  `enclave-check open-result` checks a result as the browser will (key id,
+  both signatures over the request's `info`, then the open) and prints it,
+  taking the response on stdin and the private key from
+  `ENCLAVE_CHECK_PRIVATE_KEY`. The own-data endpoint stays unsealed.
 * Every binary replaces Rust's default panic hook, which printed a
   panic's message to stderr, outside the JSON logs: a panic now logs one
   error event with its location and never its message, which can carry
@@ -917,6 +955,10 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+* CI's test job on Linux ARM and macOS builds with line tables only
+  (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`). Full debug info in
+  `platform-api`'s DataFusion-sized test binaries outgrew the arm64 runner
+  while GNU ld linked them, and the runner shut down mid-build.
 * The grant paths act on what their own writes report (P62, #179):
   `BudgetLedger::open` says whether it inserted, `top_up` and
   `top_up_once` return the limit before them (`ToppedUp`), so the raise a
@@ -966,6 +1008,10 @@ uses [Semantic Versioning](https://semver.org/).
   (`frontend/src/lib/crypto/enclaveCheck.ts`). Stewards no longer download
   the enclave checks, which had made the one module about 234 KB with
   brotli. The size targets are in `docs/BENCHMARKS.md`.
+* Release builds no longer refuse sealed research queries at the recipient
+  check: create-once enrollment (P33) has landed, as ADR 0010 requires.
+  Release builds have no query service until production key release
+  (P50), so they still answer 503.
 * `PUT /api/v1/drive/enrollment` no longer replaces an enrolled key: the
   same key again succeeds, a different key is 409 (audited
   `crypto.key_enrollment` "denied"), and a stored record that fails

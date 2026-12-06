@@ -23,7 +23,7 @@ production requirements, including its failure paths.
 | Dataset plaintext | Steward's browser before upload; enclave memory during a query | Never persisted in the clear; zeroized after use |
 | Dataset ciphertext | Object store (`tenants/{t}/…`) | HPKE envelopes / AES-256-GCM, context-bound AAD |
 | Steward HPKE private keys | Steward's browser: encrypted in IndexedDB under a non-extractable Web Crypto seed key, AAD-bound to tenant and public key (ADR 0007); plaintext only in the crypto worker and wasm memory for one open, then zeroed | Never sent to the server; a copy of the IndexedDB records is useless off the device (see residual risks) |
-| Researcher result private keys | Researcher's browser, held as steward keys are (ADR 0007); results open there (P56, to build) | Never sent to the server; the enclave seals results to the enrolled public key (ADR 0010; built in `platform_api::sealed`, not yet wired into the sealed research route) |
+| Researcher result private keys | Researcher's browser, held as steward keys are (ADR 0007); results open there (P56, to build) | Never sent to the server; the enclave seals each sealed research query's result to the enrolled public key (ADR 0010); the browser does not open them yet (P56) |
 | Dataset data keys | Beside each dataset, wrapped to a Cloud KMS key; unwrapped only in enclave memory for one query | KMS decapsulates only for the attested workload (ADR 0004); its private key cannot be exported |
 | Research grants and budgets | `platform-tenancy` registries: versioned records in the vault bucket (ADR 0016) | Steward-scoped; no existence oracle; every backend passes the conformance checks; records in the bucket are plaintext and unsigned (see residual risks) |
 | Aggregate results | Researcher portal | Plan gate, genuine-count check, cohort suppression, budget |
@@ -75,7 +75,8 @@ other name is a test function.
 | Learning values from refusals (an error message that quotes a cell, or a refusal reason that depends on the data) | Refusals are a fixed vocabulary: a stable `code`, a fixed message, and for a refused query a reason that the gate derives from the plan, which follows from the SQL and the schema alone; no response holds upstream error text, and malformed requests get the same fixed bodies. A gated query's memory and time refusals share the `disclosure_control` reason that no SQL explains (ADR 0013). The audit record keeps only the coarse reason class, since the operator reads it and a sealed query's SQL is the researcher's | Built, tested | `bypass.rs`: `every_refusal_reason_has_a_case` and the reason of every case; `log_leak.rs`: `query_literals_and_cell_values_never_reach_logs_or_responses`; `platform-api` `error_contract`: `every_code_is_documented_with_its_status`, `a_gated_limit_is_answered_as_the_disclosure_control_refusal`; `edge_api.rs`: `malformed_requests_are_refused_with_a_code`; `query_api.rs`: `a_researcher_cannot_tell_a_memory_or_time_refusal_from_a_disclosure_refusal` |
 | Unlimited adaptive probing | `BudgetLedger`: one unit per research query, charged after the grant, attestation and snapshot-record checks and before the plaintext slot, key release and execution, so a plan-gate refusal or any failure after the charge costs it; no refunds; monotonic per grant | Built, tested | `research_api.rs`: `budget_exhausts_and_steward_top_up_restores_access`, `rejected_queries_still_consume_budget`, `refused_attestation_charges_no_budget`, `a_snapshot_the_key_cannot_open_charges_no_budget`, `cannot_reset_budget_spend_by_regranting`, `a_budget_ledger_outage_is_502_never_404_or_429` (a charge the ledger cannot make runs nothing); `query_api.rs`: `a_research_query_refused_for_a_slot_is_charged`, `research_queries_refused_by_a_size_limit_are_charged`, `research_queries_that_fail_after_the_charge_are_charged`; `platform-tenancy`: `in_memory_ledger_passes_the_conformance_checks`, `vault_budget_ledger_passes_the_conformance_checks`, `two_instances_over_one_bucket_pass_the_conformance_checks` (256 charges from two ledgers over one bucket spend exactly the limit) |
 | Querying without a grant, or after revocation | `GrantRegistry` check before any decryption (403); a registry outage there is 502 and runs nothing | Built, tested | `research_api.rs`: `ungranted_research_query_is_forbidden`, `revoked_grant_blocks_further_queries`, `queries_outside_the_granted_dataset_are_forbidden`, `a_grant_registry_outage_is_502_never_403_or_404`; `catalog_api.rs`: `denial_records_outcome_and_leaves_no_access`; `research_api.rs`: `a_revoke_on_another_instance_between_an_approval_and_its_reactivation_stands`; `platform-tenancy`: `in_memory_grant_registry_passes_the_conformance_checks`, `vault_grant_registry_passes_the_conformance_checks` (a re-activation never undoes a revoke it did not see) |
-| Discovering unpublished datasets or other grants | No-oracle responses: revoked, unknown, and foreign look identical | Built, tested | `research_api.rs`: `nonexistent_or_revoked_dataset_gets_the_same_refusal_as_an_ungranted_one`, `unknown_and_foreign_grant_ids_get_the_same_404`, `budget_is_visible_to_parties_only_and_steward_controls_top_up`; `catalog_api.rs`: `catalog_scoping_and_input_bounds`, `publishing_a_dataset_the_steward_does_not_hold_is_404`, `unpublish_is_the_stewards_alone_and_removes_the_listing`; `platform-tenancy`: `in_memory_grant_registry_passes_the_conformance_checks`, `in_memory_catalog_passes_the_conformance_checks`, `vault_grant_registry_passes_the_conformance_checks`, `vault_catalog_passes_the_conformance_checks` (every backend: not yours and unknown give the same answer) |
+| Querying a dataset its steward deleted, or one being deleted: through a grant the deletion has not revoked yet, a re-grant, a query already in flight, or data a sync or upload brings back | The deletion is recorded before anything else changes, and the marker stays: from then on a research query is refused as without a grant (403) before its charge, and one already charged fails closed (502) before it reads; syncs and uploads refuse the dataset, so it is never refilled; then the listing is withdrawn, pending requests denied and every grant revoked (`GrantRegistry::revoke_all`), and every object deleted, manifests first. Budget entries are kept, so spend stays monotonic | Built, tested | `research_api.rs`: `deleting_a_dataset_withdraws_every_access_and_deletes_its_snapshot`, `a_research_query_in_flight_before_its_charge_is_refused_as_an_unknown_dataset`, `a_charged_research_query_in_flight_fails_closed_when_its_dataset_is_deleted`, `a_deletion_stopped_by_a_storage_failure_is_never_readable_and_a_repeat_finishes_it`, `a_deletion_stopped_before_its_revokes_is_never_readable_and_a_repeat_finishes_it`, `a_sync_after_deletion_does_not_restore_queryable_data`; `dataset_upload_api.rs`: `an_upload_to_a_deleted_dataset_is_409_and_stores_nothing`; `platform-connectors`: `a_sync_of_a_deleted_dataset_is_refused_and_writes_nothing`, `a_connector_writer_does_not_commit_a_deleted_dataset`; `platform-tenancy`: `in_memory_grant_registry_passes_the_conformance_checks`, `vault_grant_registry_passes_the_conformance_checks` (`revoke_all` revokes every grant on the dataset, and a racing re-activation never undoes it) |
+| Discovering unpublished datasets or other grants | No-oracle responses: revoked, unknown, and foreign look identical | Built, tested | `research_api.rs`: `nonexistent_or_revoked_dataset_gets_the_same_refusal_as_an_ungranted_one`, `unknown_and_foreign_grant_ids_get_the_same_404`, `budget_is_visible_to_parties_only_and_steward_controls_top_up`; `catalog_api.rs`: `catalog_scoping_and_input_bounds`, `publishing_a_dataset_the_steward_does_not_hold_is_404`, `unpublish_is_the_stewards_alone_and_removes_the_listing`; `research_api.rs`: `deleting_another_tenants_dataset_gets_the_same_404_as_an_unknown_one`; `platform-tenancy`: `in_memory_grant_registry_passes_the_conformance_checks`, `in_memory_catalog_passes_the_conformance_checks`, `vault_grant_registry_passes_the_conformance_checks`, `vault_catalog_passes_the_conformance_checks` (every backend: not yours and unknown give the same answer) |
 | Differencing overlapping aggregates | Budget bounds it; perturbation `DisclosurePolicy` seam exists | **Residual risk** — see below | None: a residual, not a control. `bypass.rs`: `suppressed_rows_answers_one_bit_per_query_about_cohorts_below_k` pins what it leaves open |
 
 ### A2. Curious or compromised operator
@@ -102,7 +103,7 @@ could then decrypt; policy changes and break-glass access are audited
 | Authorize a modified image | The KMS key and its release policy live in a separate key project that no deployment identity administers (ADR 0004) | **Residual risk** for the key project's administrator — see below |
 | Read queries at the API edge | The researcher's client checks the enclave's evidence (ADR 0010's five checks: Google's signature, the platform claims, the image digest, its own challenge, and the binding of the enclave's keys and bound configuration) and seals each research query to the attested request key; only the enclave opens it. A loosened bound configuration (attestation or ZK off, k below the floor) fails the check, and key release refuses it too (ADR 0005) | Built, tested (`platform_enclave::evidence`, `sealed_research_query.rs`, `enclave_check.rs`, the simulated-TEE script); the browser's own check is #239 |
 | Replay a researcher's sealed query to spend their budget | Each request nonce is recorded per key set just before the charge; the same envelope again gets the stored response uncharged, another envelope under the nonce is refused | Built, tested (`sealed_research_query.rs`) |
-| Read results at the API edge | Results sealed inside the enclave to the recipient key in the researcher's sealed request, which must equal the researcher's enrolled key, and signed with the attested result-signing key (ADR 0010). This holds only with create-once enrollment (P33), so an operator cannot overwrite the enrolled key, and TLS inside the VM (P67), so no operator sees bearer tokens where TLS ends: an operator with both a researcher's token and write access to their enrollment can send its own request under its own recipient key and read the result | Seal, signature and recipient-key check built and tested (`platform_api::sealed`, `sealed_result_api.rs`); the recipient check refuses with 503 in a release build until P33, so only `dev` builds on the simulated TEE accept sealed results; until P67, sealed results do not hold against an operator who sees bearer tokens; **not yet wired into the sealed research route** (P55) — results currently leave as JSON over TLS |
+| Read results at the API edge | Results sealed inside the enclave to the recipient key in the researcher's sealed request, which must equal the researcher's enrolled key on every call, retries included, and signed with the attested result-signing key (ADR 0010); error responses carry no result data. Create-once enrollment (P33) stops the API from overwriting the enrolled key, but the identity registry and the enrollment record sit in storage the operator controls: an operator who edits both, or who holds a researcher's token and writes their enrollment, can send its own request under its own recipient key and read the result (an A2 residual for v1, ADR 0010) | Built and tested on the sealed research route (`platform_api::sealed`, `sealed_research_query.rs`, `log_leak.rs`, `enclave_check.rs`); `enclave-check open-result` checks and opens a result, and the browser does not open them yet (P56); until TLS inside the VM (P67), bearer tokens are visible where TLS ends, so sealed results do not hold against that operator |
 | Swap or replay ciphertext between objects | HPKE `info` / AES-GCM AAD bind tenant, object, role, and chunk | Built, tested |
 | Rewrite the registry: reset, raise or roll back a grant's budget, un-revoke or forge a grant, rewrite requests, listings or tenant status | Durable registries are plaintext, unsigned records in the vault bucket (ADR 0016), so none; bucket IAM limits who can write, the API audits only its own changes, and Cloud Storage's Data Access audit logs, where enabled, record each object write (P64, P77). No row leaves: queries still pass the grant check, plan gate and suppression inside the enclave | **Residual risk** — see below |
 
@@ -126,7 +127,7 @@ Goal: gain access through the API.
 | Self-assigned administrator access | `adm` set only from a server-side allowlist keyed by the provider's `(iss, sub)`, never from a provider attribute (ADR 0006) | **To build** (P29) |
 | Access by a suspended or unknown tenant | The exchange and `require_tenant` / `require_admin` refuse unknown, Suspended or Canceled tenants with 403 (ADR 0006) | **To build** (P29) — today any validly signed `tid` passes |
 | Login CSRF or a replayed sign-in response | Authorization code with PKCE (S256), single-use `state` and OIDC `nonce` checked by the identity service, exact-match redirect URIs; no token in a URL (ADR 0006) | **To build** (P13, P29, P32) |
-| Rebuilding records through own-data queries with a stolen access token | ZK gate stops single-query row export; `POST /api/v1/query` has no query budget, so differencing is unbounded | **Residual risk** — see below |
+| Rebuilding records through own-data queries with a stolen access token | ZK gate stops single-query row export; in ZK mode each own-data query spends one unit of the tenant's budget for the dataset, which only the operator can raise (ADR 0018), so differencing is bounded by what is left | **Residual risk** — see below |
 | Stolen or replayed refresh token | Rotation on every use; reuse revokes the token family; sign-out and administrator disable revoke immediately (ADR 0006) | **To build** (P30) |
 | Token theft from browser storage | Access token held in memory only, never `localStorage`, `sessionStorage` or IndexedDB; provider tokens never reach the browser (ADR 0006) | **To build** (P31, P32) |
 
@@ -194,14 +195,17 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   choke point, followed by a formal privacy-loss accountant in place of the
   constant per-query cost.
 * **Differencing on own-data queries.** `ZkMode::Enabled` on
-  `POST /api/v1/query` stops a single query from exporting rows. It does
-  not bound differencing across queries: the route has no budget, so the
-  tenant's own users, or anyone who steals one of their access tokens, can
-  run overlapping aggregates without limit and rebuild suppressed cohorts
-  one record at a time. Only research queries are budget-bounded. A stolen
-  access token can't be revoked; it works until it expires (10 minutes
-  under ADR 0006). A per-tenant, per-dataset budget on this route is
-  planned, with its own ADR for who sets and tops up the limit.
+  `POST /api/v1/query` stops a single query from exporting rows, and each
+  query spends one unit of the tenant's budget for the dataset
+  (`OWN_DATA_QUERY_BUDGET` to start; ADR 0018). The budget bounds
+  differencing, not prevents it: the tenant's own users, or anyone who
+  steals one of their access tokens, can run as many overlapping
+  aggregates as the budget has left. A stolen access token can't be
+  revoked; it works until it expires (10 minutes under ADR 0006). Only the
+  operator can raise the budget, so the token cannot refill it. In turn, a
+  thief, or the tenant's own heavy use, can spend the budget and stop the
+  tenant's analysis of that dataset until the operator tops it up; both
+  show in the `own_data.budget` audit records.
 * **Unzeroized working memory.** Decrypted Parquet bytes, OAuth secrets,
   connector response bodies, `Dataset` cells, the Parquet output buffer
   and the query-result JSON buffer are zeroized. Decoded Arrow arrays, the
@@ -241,8 +245,8 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   only after the time limit, as response time otherwise shows. Size limits
   on the input and on decoding depend only on the dataset and the columns
   the SQL reads, and the result limits only on the rows released. Each
-  probe costs a research query one unit; own-data queries have no budget
-  (see above).
+  probe costs a query one unit: a research query's from its grant, an
+  own-data query's from the tenant's budget for the dataset.
 * **Rows, not people.** The cohort threshold and the p% rule count rows.
   A dataset in which one person has several rows (visits, transactions)
   must be prepared one row per person; otherwise a cohort of *k* rows can
@@ -264,9 +268,11 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   schema: column names and type families (ADR 0012). A connector
   snapshot's record holds only its suite. For a sealed research query it
   sees the grant id, sent in the clear so the enclave can open the frame,
-  and the sealed request's length, which bounds the SQL's. A published
-  listing's data dictionary, the columns its steward describes (names,
-  type families and free-text descriptions), is readable by every
+  and the sealed request's length, which bounds the SQL's; the sealed
+  result's length; each error class; and, in the `engine.query` audit
+  record that billing reads, the exact row and suppressed-row counts. A
+  published listing's data dictionary, the columns its steward describes
+  (names, type families and free-text descriptions), is readable by every
   signed-in tenant as well as the operator. It is what the steward chose
   to publish, and nothing checks that a description holds no data values.
   The operator also reads the durable registries' records in the bucket
@@ -274,7 +280,31 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
   connector toggles, who holds grants on whose datasets and how often each
   was revoked, each grant's limit and spend and, through the bucket's
   noncurrent versions, when each charge was made, and listings and access
-  requests with the researcher's note.
+  requests with the researcher's note. It also sees which datasets each
+  steward deleted: a deletion's marker
+  (`tenants/{t}/dataset-deletions/{slug}`) stays after the dataset is
+  gone.
+* **Deleted ciphertext.** Deleting a dataset removes its objects from the
+  bucket's live view only. Object Versioning keeps each one as a
+  noncurrent version until its retention ends (ADR 0016), and backups keep
+  their copies, as P76 sets out; both are ciphertext sealed to the
+  steward's key. The marker is a plaintext object like the others, so an
+  operator who deletes it lets the dataset's name be written again, and
+  one who writes it refuses research queries on a dataset, as deleting its
+  objects already could.
+* **Sealed results against the operator.** Create-once enrollment (P33)
+  holds only through the API: the identity registry and the enrollment
+  record sit in storage the operator controls. An operator who edits both,
+  or who holds a researcher's bearer token and writes their enrollment, can
+  send its own sealed request under its own recipient key and read the
+  result (ADR 0010). TLS inside the VM (P67) hides bearer tokens; it does
+  not stop the direct edit.
+* **Unsealed own-data results.** `POST /api/v1/query`, a steward's query on
+  their own data, returns JSON over TLS (ADR 0010), readable wherever TLS
+  ends until P67.
+* **Forged refusals.** Error responses are not signed, so an operator on
+  the path can replace a sealed result with a refusal, or one refusal with
+  another. It cannot forge a result: the browser checks the signature.
 * **The served client and its checker.** The checks run in code the
   server delivers, so an operator who changes the served bundle can skip
   them. `enclave-check` lets anyone check a deployment from outside; it
@@ -323,6 +353,7 @@ The suite seams are `EnvelopeSuite` (add a suite and move `CURRENT`), the
 * **Differencing across snapshots.** Querying before and after a dataset
   update, a connector sync or a steward re-upload, can reveal the rows
   that changed. On research queries the budget bounds it like any other
-  overlapping-query differencing; on own-data queries nothing does.
+  overlapping-query differencing, and so does the own-data budget on
+  own-data queries.
 * **Unfinished controls.** Every item marked "to build" above is a gap, and
   the corresponding path fails closed until it is built.

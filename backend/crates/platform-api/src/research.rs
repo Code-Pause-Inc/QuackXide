@@ -10,8 +10,9 @@
 //!
 //! A steward publishes a listing for a dataset it holds (a connector's or an
 //! upload's, with a committed snapshot), opting it into discoverability. The
-//! service reads the vault only for that check, which lists the dataset's
-//! manifests and opens nothing. Researchers browse the catalog and file
+//! service reads the vault only for that check, which reads the dataset's
+//! deletion marker, lists its manifests and opens nothing. Researchers
+//! browse the catalog and file
 //! access requests. A direct grant, an approval and a revoke of one grant
 //! take that grant's lock (see `ResearchService::minting`), and every step
 //! acts on what its own write reports, so several instances keep the same
@@ -19,7 +20,10 @@
 //! grant of an active grant that has a budget is refused, re-activating a
 //! revoked grant is audited when it happens and never undoes a revoke it
 //! did not see, and a retried approval never re-activates a revoked grant.
-//! Prices are integer cents in the configured currency.
+//! Deleting a dataset withdraws all access to it, its listing, pending
+//! requests and grants, under every grant's lock
+//! (`ResearchService::withdraw_dataset`). Prices are integer cents in the
+//! configured currency.
 //!
 //! A listing's data dictionary tells researchers how to query the dataset:
 //! its SQL table name, derived here from the slug, and the columns the
@@ -118,6 +122,17 @@ const MINTING_STRIPES: usize = 64;
 /// revoke keeps landing on before it gives up with 409.
 const REACTIVATION_ATTEMPTS: usize = 3;
 
+/// What [`ResearchService::withdraw_dataset`] changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Withdrawal {
+    /// Listings unpublished (at most one).
+    pub(crate) listings: usize,
+    /// Pending access requests denied.
+    pub(crate) requests: usize,
+    /// Grants revoked, those revoked before included.
+    pub(crate) grants: usize,
+}
+
 /// Bounds on user-authored free text; oversize input is refused, not
 /// truncated.
 pub const MAX_TITLE_CHARS: usize = 120;
@@ -210,6 +225,18 @@ impl ResearchService {
                 .map(|_| tokio::sync::Mutex::new(()))
                 .collect(),
         }
+    }
+
+    /// Every grant's lock, taken in stripe order, so every grant path in
+    /// flight on this instance finishes first and none starts until they
+    /// are released. Every other caller holds one stripe at a time, so this
+    /// never deadlocks with them, nor with another caller of this.
+    async fn lock_all_grants(&self) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
+        let mut guards = Vec::with_capacity(self.minting.len());
+        for stripe in &*self.minting {
+            guards.push(stripe.lock().await);
+        }
+        guards
     }
 
     /// The lock of the grant of `steward`, `researcher` and `connector`.
@@ -515,6 +542,107 @@ impl ResearchService {
             .await
             .map_err(|_| ApiError::Backend)?;
         Ok(json!({ "grants": grants }))
+    }
+
+    // ── Dataset deletion ──
+
+    /// Withdraw all access to `steward`'s dataset `connector`, which is
+    /// being deleted (`crate::datasets::delete_dataset`): unpublish its
+    /// listing, deny every access request still pending on it, then revoke
+    /// every grant on it ([`GrantRegistry::revoke_all`]), which raises each
+    /// grant's revocation generation, so no approval decided earlier
+    /// re-activates one. Budget entries are kept: spend stays monotonic, and
+    /// a later re-grant of the same researcher keeps it.
+    ///
+    /// Every grant's lock is held throughout, so a grant, approval or revoke
+    /// in flight on this instance lands before all of it, and an approval
+    /// that starts after finds the listing withdrawn. Each step is
+    /// idempotent, so a deletion that stopped partway runs them again.
+    /// Audited: the listing and each request as `research.catalog`, and each
+    /// revoked grant as `tenant.provisioned`, as every revoke is.
+    pub(crate) async fn withdraw_dataset(
+        &self,
+        steward: TenantId,
+        connector: &ConnectorSlug,
+    ) -> Result<Withdrawal, ApiError> {
+        let _every_grant = self.lock_all_grants().await;
+        let mut withdrawal = Withdrawal::default();
+
+        let listings = self
+            .catalog
+            .list_published()
+            .await
+            .map_err(|_| ApiError::Backend)?;
+        for listing in listings
+            .iter()
+            .filter(|l| l.steward_tenant == steward && l.connector == connector.as_str())
+        {
+            let unpublished = self
+                .catalog
+                .unpublish(steward, &listing.listing_id)
+                .await
+                .map_err(|_| ApiError::Backend)?;
+            if unpublished.is_some() {
+                security_audit_event(
+                    AuditKind::ResearchCatalog,
+                    Some(steward),
+                    "ok",
+                    &format!(
+                        "unpublished listing={} connector={connector} reason=dataset_deleted",
+                        listing.listing_id
+                    ),
+                );
+                withdrawal.listings += 1;
+            }
+        }
+
+        let requests = self
+            .catalog
+            .list_requests_for(steward)
+            .await
+            .map_err(|_| ApiError::Backend)?;
+        for request in requests.iter().filter(|r| {
+            r.steward_tenant == steward
+                && r.connector == connector.as_str()
+                && r.status == RequestStatus::Pending
+        }) {
+            let denied = self
+                .catalog
+                .resolve(steward, &request.request_id, Resolution::Deny)
+                .await
+                .map_err(|_| ApiError::Backend)?;
+            if denied.is_some() {
+                security_audit_event(
+                    AuditKind::ResearchCatalog,
+                    Some(steward),
+                    "ok",
+                    &format!(
+                        "denied request={} researcher={} reason=dataset_deleted",
+                        request.request_id, request.researcher_tenant
+                    ),
+                );
+                withdrawal.requests += 1;
+            }
+        }
+
+        let revoked = self
+            .grants
+            .revoke_all(steward, connector.as_str())
+            .await
+            .map_err(|_| ApiError::Backend)?;
+        for grant in &revoked {
+            security_audit_event(
+                AuditKind::TenantProvisioned,
+                Some(steward),
+                "ok",
+                &format!(
+                    "revoked grant={} connector={connector} reason=dataset_deleted",
+                    grant.grant_id
+                ),
+            );
+        }
+        withdrawal.grants = revoked.len();
+        Ok(withdrawal)
     }
 
     // ── For `ConnectorQueryService::research_query` ──

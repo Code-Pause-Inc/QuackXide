@@ -191,6 +191,9 @@ pub enum ApiError {
     /// Research query refused: the grant's query budget is spent. The
     /// steward can restore access with a top-up.
     BudgetExhausted,
+    /// Own-data query refused: the tenant's budget for the dataset is spent
+    /// (429, ADR 0018). Only the operator can top it up.
+    OwnDataBudgetExhausted,
     /// A listing would return more than [`MAX_LISTED_OBJECTS`] drive
     /// objects, datasets, or dataset objects (422).
     ListTooLarge,
@@ -206,6 +209,9 @@ pub enum ApiError {
     /// An upload's snapshot version is not newer than the dataset's current
     /// one (409).
     StaleSnapshot,
+    /// An upload to a dataset its steward deleted (409): a deleted
+    /// dataset's name is not used again.
+    DatasetDeleted,
     /// The decrypted dataset does not match the schema or row cap its
     /// steward declared, so the query does not run (502).
     DatasetMismatch,
@@ -276,11 +282,13 @@ impl ApiError {
             ApiError::ResponseExpired => "response_expired",
             ApiError::QueryRejected(_) => "query_rejected",
             ApiError::BudgetExhausted => "budget_exhausted",
+            ApiError::OwnDataBudgetExhausted => "own_data_budget_exhausted",
             ApiError::ListTooLarge => "list_too_large",
             ApiError::PayloadTooLarge(_) => "payload_too_large",
             ApiError::MalformedUpload(_) => "malformed_upload",
             ApiError::SchemaMismatch => "schema_mismatch",
             ApiError::StaleSnapshot => "stale_snapshot",
+            ApiError::DatasetDeleted => "dataset_deleted",
             ApiError::DatasetMismatch => "dataset_mismatch",
             ApiError::QueryLimit(QueryLimit::SlotWait) => "query_busy",
             ApiError::QueryLimit(QueryLimit::Time)
@@ -320,11 +328,13 @@ impl ApiError {
             ApiError::ResponseExpired => "response_expired",
             ApiError::QueryRejected(_) | ApiError::GatedQueryLimit(_) => "query_rejected",
             ApiError::BudgetExhausted => "budget_exhausted",
+            ApiError::OwnDataBudgetExhausted => "own_data_budget_exhausted",
             ApiError::ListTooLarge => "list_too_large",
             ApiError::PayloadTooLarge(_) => "payload_too_large",
             ApiError::MalformedUpload(_) => "malformed_upload",
             ApiError::SchemaMismatch => "schema_mismatch",
             ApiError::StaleSnapshot => "stale_snapshot",
+            ApiError::DatasetDeleted => "dataset_deleted",
             ApiError::DatasetMismatch => "dataset_mismatch",
             ApiError::QueryLimit(QueryLimit::SlotWait) => "query_busy",
             ApiError::QueryLimit(QueryLimit::Time) => "query_timed_out",
@@ -448,6 +458,10 @@ impl IntoResponse for ApiError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "research query budget exhausted",
             ),
+            ApiError::OwnDataBudgetExhausted => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "own-data query budget exhausted for this dataset",
+            ),
             ApiError::ListTooLarge => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "too many objects to list")
             }
@@ -460,6 +474,10 @@ impl IntoResponse for ApiError {
             ApiError::StaleSnapshot => (
                 StatusCode::CONFLICT,
                 "a snapshot at or after this version is already committed",
+            ),
+            ApiError::DatasetDeleted => (
+                StatusCode::CONFLICT,
+                "this dataset was deleted; upload under another name",
             ),
             ApiError::DatasetMismatch => (
                 StatusCode::BAD_GATEWAY,
@@ -682,13 +700,18 @@ fn routes(state: AppState, timeouts: edge::EdgeTimeouts) -> Router {
 
     // Steward uploads and the dataset listing need only the vault and the
     // configuration, so they work where research queries are not
-    // configured.
+    // configured. A deletion also needs the research service.
     let datasets = Router::new()
         .route(
             "/",
             get(datasets::list_datasets).layer(total(timeouts.default)),
         )
-        .route("/{dataset}", put(datasets::put_dataset).layer(body_gap()))
+        .route(
+            "/{dataset}",
+            put(datasets::put_dataset)
+                .layer(body_gap())
+                .merge(delete(datasets::delete_dataset).layer(total(timeouts.default))),
+        )
         .layer(DefaultBodyLimit::max(datasets::body_limit(&state.config)))
         .layer(tenant_auth());
 
@@ -717,6 +740,10 @@ fn routes(state: AppState, timeouts: edge::EdgeTimeouts) -> Router {
         .route(
             "/{tenant_id}/connectors/{slug}",
             post(admin_toggle_connector),
+        )
+        .route(
+            "/{tenant_id}/connectors/{slug}/query-budget",
+            post(admin_top_up_own_data_budget),
         )
         .layer(middleware::from_fn_with_state(state.clone(), require_admin))
         .layer(total(timeouts.default));
@@ -876,6 +903,35 @@ async fn admin_toggle_connector(
     ))
 }
 
+/// Operator raises a tenant's own-data query budget for one dataset
+/// (ADR 0018). Only the operator can: a tenant's own token, which a thief
+/// may hold, cannot raise the budget that bounds it.
+async fn admin_top_up_own_data_budget(
+    State(state): State<AppState>,
+    Path((tenant_id, slug)): Path<(String, String)>,
+    Json(req): Json<TopUpRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let service = query_service(&state)?;
+    let tenant: TenantId = tenant_id
+        .parse()
+        .map_err(|_| ApiError::BadRequest("invalid tenant id"))?;
+    let connector =
+        ConnectorSlug::new(&slug).map_err(|_| ApiError::BadRequest("invalid connector slug"))?;
+    if req.additional == 0 {
+        return Err(ApiError::BadRequest("top-up amount must be positive"));
+    }
+    let budget = service
+        .top_up_own_data_budget(tenant, &connector, req.additional)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "tenant_id": tenant.to_string(),
+        "connector": connector.as_str(),
+        "limit": budget.limit,
+        "spent": budget.spent,
+        "remaining": budget.remaining(),
+    })))
+}
+
 // ── Confidential query ───────────────────────────────────────────────────────
 
 async fn run_query(
@@ -991,8 +1047,13 @@ async fn run_research_query(
     let response = match body {
         ResearchQueryBody::Sealed(request) => {
             let opened = sealed::open_sealed(service.identity(), researcher, &request)?;
+            // Before the grant lookup, the budget charge and the replay store,
+            // on every call, retries included (ADR 0010 "Recipient key").
+            let recipient = service
+                .verify_recipient(researcher, &opened.recipient_key)
+                .await?;
             service
-                .run_detached(researcher, ResearchRequest::from(opened))
+                .run_detached(researcher, ResearchRequest::sealed(opened, recipient))
                 .await?
         }
         #[cfg(feature = "dev")]
@@ -1765,11 +1826,13 @@ mod error_contract {
             ApiError::QueryRunning,
             ApiError::ResponseExpired,
             ApiError::BudgetExhausted,
+            ApiError::OwnDataBudgetExhausted,
             ApiError::ListTooLarge,
             ApiError::PayloadTooLarge("too large"),
             ApiError::MalformedUpload("malformed"),
             ApiError::SchemaMismatch,
             ApiError::StaleSnapshot,
+            ApiError::DatasetDeleted,
             ApiError::DatasetMismatch,
             ApiError::GatedQueryLimit(QueryLimit::Memory),
             ApiError::GatedQueryLimit(QueryLimit::Time),
@@ -1820,11 +1883,13 @@ mod error_contract {
                 | ApiError::ResponseExpired
                 | ApiError::QueryRejected(_)
                 | ApiError::BudgetExhausted
+                | ApiError::OwnDataBudgetExhausted
                 | ApiError::ListTooLarge
                 | ApiError::PayloadTooLarge(_)
                 | ApiError::MalformedUpload(_)
                 | ApiError::SchemaMismatch
                 | ApiError::StaleSnapshot
+                | ApiError::DatasetDeleted
                 | ApiError::DatasetMismatch
                 | ApiError::QueryLimit(_)
                 | ApiError::GatedQueryLimit(_) => {}

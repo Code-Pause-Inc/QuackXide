@@ -147,7 +147,9 @@ SELECT dept, COUNT(*) AS n FROM people WHERE lower(dept) LIKE 'e%' GROUP BY dept
 A result has `rows`, the released groups; `row_count`; `suppressed_rows`;
 `min_cohort`, the deployment's minimum cohort size; `budget_remaining`, the
 grant's units left after this query; `mode`; `tee_platform`; and
-`object_count`, which clients must not depend on.
+`object_count`, which clients must not depend on. A sealed query's result
+is this payload sealed to your enrolled key and signed by the enclave
+(ADR 0010); only your key opens it.
 
 **Suppression.** A group whose `n` is below `min_cohort` is withheld, and
 `suppressed_rows` counts the withheld groups. Here `legal` (2 rows) and
@@ -190,8 +192,11 @@ Free, because they come before the charge:
 
 * a malformed request (400 `malformed_request`), a body over the size limit
   (413) or not sent as JSON (415), and a missing or invalid token (401);
-* no active grant for the dataset (403 `grant_refused`), or a grant
-  registry that cannot be read (502 `backend`);
+* a sealed query whose recipient key is not your enrolled key, or with no
+  key enrolled (403 `forbidden`);
+* no active grant for the dataset (403 `grant_refused`), which is also the
+  answer once the steward has deleted the dataset, or a grant registry that
+  cannot be read (502 `backend`);
 * failed attestation and missing configuration (503
   `attestation_unavailable`, `query_unavailable`, `research_unavailable`);
 * a snapshot record the steward's key can never open, or a storage failure
@@ -204,8 +209,10 @@ Charged: SQL that does not plan (400 `query_invalid`) or fails while it
 runs (400 `query_failed`), every disclosure-control refusal (422
 `query_rejected`), every size limit (422 `query_limit`), no plaintext slot
 within the wait (503 `query_busy`), a dataset that does not match its
-declaration (502 `dataset_mismatch`), and a key-release or storage failure
-after the charge (502 `backend`, 503 `storage_unavailable`). A charge the
+declaration (502 `dataset_mismatch`), a key-release or storage failure
+after the charge (502 `backend`, 503 `storage_unavailable`), and a query
+that was running when the steward deleted the dataset, which fails closed
+(502 `backend`) rather than answer from data being deleted. A charge the
 budget ledger cannot make (502 `backend`) may have spent the unit. Since a
 500, 502 or 503 can come before or after the charge, read the grant's
 budget after a refusal instead of inferring a charge from the status.
@@ -425,8 +432,8 @@ fewer groups, or a tighter `WHERE`.
 | 400 | `query_invalid` | The SQL could not be planned: a syntax error, an unknown table, column or function, or a type mismatch | Yes |
 | 400 | `query_failed` | The query failed while it ran | Yes |
 | 401 | `unauthorized` | No valid access token | No |
-| 403 | `grant_refused` | No active grant for the dataset; the same whether the grant never existed or was revoked, and whether the steward and dataset exist | No |
-| 403 | `forbidden` | The caller may not do this (an administrator route, or a key rotation) | No |
+| 403 | `grant_refused` | No active grant for the dataset; the same whether the grant never existed or was revoked, whether the steward and dataset exist, and whether the steward deleted the dataset | No |
+| 403 | `forbidden` | The caller may not do this (an administrator route, or a key rotation), or a sealed query's recipient key is not the researcher's enrolled key, or no key is enrolled | No |
 | 404 | `not_found` | No such object, grant, listing or request that the caller may see | No |
 | 408 | `request_timeout` | An upload body stopped arriving | No |
 | 409 | `conflict` | The request conflicts with what is stored; the message says what to do | No |
@@ -435,6 +442,7 @@ fewer groups, or a tighter `WHERE`.
 | 409 | `query_running` | The same sealed query is still running: send it again later | No |
 | 409 | `response_expired` | The same sealed query's stored response has expired: re-seal under a new nonce | No |
 | 409 | `stale_snapshot` | An upload's snapshot version is not newer than the dataset's current one | No |
+| 409 | `dataset_deleted` | An upload names a dataset its steward deleted; a deleted dataset's name is not used again | No |
 | 413 | `payload_too_large` | The body is over the route's size limit | No |
 | 415 | `unsupported_media_type` | The body was not sent as JSON (`Content-Type: application/json`) | No |
 | 422 | `query_rejected` | Disclosure control refused the query; `reason` says why ([Refused queries](#refused-queries-422-query_rejected)) | Yes |
@@ -443,6 +451,7 @@ fewer groups, or a tighter `WHERE`.
 | 422 | `malformed_upload` | An upload body is malformed | No |
 | 422 | `schema_mismatch` | An upload declares another schema than the dataset's recorded one | No |
 | 429 | `budget_exhausted` | The grant's budget is spent: ask the steward for a top-up | No |
+| 429 | `own_data_budget_exhausted` | An own-data query in zero-knowledge mode: the tenant's budget for the dataset is spent, and only the operator can top it up | No |
 | 500 | `internal` | The server's own state is wrong | Before or after the charge |
 | 502 | `backend` | A backend failed in a way retrying does not fix | Before or after the charge |
 | 502 | `dataset_mismatch` | The stored dataset does not match the schema or row cap its steward declared | Yes |

@@ -148,6 +148,23 @@ pub trait GrantRegistry: Send + Sync {
         grant_id: &str,
     ) -> Result<Option<DatasetGrant>, TenancyError>;
 
+    /// Revoke every grant of `steward` on the dataset `connector`, whoever
+    /// its researcher, as [`revoke`] revokes one: each one's revocation
+    /// generation rises by one, a revoked grant's included, so no approval
+    /// decided before this call re-activates any of them. Returns them as
+    /// they now stand, oldest first; none if the steward granted nothing on
+    /// the dataset. Another steward's grants and the steward's grants on
+    /// other datasets are untouched. A grant whose creation is still
+    /// running may be missed; the caller covers it (a deleted dataset's
+    /// marker refuses every research query on it).
+    ///
+    /// [`revoke`]: GrantRegistry::revoke
+    async fn revoke_all(
+        &self,
+        steward: TenantId,
+        connector: &str,
+    ) -> Result<Vec<DatasetGrant>, TenancyError>;
+
     /// Every grant where the tenant is steward or researcher, revoked ones
     /// included (console view; the API's steward checks read it too).
     async fn list_for(&self, tenant: TenantId) -> Result<Vec<DatasetGrant>, TenancyError>;
@@ -186,6 +203,15 @@ impl DatasetGrant {
         self.steward_tenant == steward
             && self.researcher_tenant == researcher
             && self.connector == connector
+    }
+
+    /// Revoke, raising the revocation generation and recording the time.
+    fn revoke(&mut self) {
+        let now = now_iso();
+        self.revoked = true;
+        self.revocation_generation += 1;
+        self.revoked_at_iso = Some(now.clone());
+        self.updated_at_iso = now;
     }
 }
 
@@ -299,17 +325,33 @@ impl GrantRegistry for InMemoryGrantRegistry {
     ) -> Result<Option<DatasetGrant>, TenancyError> {
         match self.lock().get_mut(grant_id) {
             Some(grant) if grant.steward_tenant == steward => {
-                let now = now_iso();
-                grant.revoked = true;
-                grant.revocation_generation += 1;
-                grant.revoked_at_iso = Some(now.clone());
-                grant.updated_at_iso = now;
+                grant.revoke();
                 Ok(Some(grant.clone()))
             }
             // Unknown and someone else's grant are indistinguishable: no
             // cross-tenant existence oracle.
             _ => Ok(None),
         }
+    }
+
+    async fn revoke_all(
+        &self,
+        steward: TenantId,
+        connector: &str,
+    ) -> Result<Vec<DatasetGrant>, TenancyError> {
+        // One lock covers every revoke, so none of them can be undone in
+        // between.
+        let mut revoked: Vec<_> = self
+            .lock()
+            .values_mut()
+            .filter(|g| g.steward_tenant == steward && g.connector == connector)
+            .map(|grant| {
+                grant.revoke();
+                grant.clone()
+            })
+            .collect();
+        revoked.sort_by(|a, b| a.created_at_iso.cmp(&b.created_at_iso));
+        Ok(revoked)
     }
 
     async fn list_for(&self, tenant: TenantId) -> Result<Vec<DatasetGrant>, TenancyError> {

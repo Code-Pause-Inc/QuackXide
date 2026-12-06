@@ -48,3 +48,4 @@ What becomes easier or harder, and what must now be true.
 * [0014. Steward upload in the browser: the Parquet footer reader and the seal](0014-browser-upload-footer-reader.md)
 * [0015. Refuse `MIN` and `MAX`, and mask dominated sums, in the disclosure gate](0015-refuse-min-max-and-mask-dominated-sums.md)
 * [0016. Registry store: versioned records in the vault bucket](0016-registry-store.md)
+* [0018. A query budget on own-data queries](0018-own-data-query-budget.md)
