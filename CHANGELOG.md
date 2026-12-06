@@ -20,6 +20,20 @@ uses [Semantic Versioning](https://semver.org/).
   502; responses carry `budget_remaining`, and refusals, top-ups and
   outages are `own_data.budget` audit records.
 
+* Steward dataset deletion (P42, #219). `DELETE /api/v1/datasets/{dataset}`
+  records the deletion first, with a marker that stays, then unpublishes
+  the dataset's listing, denies its pending access requests, revokes every
+  grant on it (`GrantRegistry::revoke_all`, which every grant backend's
+  conformance suite now checks) and deletes every snapshot, manifests
+  first. From the marker on, the steward no longer holds the dataset, a
+  research query is refused as without a grant (403) before its charge and
+  fails closed (502) after it, and syncs and uploads refuse it (an upload,
+  409 `dataset_deleted`). Budget entries are kept. A deletion that stops
+  partway is listed as unfinished in `GET /api/v1/datasets`
+  (`unfinished_deletions`) and finished by the same request. The steward
+  console deletes a stored dataset after a confirming second click and
+  finishes an unfinished deletion.
+
 * A durable catalog (P62, #179; ADR 0016). `VaultCatalogRegistry` keeps
   listings, with their data dictionaries, and access requests in the
   registry store: a listing key per steward and dataset, a marker per

@@ -8,6 +8,10 @@
 //! row-level egress is blocked; an approval that fails part-way converges
 //! when the steward retries it; and a retry never re-activates a grant the
 //! steward has revoked, even when the revoke lands while the retry runs.
+//! Deleting a dataset withdraws every access to it before deleting it;
+//! from then on, partway or done, a research query gets the refusal of an
+//! unknown dataset, one already charged fails closed, a sync brings nothing
+//! back, and a repeat finishes it.
 mod common;
 
 use std::sync::Arc;
@@ -17,15 +21,21 @@ use async_trait::async_trait;
 
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
+use bytes::Bytes;
 use platform_api::dev::DevResearchStack;
+use platform_api::query::{ConnectorQueryService, DevKeyProvider};
 use platform_api::research::{ResearchService, ResearchStores};
 use platform_api::{AppState, build_app};
+use platform_connectors::pipeline::{EnclavePipeline, PipelineError, SyncJob};
+use platform_connectors::source::FixtureSource;
 use platform_core::{ConnectorSlug, TenantId, ZkMode};
 
 use platform_config::PlatformConfig;
 use platform_crypto::{EnvelopeSuite, TenantKeypair};
 use platform_enclave::{AttestationProvider, DevAttestation};
-use platform_storage::{ObjectStoreVault, VaultStore};
+use platform_storage::{
+    ObjectStoreVault, StorageError, StorageUsage, TenantPaths, VaultEntry, VaultPath, VaultStore,
+};
 use platform_tenancy::{
     BudgetError, BudgetLedger, BudgetState, DatasetGrant, GrantOutcome, GrantRegistry,
     InMemoryBudgetLedger, InMemoryGrantRegistry, Opened, Reactivation, RegistryStore, TenancyError,
@@ -2597,17 +2607,18 @@ impl BudgetLedger for TestLedger {
 
 /// The in-memory grant registry with one-shot switches, as on
 /// [`TestLedger`]: `fail_reactivation` fails the next re-activation
-/// (`reactivate_if`, or `create`) and `fail_create_unless_revoked` the next
-/// call of that method, each before it changes anything, as an outage of
-/// the registry's store (`TenancyError::Unavailable`, which the API answers
-/// with 502), and `yield_after_check` yields after `create_unless_revoked`
-/// answers, so a concurrent request runs before this one acts on that
-/// answer.
+/// (`reactivate_if`, or `create`), `fail_create_unless_revoked` the next
+/// call of that method and `fail_revoke_all` the next `revoke_all`, each
+/// before it changes anything, as an outage of the registry's store
+/// (`TenancyError::Unavailable`, which the API answers with 502), and
+/// `yield_after_check` yields after `create_unless_revoked` answers, so a
+/// concurrent request runs before this one acts on that answer.
 #[derive(Default)]
 struct TestRegistry {
     inner: InMemoryGrantRegistry,
     fail_reactivation: AtomicBool,
     fail_create_unless_revoked: AtomicBool,
+    fail_revoke_all: AtomicBool,
     yield_after_check: AtomicBool,
 }
 
@@ -2684,6 +2695,17 @@ impl GrantRegistry for TestRegistry {
         grant_id: &str,
     ) -> Result<Option<DatasetGrant>, TenancyError> {
         self.inner.revoke(steward, grant_id).await
+    }
+
+    async fn revoke_all(
+        &self,
+        steward: TenantId,
+        connector: &str,
+    ) -> Result<Vec<DatasetGrant>, TenancyError> {
+        if fires(&self.fail_revoke_all) {
+            return Err(TenancyError::Unavailable);
+        }
+        self.inner.revoke_all(steward, connector).await
     }
 
     async fn list_for(&self, tenant: TenantId) -> Result<Vec<DatasetGrant>, TenancyError> {
@@ -2768,6 +2790,14 @@ impl GrantRegistry for RevokeDuringRetry {
         grant_id: &str,
     ) -> Result<Option<DatasetGrant>, TenancyError> {
         self.inner.revoke(steward, grant_id).await
+    }
+
+    async fn revoke_all(
+        &self,
+        steward: TenantId,
+        connector: &str,
+    ) -> Result<Vec<DatasetGrant>, TenancyError> {
+        self.inner.revoke_all(steward, connector).await
     }
 
     async fn list_for(&self, tenant: TenantId) -> Result<Vec<DatasetGrant>, TenancyError> {
@@ -3314,4 +3344,604 @@ async fn stale_approval_retry_after_a_revoke_and_regrant_adds_nothing() {
         "denied",
         &format!("approve refused request={a} grant={grant_id} retry=true reason=revoked_since"),
     );
+}
+
+// ── Dataset deletion (P42) ──
+
+/// `DELETE /api/v1/datasets/{dataset}` as `tenant`.
+async fn delete_dataset(
+    app: &Router,
+    tenant: TenantId,
+    dataset: &str,
+) -> (StatusCode, serde_json::Value) {
+    let uri = format!("/api/v1/datasets/{dataset}");
+    call(app, "DELETE", &uri, &token_for(tenant), None).await
+}
+
+/// What a deletion that withdrew and deleted these reports.
+fn deleted(
+    listings: usize,
+    requests: usize,
+    grants: usize,
+    manifests: usize,
+    objects: usize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "dataset": "health",
+        "listings_withdrawn": listings,
+        "requests_denied": requests,
+        "grants_revoked": grants,
+        "manifests_deleted": manifests,
+        "objects_deleted": objects,
+    })
+}
+
+/// The steward's dataset listing: the datasets it holds, by id, and its
+/// unfinished deletions.
+async fn stored_datasets(app: &Router, steward: TenantId) -> (Vec<String>, serde_json::Value) {
+    let (status, listing) = call(app, "GET", "/api/v1/datasets", &token_for(steward), None).await;
+    assert_eq!(status, StatusCode::OK, "listing: {listing}");
+    let held = listing["datasets"]
+        .as_array()
+        .expect("datasets")
+        .iter()
+        .map(|d| d["dataset"].as_str().expect("id").to_owned())
+        .collect();
+    (held, listing["unfinished_deletions"].clone())
+}
+
+/// `researcher`'s query on `steward`'s `health` gets exactly the refusal of
+/// a query on a dataset that never existed.
+async fn assert_refused_as_unknown(app: &Router, researcher: TenantId, steward: TenantId) {
+    let steward = steward.to_string();
+    let refused = raw_research_query(app, researcher, &steward, "health").await;
+    let unknown = raw_research_query(app, researcher, &steward, "billing").await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN, "{}", refused.2);
+    assert_eq!(refused, unknown);
+}
+
+/// Every object stored under the steward's `health` dataset.
+async fn stored_under_health(vault: &dyn VaultStore, steward: TenantId) -> Vec<String> {
+    let slug = ConnectorSlug::new("health").expect("slug");
+    vault
+        .list(&TenantPaths::connector_prefix(steward, &slug))
+        .await
+        .expect("list")
+        .iter()
+        .map(|path| path.to_string())
+        .collect()
+}
+
+/// Deleting a dataset withdraws its listing, denies the requests pending on
+/// it and revokes every grant on it, a revoked one again, before deleting
+/// its snapshot; its budget entries are kept, so a re-grant keeps the spend
+/// and still reads nothing; and a repeat, which finds nothing left to
+/// delete, answers 200 again.
+#[tokio::test]
+async fn deleting_a_dataset_withdraws_every_access_and_deletes_its_snapshot() {
+    let steward = TenantId::generate();
+    let (granted, pending, revoked) = (
+        TenantId::generate(),
+        TenantId::generate(),
+        TenantId::generate(),
+    );
+    let vault: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+    let app = common::research_app_over(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        vault.clone(),
+        ResearchStores::in_memory(),
+        dev_attestation(),
+    )
+    .await;
+    let listing_id = publish(&app, steward).await;
+    let request_id = request_listing(&app, &listing_id, pending).await;
+    let grant_id = grant_health(&app, steward, granted).await;
+    grant_and_revoke(&app, steward, revoked, 10).await;
+    let (status, body) = research_query(&app, granted, steward).await;
+    assert_eq!(status, StatusCode::OK, "query: {body}");
+    assert!(!stored_under_health(&*vault, steward).await.is_empty());
+
+    let (status, body) = delete_dataset(&app, steward, "health").await;
+    assert_eq!(status, StatusCode::OK, "delete: {body}");
+    assert_eq!(body, deleted(1, 1, 2, 1, 2));
+    assert!(stored_under_health(&*vault, steward).await.is_empty());
+
+    // The listing is withdrawn, and the pending request denied: approving
+    // it now is refused.
+    let (_, catalog) = call(&app, "GET", "/api/v1/catalog", &token_for(pending), None).await;
+    assert_eq!(catalog["listings"], serde_json::json!([]), "{catalog}");
+    let (_, requests) = call(
+        &app,
+        "GET",
+        "/api/v1/research/requests",
+        &token_for(pending),
+        None,
+    )
+    .await;
+    assert_eq!(requests["requests"][0]["request_id"], request_id.as_str());
+    assert_eq!(requests["requests"][0]["status"], "denied", "{requests}");
+    let approve = format!("/api/v1/research/requests/{request_id}/approve");
+    let (status, _) = post(&app, &approve, &token_for(steward), "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Every grant on it is revoked, and the steward no longer holds it.
+    let (_, grants) = call(&app, "GET", "/api/v1/grants", &token_for(steward), None).await;
+    let grants = grants["grants"].as_array().expect("grants");
+    assert_eq!(grants.len(), 2);
+    assert!(grants.iter().all(|g| g["revoked"] == true), "{grants:?}");
+    assert_eq!(
+        stored_datasets(&app, steward).await,
+        (Vec::new(), serde_json::json!([]))
+    );
+    let (status, _) = post(&app, "/api/v1/catalog", &token_for(steward), PUBLISH_BODY).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a deleted dataset is not held"
+    );
+
+    // The spent unit stays spent, and a re-grant keeps it and reads nothing.
+    assert_eq!(budget_of(&app, steward, &grant_id).await["spent"], 1);
+    assert_refused_as_unknown(&app, granted, steward).await;
+    let (status, regranted) = post(
+        &app,
+        "/api/v1/grants",
+        &token_for(steward),
+        &grant_body(granted, 5),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "re-grant: {regranted}");
+    assert_eq!(regranted["grant_id"], grant_id.as_str());
+    assert_eq!(regranted["budget"]["limit"], 105, "{regranted}");
+    assert_eq!(regranted["budget"]["spent"], 1, "{regranted}");
+    assert_refused_as_unknown(&app, granted, steward).await;
+    assert_eq!(
+        budget_of(&app, steward, &grant_id).await["spent"],
+        1,
+        "free"
+    );
+
+    // A repeat revokes both grants again and finds nothing to delete.
+    let (status, body) = delete_dataset(&app, steward, "health").await;
+    assert_eq!(status, StatusCode::OK, "repeat: {body}");
+    assert_eq!(body, deleted(0, 0, 2, 0, 0));
+    assert_refused_as_unknown(&app, granted, steward).await;
+}
+
+/// `DELETE` names a dataset of the caller's own tenant: another tenant's
+/// dataset of that name is one the caller does not hold, so the 404 is
+/// byte for byte the one for a dataset no one holds, and nothing of the
+/// steward's changes.
+#[tokio::test]
+async fn deleting_another_tenants_dataset_gets_the_same_404_as_an_unknown_one() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let outsider = TenantId::generate();
+    let app = research_app(steward, TenantKeypair::generate(EnvelopeSuite::CURRENT)).await;
+    grant_health(&app, steward, researcher).await;
+
+    let foreign = raw_call(
+        &app,
+        "DELETE",
+        "/api/v1/datasets/health",
+        &token_for(outsider),
+        "",
+    )
+    .await;
+    let unknown = raw_call(
+        &app,
+        "DELETE",
+        "/api/v1/datasets/billing",
+        &token_for(steward),
+        "",
+    )
+    .await;
+    assert_eq!(foreign.0, StatusCode::NOT_FOUND, "{}", foreign.2);
+    assert_eq!(foreign, unknown);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&foreign.2).expect("json"),
+        serde_json::json!({ "error": "not found", "code": "not_found" })
+    );
+
+    let (status, body) = research_query(&app, researcher, steward).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the steward's dataset is untouched: {body}"
+    );
+    assert_eq!(stored_datasets(&app, steward).await.0, ["health"]);
+}
+
+/// The development attestation, except that the first query to attest
+/// once armed has the steward delete its `health` dataset first: a
+/// deletion that lands while a research query is past its grant check and
+/// before its charge.
+struct DeleteWhileAttesting {
+    inner: DevAttestation,
+    deletion: std::sync::OnceLock<(Router, TenantId)>,
+    armed: AtomicBool,
+}
+
+#[async_trait]
+impl AttestationProvider for DeleteWhileAttesting {
+    async fn produce_evidence(
+        &self,
+        nonce: &[u8],
+    ) -> Result<platform_enclave::AttestationEvidence, platform_enclave::EnclaveError> {
+        if fires(&self.armed)
+            && let Some((app, steward)) = self.deletion.get()
+        {
+            let (status, body) = delete_dataset(app, *steward, "health").await;
+            assert_eq!(status, StatusCode::OK, "delete: {body}");
+        }
+        self.inner.produce_evidence(nonce).await
+    }
+
+    fn verify_evidence(
+        &self,
+        evidence: &platform_enclave::AttestationEvidence,
+        nonce: &[u8],
+    ) -> Result<(), platform_enclave::EnclaveError> {
+        self.inner.verify_evidence(evidence, nonce)
+    }
+}
+
+/// A research query in flight when its dataset is deleted, before its
+/// charge, gets the refusal of an unknown dataset and is not charged:
+/// never the empty result of a dataset with nothing committed.
+#[tokio::test]
+async fn a_research_query_in_flight_before_its_charge_is_refused_as_an_unknown_dataset() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let hook = Arc::new(DeleteWhileAttesting {
+        inner: DevAttestation::allow_insecure_dev(),
+        deletion: std::sync::OnceLock::new(),
+        armed: AtomicBool::new(false),
+    });
+    let app = common::research_app_over(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        Arc::new(ObjectStoreVault::new_in_memory()),
+        ResearchStores::in_memory(),
+        hook.clone(),
+    )
+    .await;
+    hook.deletion
+        .set((app.clone(), steward))
+        .unwrap_or_else(|_| panic!("set once"));
+    let grant_id = grant_health(&app, steward, researcher).await;
+
+    hook.armed.store(true, Ordering::SeqCst);
+    let in_flight = raw_research_query(&app, researcher, &steward.to_string(), "health").await;
+    assert!(
+        !hook.armed.load(Ordering::SeqCst),
+        "the deletion ran mid-query"
+    );
+    let unknown = raw_research_query(&app, researcher, &steward.to_string(), "billing").await;
+    assert_eq!(in_flight.0, StatusCode::FORBIDDEN, "{}", in_flight.2);
+    assert_eq!(in_flight, unknown);
+    assert_eq!(budget_of(&app, steward, &grant_id).await["spent"], 0);
+}
+
+/// The in-memory ledger, except that the first charge once armed is
+/// followed at once by the steward deleting its `health` dataset: a
+/// deletion that lands after a research query's charge and before it reads
+/// the dataset.
+struct DeleteAfterCharge {
+    inner: InMemoryBudgetLedger,
+    deletion: std::sync::OnceLock<(Router, TenantId)>,
+    armed: AtomicBool,
+}
+
+#[async_trait]
+impl BudgetLedger for DeleteAfterCharge {
+    async fn open(&self, grant_id: &str, limit: u64) -> Result<Opened, TenancyError> {
+        self.inner.open(grant_id, limit).await
+    }
+    async fn charge(&self, grant_id: &str, cost: u64) -> Result<BudgetState, BudgetError> {
+        let charged = self.inner.charge(grant_id, cost).await;
+        if fires(&self.armed)
+            && let Some((app, steward)) = self.deletion.get()
+        {
+            let (status, body) = delete_dataset(app, *steward, "health").await;
+            assert_eq!(status, StatusCode::OK, "delete: {body}");
+        }
+        charged
+    }
+    async fn top_up(&self, grant_id: &str, additional: u64) -> Result<ToppedUp, BudgetError> {
+        self.inner.top_up(grant_id, additional).await
+    }
+    async fn top_up_once(
+        &self,
+        grant_id: &str,
+        key: &str,
+        additional: u64,
+    ) -> Result<ToppedUp, BudgetError> {
+        self.inner.top_up_once(grant_id, key, additional).await
+    }
+    async fn state(&self, grant_id: &str) -> Result<Option<BudgetState>, TenancyError> {
+        self.inner.state(grant_id).await
+    }
+}
+
+/// A research query already charged when its dataset is deleted fails
+/// closed (502) once it resolves the snapshot it would read: never the
+/// empty result of a dataset with nothing committed, and never rows. The
+/// charge stands, as for any failure after it.
+#[tokio::test]
+async fn a_charged_research_query_in_flight_fails_closed_when_its_dataset_is_deleted() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let ledger = Arc::new(DeleteAfterCharge {
+        inner: InMemoryBudgetLedger::default(),
+        deletion: std::sync::OnceLock::new(),
+        armed: AtomicBool::new(false),
+    });
+    let stores = ResearchStores {
+        budgets: ledger.clone(),
+        ..ResearchStores::in_memory()
+    };
+    let app = common::research_app_over(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        Arc::new(ObjectStoreVault::new_in_memory()),
+        stores,
+        dev_attestation(),
+    )
+    .await;
+    ledger
+        .deletion
+        .set((app.clone(), steward))
+        .unwrap_or_else(|_| panic!("set once"));
+    let grant_id = grant_health(&app, steward, researcher).await;
+
+    ledger.armed.store(true, Ordering::SeqCst);
+    let (status, body) = research_query(&app, researcher, steward).await;
+    assert!(
+        !ledger.armed.load(Ordering::SeqCst),
+        "the deletion ran mid-query"
+    );
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({ "error": "storage backend error", "code": "backend" })
+    );
+    assert_eq!(budget_of(&app, steward, &grant_id).await["spent"], 1);
+    // Afterwards, the refusal of an unknown dataset.
+    assert_refused_as_unknown(&app, researcher, steward).await;
+}
+
+/// An in-memory vault whose deletes fail, as an outage, once `allowed` of
+/// them have succeeded.
+struct DeletesFailAfter {
+    inner: ObjectStoreVault,
+    allowed: std::sync::Mutex<usize>,
+}
+
+impl DeletesFailAfter {
+    fn allow(&self, deletes: usize) {
+        *self.allowed.lock().expect("allowed") = deletes;
+    }
+
+    /// Spends one allowed delete, or fails as an outage when none is left.
+    fn spend(&self) -> Result<(), StorageError> {
+        let mut allowed = self.allowed.lock().expect("allowed");
+        *allowed = allowed.checked_sub(1).ok_or_else(common::outage)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl VaultStore for DeletesFailAfter {
+    async fn put(&self, path: &VaultPath, bytes: Bytes) -> Result<(), StorageError> {
+        self.inner.put(path, bytes).await
+    }
+    async fn put_if_absent(&self, path: &VaultPath, bytes: Bytes) -> Result<(), StorageError> {
+        self.inner.put_if_absent(path, bytes).await
+    }
+    async fn get(&self, path: &VaultPath) -> Result<Bytes, StorageError> {
+        self.inner.get(path).await
+    }
+    async fn delete(&self, path: &VaultPath) -> Result<(), StorageError> {
+        self.spend()?;
+        self.inner.delete(path).await
+    }
+    async fn list(&self, prefix: &VaultPath) -> Result<Vec<VaultPath>, StorageError> {
+        self.inner.list(prefix).await
+    }
+    async fn list_entries(&self, prefix: &VaultPath) -> Result<Vec<VaultEntry>, StorageError> {
+        self.inner.list_entries(prefix).await
+    }
+    async fn usage(&self, prefix: &VaultPath) -> Result<StorageUsage, StorageError> {
+        self.inner.usage(prefix).await
+    }
+}
+
+/// A deletion that a storage failure stops partway stays recorded: the
+/// dataset is never readable, even by a grant made after the failure,
+/// whatever is left of it; the steward's listing shows it as unfinished;
+/// and the same request finishes it.
+#[tokio::test]
+async fn a_deletion_stopped_by_a_storage_failure_is_never_readable_and_a_repeat_finishes_it() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let vault = Arc::new(DeletesFailAfter {
+        inner: ObjectStoreVault::new_in_memory(),
+        allowed: std::sync::Mutex::new(usize::MAX),
+    });
+    let app = common::research_app_over(
+        SECRET,
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        vault.clone(),
+        ResearchStores::in_memory(),
+        dev_attestation(),
+    )
+    .await;
+    grant_health(&app, steward, researcher).await;
+    let (status, body) = research_query(&app, researcher, steward).await;
+    assert_eq!(status, StatusCode::OK, "query: {body}");
+
+    // The first delete fails, then the one after the manifest's.
+    for (allowed, left) in [(0, 3), (1, 2)] {
+        vault.allow(allowed);
+        let (status, body) = delete_dataset(&app, steward, "health").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "storage_unavailable");
+        assert_eq!(stored_under_health(&*vault, steward).await.len(), left);
+        assert_eq!(
+            stored_datasets(&app, steward).await,
+            (Vec::new(), serde_json::json!(["health"])),
+            "listed as unfinished after {allowed} deletes"
+        );
+        // Not readable, not even under a grant made since.
+        assert_refused_as_unknown(&app, researcher, steward).await;
+        let (status, _) = post(
+            &app,
+            "/api/v1/grants",
+            &token_for(steward),
+            &grant_body(researcher, 1),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_refused_as_unknown(&app, researcher, steward).await;
+    }
+
+    vault.allow(usize::MAX);
+    let (status, body) = delete_dataset(&app, steward, "health").await;
+    assert_eq!(status, StatusCode::OK, "repeat: {body}");
+    assert_eq!(body, deleted(0, 0, 1, 0, 2));
+    assert!(stored_under_health(&*vault, steward).await.is_empty());
+    assert_eq!(
+        stored_datasets(&app, steward).await,
+        (Vec::new(), serde_json::json!([]))
+    );
+    assert_refused_as_unknown(&app, researcher, steward).await;
+}
+
+/// A deletion that a registry failure stops before every grant is revoked
+/// leaves a grant active, which still reads nothing, and the same request
+/// finishes it.
+#[tokio::test]
+async fn a_deletion_stopped_before_its_revokes_is_never_readable_and_a_repeat_finishes_it() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let grants = Arc::new(TestRegistry {
+        fail_revoke_all: armed(),
+        ..TestRegistry::default()
+    });
+    let stores = ResearchStores {
+        grants: grants.clone(),
+        ..ResearchStores::in_memory()
+    };
+    let app = research_app_with_stores(
+        steward,
+        TenantKeypair::generate(EnvelopeSuite::CURRENT),
+        stores,
+    )
+    .await;
+    publish(&app, steward).await;
+    grant_health(&app, steward, researcher).await;
+
+    let (status, body) = delete_dataset(&app, steward, "health").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["code"], "backend");
+    let (_, listed) = call(&app, "GET", "/api/v1/grants", &token_for(steward), None).await;
+    assert_eq!(listed["grants"][0]["revoked"], false, "the revoke failed");
+    assert_refused_as_unknown(&app, researcher, steward).await;
+
+    let (status, body) = delete_dataset(&app, steward, "health").await;
+    assert_eq!(status, StatusCode::OK, "repeat: {body}");
+    // The listing went before the revokes failed; the repeat revokes and
+    // deletes.
+    assert_eq!(body, deleted(0, 0, 1, 1, 2));
+    assert_refused_as_unknown(&app, researcher, steward).await;
+}
+
+/// After a connector dataset is deleted, its sync is refused, so it never
+/// restores data a query could read: the steward's own query finds nothing,
+/// and a researcher, even re-granted, gets the refusal of an unknown
+/// dataset.
+#[tokio::test]
+async fn a_sync_after_deletion_does_not_restore_queryable_data() {
+    let steward = TenantId::generate();
+    let researcher = TenantId::generate();
+    let keypair = TenantKeypair::generate(EnvelopeSuite::CURRENT);
+    let job = SyncJob {
+        tenant: steward,
+        tenant_public_key: keypair.public_key(),
+        source: Arc::new(FixtureSource::quickbooks_demo().expect("fixture")),
+    };
+    let vault = common::synced_vault(steward, &keypair, 1).await;
+    let research = Arc::new(ResearchService::new(
+        ResearchStores::in_memory(),
+        vault.clone(),
+        5,
+        100,
+    ));
+    let service = ConnectorQueryService::new(
+        vault.clone(),
+        Arc::new(DevKeyProvider::new(steward, keypair)),
+        dev_attestation(),
+        EngineSettings {
+            zk: ZkMode::Disabled,
+            max_concurrent_queries: 4,
+            limits: QueryLimits::default(),
+        },
+        false,
+    )
+    .with_research(research.clone());
+    let app = build_app(AppState {
+        research: Some(research),
+        query: Some(Arc::new(service)),
+        ..common::app_state(SECRET, vault.clone())
+    });
+    let grant = format!(r#"{{"researcher_tenant":"{researcher}","connector":"quickbooks"}}"#);
+    let count = |who: TenantId| {
+        let app = app.clone();
+        let body = format!(
+            r#"{{"steward_tenant":"{steward}","connector":"quickbooks","sql":"SELECT COUNT(*) AS n FROM quickbooks"}}"#
+        );
+        async move {
+            raw_call(
+                &app,
+                "POST",
+                "/api/v1/research/query",
+                &token_for(who),
+                &body,
+            )
+            .await
+        }
+    };
+    let (status, _) = post(&app, "/api/v1/grants", &token_for(steward), &grant).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = count(researcher).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let uri = "/api/v1/datasets/quickbooks";
+    let (status, body) = call(&app, "DELETE", uri, &token_for(steward), None).await;
+    assert_eq!(status, StatusCode::OK, "delete: {body}");
+    let pipeline = EnclavePipeline::new(dev_attestation(), vault.clone(), false);
+    assert!(matches!(
+        pipeline.run_sync(&job).await,
+        Err(PipelineError::DatasetDeleted)
+    ));
+
+    let own = serde_json::json!({
+        "connector": "quickbooks",
+        "sql": "SELECT COUNT(*) AS n FROM quickbooks",
+    });
+    let (status, body) =
+        common::post_query(&app, Some(&token_for(steward)), &own.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["object_count"], 0, "nothing was restored: {body}");
+    let (status, _) = post(&app, "/api/v1/grants", &token_for(steward), &grant).await;
+    assert_eq!(status, StatusCode::OK, "re-granted");
+    let refused = count(researcher).await;
+    let unknown = raw_research_query(&app, researcher, &steward.to_string(), "billing").await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN, "{}", refused.2);
+    assert_eq!(refused, unknown);
 }

@@ -383,6 +383,49 @@ pub async fn research_app_with_stores(
     })
 }
 
+/// As [`research_app`], over `vault`, which gets the steward's `health`
+/// dataset, with `stores` in place of the in-memory research stores and
+/// the query gate's `attestation`, so a test can inspect or fault the
+/// vault, hook a registry, or act while a query attests.
+pub async fn research_app_over(
+    secret: &str,
+    steward: TenantId,
+    steward_keypair: TenantKeypair,
+    vault: Arc<dyn VaultStore>,
+    stores: ResearchStores,
+    attestation: Arc<dyn AttestationProvider>,
+) -> Router {
+    let connector = ConnectorSlug::new("health").expect("slug");
+    let mut stack = DevResearchStack::with_vault(vault);
+    stack
+        .commit_snapshot(
+            steward,
+            steward_keypair,
+            &connector,
+            "cohorts",
+            &cohorts_parquet(),
+        )
+        .await
+        .expect("commit");
+    let vault = stack.vault();
+    let research = Arc::new(ResearchService::new(stores, vault.clone(), 5, 100));
+    let service = stack.query_service_with_attestation(
+        EngineSettings {
+            zk: ZkMode::Disabled, // research mode forces ZK on regardless
+            max_concurrent_queries: 4,
+            limits: QueryLimits::default(),
+        },
+        research.clone(),
+        attestation,
+        false,
+    );
+    build_app(AppState {
+        research: Some(research),
+        query: Some(Arc::new(service)),
+        ..app_state(secret, vault)
+    })
+}
+
 /// As [`research_app`] on the simulated TEE (so the service issues evidence
 /// bundles), with an `HPK2` steward key. Also returns the query service, for
 /// calling the sealed-result functions directly, and the vault, for writing
@@ -1000,6 +1043,9 @@ impl GrantRegistry for RegistryOutage {
         Err(TenancyError::Unavailable)
     }
     async fn revoke(&self, _: TenantId, _: &str) -> Result<Option<DatasetGrant>, TenancyError> {
+        Err(TenancyError::Unavailable)
+    }
+    async fn revoke_all(&self, _: TenantId, _: &str) -> Result<Vec<DatasetGrant>, TenancyError> {
         Err(TenancyError::Unavailable)
     }
     async fn list_for(&self, _: TenantId) -> Result<Vec<DatasetGrant>, TenancyError> {

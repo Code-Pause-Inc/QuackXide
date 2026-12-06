@@ -16,7 +16,7 @@ use platform_telemetry::{AuditKind, security_audit_event};
 
 use crate::ConnectorError;
 use crate::parquet_out::dataset_to_parquet;
-use crate::snapshot::SnapshotWriter;
+use crate::snapshot::{SnapshotWriter, deletion_recorded};
 use crate::source::{ConnectorSource, SyncContext};
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +33,10 @@ pub enum PipelineError {
     /// only steward uploads write (ADR 0012).
     #[error("dataset slug is in the upload namespace")]
     UploadNamespace,
+    /// The tenant's steward deleted this dataset, so it is never synced
+    /// again (`snapshot::record_deletion`).
+    #[error("the dataset was deleted by its steward")]
+    DatasetDeleted,
 }
 
 /// One tenant-connector sync assignment.
@@ -185,16 +189,32 @@ impl EnclavePipeline {
         }
     }
 
-    /// Run one confidential sync for one tenant-connector pair.
+    /// Run one confidential sync for one tenant-connector pair. A dataset
+    /// its steward deleted is refused before anything is fetched, so a sync
+    /// never brings it back; the commit checks again, for a deletion that
+    /// lands while the sync runs.
     pub async fn run_sync(&self, job: &SyncJob) -> Result<SyncReport, PipelineError> {
         self.attestation_gate(job.tenant).await?;
+
+        let slug = job.source.descriptor().slug.clone();
+        let deleted = deletion_recorded(&*self.vault, job.tenant, &slug)
+            .await
+            .map_err(|e| PipelineError::Storage(e.to_string()))?;
+        if deleted {
+            security_audit_event(
+                AuditKind::ConnectorSync,
+                Some(job.tenant),
+                "denied",
+                &format!("connector={slug} reason=dataset_deleted"),
+            );
+            return Err(PipelineError::DatasetDeleted);
+        }
 
         let context = SyncContext {
             tenant: job.tenant,
             since: None,
         };
         let datasets = job.source.fetch(&context).await?;
-        let slug = job.source.descriptor().slug.clone();
 
         let mut snapshot = SnapshotWriter::begin(
             &*self.vault,

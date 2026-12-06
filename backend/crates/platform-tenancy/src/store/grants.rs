@@ -368,6 +368,38 @@ impl GrantRegistry for VaultGrantRegistry {
         Ok(revoked.flatten())
     }
 
+    /// Each of the steward's grants on the dataset, found through the
+    /// steward's markers, is revoked by its own update-if-unchanged write,
+    /// as [`revoke`](GrantRegistry::revoke) revokes it, so a racing
+    /// re-activation or revoke is never lost. A grant made after the
+    /// markers are listed is not revoked.
+    async fn revoke_all(
+        &self,
+        steward: TenantId,
+        connector: &str,
+    ) -> Result<Vec<DatasetGrant>, TenancyError> {
+        let mut revoked = Vec::new();
+        for grant in self.list_for(steward).await? {
+            if grant.steward_tenant != steward || grant.connector != connector {
+                continue;
+            }
+            match self.revoke(steward, &grant.grant_id).await? {
+                Some(grant) => revoked.push(grant),
+                // Listed as the steward's, whose steward never changes, and
+                // records are never deleted: a store that says otherwise is
+                // not trusted.
+                None => {
+                    tracing::error!(
+                        grant = %grant.grant_id,
+                        "a grant listed as the steward's could not be revoked"
+                    );
+                    return Err(TenancyError::Unavailable);
+                }
+            }
+        }
+        Ok(revoked)
+    }
+
     async fn list_for(&self, tenant: TenantId) -> Result<Vec<DatasetGrant>, TenancyError> {
         let markers = self
             .store
@@ -499,6 +531,13 @@ mod tests {
             grant_id: &str,
         ) -> Result<Option<DatasetGrant>, TenancyError> {
             self.instance().revoke(steward, grant_id).await
+        }
+        async fn revoke_all(
+            &self,
+            steward: TenantId,
+            connector: &str,
+        ) -> Result<Vec<DatasetGrant>, TenancyError> {
+            self.instance().revoke_all(steward, connector).await
         }
         async fn list_for(&self, tenant: TenantId) -> Result<Vec<DatasetGrant>, TenancyError> {
             self.instance().list_for(tenant).await
@@ -696,6 +735,7 @@ mod tests {
                         .await
                         .map(|_| ()),
                     registry.list_for(researcher).await.map(|_| ()),
+                    registry.revoke_all(steward, "health").await.map(|_| ()),
                 ] {
                     assert!(
                         matches!(result, Err(TenancyError::Unavailable)),
@@ -848,6 +888,7 @@ mod tests {
                 .await
                 .map(|_| ()),
             down.revoke(steward, id).await.map(|_| ()),
+            down.revoke_all(steward, "health").await.map(|_| ()),
             down.list_for(steward).await.map(|_| ()),
         ] {
             assert!(

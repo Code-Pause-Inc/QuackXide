@@ -1,5 +1,6 @@
 //! Steward datasets (ADR 0012): `PUT /api/v1/datasets/{dataset}` uploads
-//! one, and `GET /api/v1/datasets` lists the caller's.
+//! one, `GET /api/v1/datasets` lists the caller's, and
+//! `DELETE /api/v1/datasets/{dataset}` deletes one.
 //!
 //! The steward's browser seals a Parquet file and the snapshot manifest
 //! that lists it to the steward's key and sends both in one body
@@ -14,11 +15,18 @@
 //! plaintext record (its suite and, for an upload, the declared row cap and
 //! schema): what the operator can already see. It opens nothing.
 //!
-//! Both routes need only the vault and the configuration, not the query
-//! service, so they work where research queries are not configured. Every
-//! upload refusal is audited as `data.access` `denied`, a storage failure
-//! as `failed`; the stored object and the commit are audited by the writer.
-//! A listing is audited `ok`, or `denied` over its cap.
+//! The upload and listing routes need only the vault and the configuration,
+//! not the query service, so they work where research queries are not
+//! configured. Every upload refusal is audited as `data.access` `denied`, a
+//! storage failure as `failed`; the stored object and the commit are
+//! audited by the writer. A listing is audited `ok`, or `denied` over its
+//! cap.
+//!
+//! A deletion also needs the research service, since it withdraws access
+//! before it deletes anything ([`delete_dataset`]). It records the deletion
+//! first, so from then on no research query reads the dataset and no
+//! writer commits to it, and a deletion that stops partway is listed as
+//! unfinished until a repeat finishes it.
 //!
 //! A steward's uploads take turns, with each other and with changes to the
 //! steward's enrolled key ([`lock_steward`]): an upload's checks (the
@@ -50,6 +58,7 @@ use serde_json::{Value, json};
 use crate::extract::{Json, Path};
 use crate::{
     ApiError, AppState, AuthedTenant, LIST_READ_CONCURRENCY, MAX_LISTED_OBJECTS, enrolled_key,
+    research_service,
 };
 
 /// Locks a steward's uploads and enrollment changes take, striped by tenant
@@ -220,6 +229,8 @@ pub(crate) async fn put_dataset(
                     ApiError::MalformedUpload("upload suite does not match the dataset"),
                 )
             }
+            // A deleted dataset's name is not used again.
+            UploadCommitError::Deleted => ("denied", ApiError::DatasetDeleted),
             // The recorded schema is unknown, so nothing can be compared.
             UploadCommitError::RecordUnreadable => ("failed", ApiError::Backend),
             // The manifest is written last, so a failure before it leaves
@@ -243,6 +254,10 @@ pub(crate) async fn put_dataset(
 #[derive(Debug, Serialize)]
 pub(crate) struct DatasetListing {
     datasets: Vec<DatasetEntry>,
+    /// The datasets the steward deleted whose deletion did not finish:
+    /// something is still stored under them. None is held or read, and
+    /// `DELETE /api/v1/datasets/{dataset}` again finishes each.
+    unfinished_deletions: Vec<ConnectorSlug>,
     /// The largest object an upload may store, in ciphertext bytes
     /// (`DATASET_MAX_MIB`), so the steward's browser can refuse a file too
     /// large to upload before it seals anything. The upload route enforces
@@ -352,12 +367,14 @@ async fn describe(
 /// version with their total ciphertext size, the suite its record names
 /// and, for an upload, the row cap and schema the record declares, which
 /// the browser checks a re-upload against before sealing it. The response
-/// also gives the upload size limit. Nothing is opened, and objects of
-/// superseded snapshots or of uploads that have not committed are not
-/// counted. A snapshot replaced while the listing runs is described as the
-/// newer one ([`describe`]). More than [`MAX_LISTED_OBJECTS`] datasets, or
-/// as many objects across them, is refused with 422 rather than listed in
-/// part. A storage failure is an error, never an empty list.
+/// also gives the upload size limit, and the deleted datasets whose
+/// deletion did not finish. Nothing is opened, and objects of superseded
+/// snapshots or of uploads that have not committed are not counted. A
+/// snapshot replaced while the listing runs is described as the newer one
+/// ([`describe`]). More than [`MAX_LISTED_OBJECTS`] datasets, unfinished
+/// deletions included, or as many objects across the datasets, is refused
+/// with 422 rather than listed in part. A storage failure is an error,
+/// never an empty list.
 pub(crate) async fn list_datasets(
     State(state): State<AppState>,
     Extension(AuthedTenant(steward)): Extension<AuthedTenant>,
@@ -366,16 +383,19 @@ pub(crate) async fn list_datasets(
     // snapshots awaiting pruning included, before the cap is checked: the
     // cap bounds the response and the record reads, not that listing. The
     // drive listing does the same; v1 has no pagination.
-    let held = snapshot::held_datasets(&*state.vault, steward).await?;
+    let snapshot::TenantDatasets {
+        held,
+        unfinished_deletions,
+    } = snapshot::tenant_datasets(&*state.vault, steward).await?;
+    let listed = held.len() + unfinished_deletions.len();
     let objects: usize = held.iter().map(|dataset| dataset.objects.len()).sum();
-    if held.len() > MAX_LISTED_OBJECTS || objects > MAX_LISTED_OBJECTS {
+    if listed > MAX_LISTED_OBJECTS || objects > MAX_LISTED_OBJECTS {
         security_audit_event(
             AuditKind::DataAccess,
             Some(steward),
             "denied",
             &format!(
-                "list_datasets datasets={} objects={objects} exceeds cap={MAX_LISTED_OBJECTS}",
-                held.len()
+                "list_datasets datasets={listed} objects={objects} exceeds cap={MAX_LISTED_OBJECTS}"
             ),
         );
         return Err(ApiError::ListTooLarge);
@@ -396,7 +416,129 @@ pub(crate) async fn list_datasets(
     );
     Ok(Json(DatasetListing {
         datasets,
+        unfinished_deletions,
         dataset_max_bytes: state.config.datasets.max_bytes,
+    }))
+}
+
+/// The body of `DELETE /api/v1/datasets/{dataset}`: what this call
+/// withdrew and deleted. A repeat reports what it found left to do, and
+/// revokes the dataset's grants again.
+#[derive(Debug, Serialize)]
+pub(crate) struct DeletedDataset {
+    dataset: ConnectorSlug,
+    listings_withdrawn: usize,
+    requests_denied: usize,
+    grants_revoked: usize,
+    manifests_deleted: usize,
+    /// Everything else deleted from under the dataset: its snapshots'
+    /// objects and plaintext records.
+    objects_deleted: usize,
+}
+
+/// Audit a deletion that did not finish, with a fixed reason. The deletion
+/// stays recorded, so the dataset stays unread, and a repeat finishes it.
+fn audit_deletion_failed(steward: TenantId, dataset: &ConnectorSlug, reason: &str) {
+    security_audit_event(
+        AuditKind::DataAccess,
+        Some(steward),
+        "failed",
+        &format!("delete failed dataset={dataset} reason={reason}"),
+    );
+}
+
+/// `DELETE /api/v1/datasets/{dataset}` — the steward deletes one of its
+/// datasets, a connector's or an upload's, for the tenant in the token
+/// only. A dataset the steward does not hold is 404 whoever else holds
+/// one of that name, so another tenant's dataset answers exactly as an
+/// unknown one, and its deletion is not recorded.
+///
+/// In order, each step idempotent:
+///
+/// 1. The deletion is recorded (`snapshot::record_deletion`). From then on
+///    the steward no longer holds the dataset, so it is not listed and
+///    cannot be published; no research query reads it, whatever grant it
+///    names; neither a sync nor an upload commits to it again, so its name
+///    is not used again; and the steward's listing shows it as an
+///    unfinished deletion until nothing is left under it.
+/// 2. Access is withdrawn: the listing unpublished, pending requests
+///    denied, every grant revoked
+///    ([`crate::research::ResearchService::withdraw_dataset`]). Budget
+///    entries are kept.
+/// 3. Everything stored under the dataset is deleted, manifests first
+///    (`snapshot::Deletion::delete_stored`).
+///
+/// A failure at any step returns its error (502 or 503) with the deletion
+/// still recorded, so the dataset is never readable half-deleted; the same
+/// request again, for a dataset whose deletion is recorded, runs every
+/// step again and finishes it. It answers 200 once nothing is left, a
+/// repeat included. The steward's uploads and this take turns in this
+/// process ([`lock_steward`]), so an upload commits before the deletion or
+/// is refused after it. Audited as `data.access`, with the withdrawal's own
+/// events between.
+pub(crate) async fn delete_dataset(
+    State(state): State<AppState>,
+    Extension(AuthedTenant(steward)): Extension<AuthedTenant>,
+    Path(dataset): Path<String>,
+) -> Result<Json<DeletedDataset>, ApiError> {
+    let dataset =
+        ConnectorSlug::new(&dataset).map_err(|_| ApiError::BadRequest("invalid dataset id"))?;
+    // Access is withdrawn before anything is deleted, so without the
+    // research service nothing is.
+    let research = research_service(&state)?;
+    let vault = &*state.vault;
+    let _turn = lock_steward(steward).await;
+    // A recorded deletion is the steward's to finish; otherwise only a
+    // dataset the steward holds is deleted.
+    let found = match snapshot::deletion_recorded(vault, steward, &dataset).await {
+        Ok(true) => Ok(true),
+        Ok(false) => snapshot::holds(vault, steward, &dataset).await,
+        Err(err) => Err(err),
+    }
+    .inspect_err(|_| audit_deletion_failed(steward, &dataset, "storage"))?;
+    if !found {
+        security_audit_event(
+            AuditKind::DataAccess,
+            Some(steward),
+            "denied",
+            &format!("delete refused dataset={dataset} reason=not_held"),
+        );
+        return Err(ApiError::NotFound);
+    }
+
+    let deletion = snapshot::record_deletion(vault, steward, &dataset)
+        .await
+        .inspect_err(|_| audit_deletion_failed(steward, &dataset, "storage"))?;
+    security_audit_event(
+        AuditKind::DataAccess,
+        Some(steward),
+        "ok",
+        &format!("delete recorded dataset={dataset}"),
+    );
+    let withdrawal = research
+        .withdraw_dataset(steward, &dataset)
+        .await
+        .inspect_err(|_| audit_deletion_failed(steward, &dataset, "registry"))?;
+    let deleted = deletion
+        .delete_stored(vault)
+        .await
+        .inspect_err(|_| audit_deletion_failed(steward, &dataset, "storage"))?;
+    security_audit_event(
+        AuditKind::DataAccess,
+        Some(steward),
+        "ok",
+        &format!(
+            "deleted dataset={dataset} manifests={} objects={}",
+            deleted.manifests, deleted.objects
+        ),
+    );
+    Ok(Json(DeletedDataset {
+        dataset,
+        listings_withdrawn: withdrawal.listings,
+        requests_denied: withdrawal.requests,
+        grants_revoked: withdrawal.grants,
+        manifests_deleted: deleted.manifests,
+        objects_deleted: deleted.objects,
     }))
 }
 

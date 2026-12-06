@@ -209,6 +209,9 @@ pub enum ApiError {
     /// An upload's snapshot version is not newer than the dataset's current
     /// one (409).
     StaleSnapshot,
+    /// An upload to a dataset its steward deleted (409): a deleted
+    /// dataset's name is not used again.
+    DatasetDeleted,
     /// The decrypted dataset does not match the schema or row cap its
     /// steward declared, so the query does not run (502).
     DatasetMismatch,
@@ -285,6 +288,7 @@ impl ApiError {
             ApiError::MalformedUpload(_) => "malformed_upload",
             ApiError::SchemaMismatch => "schema_mismatch",
             ApiError::StaleSnapshot => "stale_snapshot",
+            ApiError::DatasetDeleted => "dataset_deleted",
             ApiError::DatasetMismatch => "dataset_mismatch",
             ApiError::QueryLimit(QueryLimit::SlotWait) => "query_busy",
             ApiError::QueryLimit(QueryLimit::Time)
@@ -330,6 +334,7 @@ impl ApiError {
             ApiError::MalformedUpload(_) => "malformed_upload",
             ApiError::SchemaMismatch => "schema_mismatch",
             ApiError::StaleSnapshot => "stale_snapshot",
+            ApiError::DatasetDeleted => "dataset_deleted",
             ApiError::DatasetMismatch => "dataset_mismatch",
             ApiError::QueryLimit(QueryLimit::SlotWait) => "query_busy",
             ApiError::QueryLimit(QueryLimit::Time) => "query_timed_out",
@@ -469,6 +474,10 @@ impl IntoResponse for ApiError {
             ApiError::StaleSnapshot => (
                 StatusCode::CONFLICT,
                 "a snapshot at or after this version is already committed",
+            ),
+            ApiError::DatasetDeleted => (
+                StatusCode::CONFLICT,
+                "this dataset was deleted; upload under another name",
             ),
             ApiError::DatasetMismatch => (
                 StatusCode::BAD_GATEWAY,
@@ -691,13 +700,18 @@ fn routes(state: AppState, timeouts: edge::EdgeTimeouts) -> Router {
 
     // Steward uploads and the dataset listing need only the vault and the
     // configuration, so they work where research queries are not
-    // configured.
+    // configured. A deletion also needs the research service.
     let datasets = Router::new()
         .route(
             "/",
             get(datasets::list_datasets).layer(total(timeouts.default)),
         )
-        .route("/{dataset}", put(datasets::put_dataset).layer(body_gap()))
+        .route(
+            "/{dataset}",
+            put(datasets::put_dataset)
+                .layer(body_gap())
+                .merge(delete(datasets::delete_dataset).layer(total(timeouts.default))),
+        )
         .layer(DefaultBodyLimit::max(datasets::body_limit(&state.config)))
         .layer(tenant_auth());
 
@@ -1813,6 +1827,7 @@ mod error_contract {
             ApiError::MalformedUpload("malformed"),
             ApiError::SchemaMismatch,
             ApiError::StaleSnapshot,
+            ApiError::DatasetDeleted,
             ApiError::DatasetMismatch,
             ApiError::GatedQueryLimit(QueryLimit::Memory),
             ApiError::GatedQueryLimit(QueryLimit::Time),
@@ -1869,6 +1884,7 @@ mod error_contract {
                 | ApiError::MalformedUpload(_)
                 | ApiError::SchemaMismatch
                 | ApiError::StaleSnapshot
+                | ApiError::DatasetDeleted
                 | ApiError::DatasetMismatch
                 | ApiError::QueryLimit(_)
                 | ApiError::GatedQueryLimit(_) => {}
