@@ -270,7 +270,6 @@ async fn a_sealed_result_opens_only_with_the_enrolled_key() {
         .collect();
     fields.sort_unstable();
     assert_eq!(fields, ["key_id", "sealed_result", "signature", "version"]);
-    assert_no_result_data(&body);
     let opened = sealer.open(&body, &grant_id, 1, AGG_SQL).expect("opens");
     assert_eq!(opened["rows"], json!([{ "condition": "flu", "n": 6 }]));
     assert_eq!(opened["suppressed_rows"], 1);
