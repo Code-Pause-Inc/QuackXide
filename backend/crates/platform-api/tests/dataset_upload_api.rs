@@ -798,6 +798,34 @@ async fn data_unlike_its_declaration_is_refused_in_the_enclave() {
 }
 
 #[tokio::test]
+async fn an_embedded_schema_the_reader_cannot_convert_is_refused_in_the_enclave() {
+    // The file's embedded Arrow schema names a list without a child, as the
+    // shared schema vectors hold it (#303). The API cannot see inside the
+    // upload and accepts it; the query refuses the stored file as a backend
+    // fault, never with a panic's 500.
+    let parquet = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/parquet/hint-list-without-child.parquet"),
+    )
+    .expect("read fixture");
+    let vault = in_memory();
+    let (app, steward) = app_over(vault.clone());
+    let sealed = sealed_upload(
+        steward.tenant,
+        &steward.key,
+        DATASET,
+        next_version(None),
+        &parquet,
+        declared(&[("n", ColumnType::Int64)]),
+        3,
+    );
+    assert_eq!(upload(&app, &steward, &sealed).await, StatusCode::OK);
+    let (status, body) = count(&app, &steward).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["code"], "backend", "{body}");
+}
+
+#[tokio::test]
 async fn a_manifest_listing_an_object_that_was_not_uploaded_fails_closed() {
     let vault = in_memory();
     let (app, steward) = app_over(vault.clone());

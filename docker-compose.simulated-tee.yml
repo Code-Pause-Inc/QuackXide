@@ -11,7 +11,7 @@
 # enclave-api starts with an empty vault; its data arrives as a steward
 # upload. It keeps its vault in the `enclave_vault` volume, so
 # scripts/test-simulated-tee.sh can check that only ciphertext is stored. No
-# GCS emulator accepts the uploads object_store 0.13 sends (#153).
+# GCS emulator accepts the uploads object_store sends (#153).
 #
 # `setup_net` exists only so scripts/test-simulated-tee.sh can enroll a tenant
 # key and wait for sim-attestation from the host: Docker publishes no ports

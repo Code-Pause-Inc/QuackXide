@@ -513,6 +513,12 @@
       "rows": 3
     },
     {
+      "about": "A flat INT64 column that the embedded Arrow schema names a list with no child, which no Arrow writer makes. The Parquet reader refuses the file (#303); the browser refuses a nested type on a flat column.",
+      "browser": "arrow_schema",
+      "enclave": "unreadable",
+      "file": "hint-list-without-child.parquet"
+    },
+    {
       "about": "A column whose name starts with a byte-order mark (U+FEFF), which both sides keep.",
       "browser": "declares",
       "declared": [

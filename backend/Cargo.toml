@@ -22,7 +22,7 @@ exclude = ["fuzz"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 publish = false
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/Code-Pause-Inc/QuackXide"
@@ -108,7 +108,14 @@ ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "ze
 
 # ── auth + storage backends ─────────────────────────────────────────────────
 jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
-object_store = { version = "0.13", features = ["gcp"] }
+# `platform-storage` adds the GCS client's features (ADR 0017); the engine
+# needs only the `ObjectStore` trait.
+object_store = "0.14"
+# Not used in code: gives object_store's reqwest 0.13 transport rustls without
+# a bundled provider. `platform-storage` installs ring, the backend's one
+# crypto provider (ADR 0005), before it builds a client.
+object-store-tls = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 url = "2"
 # RSA key generation for the `keygen` binary; jsonwebtoken's RustCrypto
 # backend uses the same crate for RS256.
@@ -117,16 +124,19 @@ http-body-util = "0.1"                                            # API integrat
 
 # ── connector pipelines ─────────────────────────────────────────────────────
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-arrow = "59"
-parquet = { version = "59", features = ["arrow"] }
+arrow = "60"
+parquet = { version = "60", features = ["arrow"] }
 
 # ── query engine ─────────────────────────────────────────────────────────────
-datafusion = "55"                                                 # arrow/parquet 59 chosen to match
+datafusion = "56"                                                 # arrow/parquet 60 chosen to match
 
 # ── testing ─────────────────────────────────────────────────────────────────
 # Benchmarks only (docs/BENCHMARKS.md). No plotters or rayon; runs pass --noplot.
 criterion = { version = "0.8", default-features = false }
 proptest = "1"
+# The schema vectors' hand-built Arrow IPC message, a list field without
+# a child (#303); the version arrow-ipc uses.
+flatbuffers = "25"
 # X-Wing known-answer tests (ADR 0007); the same version hpke 0.14.1 uses.
 x-wing = "=0.1.1"
 # The RNG traits `hpke` 0.14 takes, for tests that pass a seeded RNG.

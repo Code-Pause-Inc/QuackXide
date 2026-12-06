@@ -272,7 +272,7 @@ body. After the upload, and again after the queries, it checks that the
 vault holds only that upload: its object and manifest as ciphertext, and
 its plaintext record, which holds the suite and the row cap and schema the
 steward declared. No GCS emulator is part of the stack: `fake-gcs-server`
-does not accept the uploads `object_store` 0.13 sends (#153).
+does not accept the uploads `object_store` sends (#153).
 
 The simulation runs production's evidence path (the token verifier, its
 release policy, key release through the stand-in, sealed queries) on any

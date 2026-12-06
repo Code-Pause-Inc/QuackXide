@@ -132,7 +132,9 @@ Client key architecture:
   are set from `STORAGE_*` settings (`backend/.env.example`), each bounded,
   so a stalled backend fails within retry timeout + backoff + request
   timeout (55 s by default). It refuses plain HTTP except to a local
-  emulator.
+  emulator. Its TLS is rustls on ring, the backend's one crypto provider,
+  and trusts the system's CA certificates; with none, startup fails
+  (ADR 0017).
 * **JWT tenant boundary** — tenant identity enters the API only as the
   verified `tid` claim; handlers never read a tenant from paths or bodies.
   No secret configured ⇒ authenticated routes refuse with 503 (fail closed).

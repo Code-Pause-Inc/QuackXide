@@ -811,7 +811,7 @@ impl TableProvider for ParquetTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -819,7 +819,7 @@ impl TableProvider for ParquetTable {
             return internal_err!("a scan outside a query scope's session");
         };
         let columns = match projection {
-            Some(columns) => columns.clone(),
+            Some(columns) => columns.to_vec(),
             None => (0..self.schema.fields().len()).collect(),
         };
         let schema = Arc::new(self.schema.project(&columns)?);

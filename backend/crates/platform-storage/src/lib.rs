@@ -780,7 +780,7 @@ impl ObjectStoreVault {
                     format!("http://{trimmed}")
                 };
                 options = options.with_allow_http(base_url.starts_with("http://"));
-                // object_store 0.13 skips signing on reads only; writes still ask
+                // object_store 0.14 skips signing on reads only; writes still ask
                 // for a credential, which would fall back to the GCE metadata server.
                 let placeholder = GcpCredential {
                     bearer: "emulator".to_owned(),
@@ -792,6 +792,7 @@ impl ObjectStoreVault {
             }
         }
         let builder = builder.with_client_options(options);
+        install_tls_provider();
         let store = builder
             .build()
             .map_err(|e| StorageError::Fatal(e.to_string()))?;
@@ -808,6 +809,15 @@ impl ObjectStoreVault {
             .await
             .map_err(map_err)
     }
+}
+
+/// Makes ring rustls's process-wide crypto provider, unless one is already
+/// installed. `object_store`'s HTTP client has rustls without a bundled
+/// provider (`backend/Cargo.toml`) and panics when it is built without one;
+/// ring is the backend's one crypto provider (ADR 0005, ADR 0017).
+fn install_tls_provider() {
+    // An error only means a provider is already installed, which then serves.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 fn store_path(path: &VaultPath) -> StorePath {
