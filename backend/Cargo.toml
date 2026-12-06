@@ -76,7 +76,7 @@ dotenvy = "0.15"
 #     drive master keys are browser-generated and never exist here) ──────────
 aes-gcm = "0.10"
 # ADR 0007 pins 0.14.1 exactly; its x-wing and ml-kem are pinned in Cargo.lock.
-hpke = { version = "=0.14.1", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "aes", "hkdfsha2"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "aes", "hkdfsha2"] }
 hmac = "0.12"
 # SHA-1 only for TOTP (RFC 6238 HMAC): virtually every authenticator app
 # (Google/Microsoft/Authy/1Password) hardcodes SHA-1 regardless of what an
