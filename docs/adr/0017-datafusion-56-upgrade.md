@@ -1,6 +1,6 @@
 # 0017. Upgrade DataFusion to 56, Arrow and Parquet to 60, and `object_store` to 0.14
 
-* Status: Proposed
+* Status: Accepted (2026-12-06, with #337)
 * Date: 2026-11-30
 
 ## Context
