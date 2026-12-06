@@ -271,7 +271,7 @@ async fn maybe_seed_demo_fixture(
     let pk_bytes = B64.decode(raw_pk_b64)?;
     let tenant_public_key = platform_crypto::TenantPublicKey::from_raw(
         &pk_bytes,
-        platform_crypto::SuitePolicy::for_env(config.env.is_production()),
+        platform_crypto::SuitePolicy::PRODUCTION,
     )?;
 
     let pipeline = platform_connectors::pipeline::EnclavePipeline::new(
@@ -355,22 +355,24 @@ mod tests {
     // runs under, so no `crypto.suite_refused` event is reachable); the
     // suite policy is the second guard, should a caller reach the loader.
     #[tokio::test]
-    async fn production_refuses_to_seed_a_demo_fixture_for_a_classical_key() {
-        let vault: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
-        let attestation = platform_enclave::provider_for(false, Default::default());
-        let config = demo_config("production", platform_crypto::EnvelopeSuite::Hpk1);
-        let err = maybe_seed_demo_fixture(&config, &vault, &attestation)
-            .await
-            .expect_err("HPK1 refused");
-        assert!(err.to_string().contains("suite"), "{err}");
-        assert!(
-            vault
-                .list(&platform_storage::TenantPaths::tenant_root(
-                    "6f2c8a2e-1111-4222-8333-444455556666".parse().unwrap()
-                ))
+    async fn no_mode_seeds_a_demo_fixture_for_a_classical_key() {
+        for env in ["production", "development"] {
+            let vault: Arc<dyn VaultStore> = Arc::new(ObjectStoreVault::new_in_memory());
+            let attestation = platform_enclave::provider_for(false, Default::default());
+            let config = demo_config(env, platform_crypto::EnvelopeSuite::Hpk1);
+            let err = maybe_seed_demo_fixture(&config, &vault, &attestation)
                 .await
-                .expect("list")
-                .is_empty()
-        );
+                .expect_err("HPK1 refused");
+            assert!(err.to_string().contains("suite"), "{env}: {err}");
+            assert!(
+                vault
+                    .list(&platform_storage::TenantPaths::tenant_root(
+                        "6f2c8a2e-1111-4222-8333-444455556666".parse().unwrap()
+                    ))
+                    .await
+                    .expect("list")
+                    .is_empty()
+            );
+        }
     }
 }

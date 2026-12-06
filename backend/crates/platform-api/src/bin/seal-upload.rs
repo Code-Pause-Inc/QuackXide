@@ -47,9 +47,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Args> {
                     .decode(value.trim())
                     .context("--public-key is not base64")?;
                 key = Some(
-                    // Either suite: the API refuses one its deployment does
-                    // not accept, as it would the browser's.
-                    TenantPublicKey::from_raw(&raw, SuitePolicy::DEVELOPMENT)
+                    TenantPublicKey::from_raw(&raw, SuitePolicy::PRODUCTION)
                         .context("--public-key is not a public key")?,
                 );
             }

@@ -184,31 +184,35 @@ async fn enroll_x25519(app: &Router, token: &str) -> StatusCode {
 }
 
 #[tokio::test]
-async fn x25519_enrollment_is_refused_in_production_and_audited() {
+async fn x25519_enrollment_is_refused_in_every_mode_and_audited() {
     let capture = AuditCapture::install();
-    let tenant = TenantId::generate();
     // The default config is production (APP_ENV unset, ADR 0009).
-    let app = build_app(common::app_state(
-        SECRET,
-        Arc::new(ObjectStoreVault::new_in_memory()),
-    ));
-    assert_eq!(
-        enroll_x25519(&app, &token_for(tenant)).await,
-        StatusCode::BAD_REQUEST
-    );
-    assert!(
-        capture.contains("crypto.suite_refused", "denied"),
-        "{:?}",
-        capture.events()
-    );
-    // Monitoring on `crypto.key_enrollment` sees the refusal too.
-    assert_tenant_event(
-        &capture,
-        "crypto.key_enrollment",
-        "denied",
-        tenant,
-        "refused enrollment key of a suite this deployment does not accept",
-    );
+    let mut development = common::app_state(SECRET, Arc::new(ObjectStoreVault::new_in_memory()));
+    development.config = Arc::new(common::development_config());
+    let production = common::app_state(SECRET, Arc::new(ObjectStoreVault::new_in_memory()));
+    for state in [production, development] {
+        let tenant = TenantId::generate();
+        let app = build_app(state);
+        assert_eq!(
+            enroll_x25519(&app, &token_for(tenant)).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_tenant_event(
+            &capture,
+            "crypto.suite_refused",
+            "denied",
+            tenant,
+            "refused enrollment key of a suite this deployment does not accept",
+        );
+        // Monitoring on `crypto.key_enrollment` sees the refusal too.
+        assert_tenant_event(
+            &capture,
+            "crypto.key_enrollment",
+            "denied",
+            tenant,
+            "refused enrollment key of a suite this deployment does not accept",
+        );
+    }
 }
 
 #[tokio::test]
@@ -235,27 +239,6 @@ async fn an_enrollment_key_that_is_not_base64_is_refused_and_audited() {
         tenant,
         "rejected enrollment key that is not valid base64",
     );
-}
-
-#[tokio::test]
-async fn x25519_enrollment_is_accepted_in_development() {
-    let tenant = TenantId::generate();
-    let mut state = common::app_state(SECRET, Arc::new(ObjectStoreVault::new_in_memory()));
-    state.config = Arc::new(common::development_config());
-    let app = build_app(state);
-    let token = token_for(tenant);
-    assert_eq!(enroll_x25519(&app, &token).await, StatusCode::NO_CONTENT);
-    let (status, stored) = send(
-        &app,
-        "GET",
-        "/api/v1/drive/enrollment",
-        &[bearer(&token)],
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let parsed: serde_json::Value = serde_json::from_slice(&stored).expect("json");
-    assert_eq!(parsed["suite"], "DHKEM(X25519,HKDF-SHA256)+AES-256-GCM");
 }
 
 #[tokio::test]
@@ -394,7 +377,7 @@ async fn enrollment_is_create_once_and_rotation_fails_closed() {
     )
     .await;
     let record =
-        platform_api::verify_enrollment_record(&stored, platform_crypto::SuitePolicy::DEVELOPMENT)
+        platform_api::verify_enrollment_record(&stored, platform_crypto::SuitePolicy::PRODUCTION)
             .expect("record verifies");
     assert_eq!(record.key_id, first.public_key().fingerprint());
 
@@ -482,6 +465,59 @@ async fn an_enrollment_record_that_fails_verification_is_a_backend_fault() {
         "{:?}",
         capture.events()
     );
+}
+
+/// An `HPK1` key enrolled before development refused the suite is never
+/// replaced by enrolling an `HPK2` one: the record fails verification (500)
+/// and stays as it was, to be cleared by hand.
+#[tokio::test]
+async fn an_enrolled_hpk1_key_is_not_replaced_in_development() {
+    use base64::Engine as _;
+    let capture = AuditCapture::install();
+    let tenant = TenantId::generate();
+    let vault = Arc::new(ObjectStoreVault::new_in_memory());
+    let mut state = common::app_state(SECRET, vault.clone());
+    state.config = Arc::new(common::development_config());
+    let app = build_app(state);
+    let b64 = |key: &platform_crypto::TenantPublicKey| {
+        base64::engine::general_purpose::STANDARD.encode(key.to_raw())
+    };
+    let old = TenantKeypair::generate(EnvelopeSuite::Hpk1).public_key();
+    let record = serde_json::to_vec(&serde_json::json!({
+        "hpke_public_key_b64": b64(&old),
+        "key_id": old.fingerprint(),
+        "suite": EnvelopeSuite::Hpk1.name(),
+        "created_at_unix": 1,
+    }))
+    .expect("json");
+    let path = TenantPaths::tenant_enrollment(tenant);
+    vault
+        .put(&path, record.clone().into())
+        .await
+        .expect("seed record");
+
+    let new = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
+    let body = format!(r#"{{"hpke_public_key_b64":"{}"}}"#, b64(&new));
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/api/v1/drive/enrollment",
+        &[bearer(&token_for(tenant)), json_header()],
+        body.into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        capture.events().iter().any(|e| {
+            e.audit_kind == "crypto.key_enrollment"
+                && e.outcome == "failed"
+                && e.detail.contains("fails verification")
+        }),
+        "{:?}",
+        capture.events()
+    );
+    let stored = vault.get(&path).await.expect("record");
+    assert_eq!(stored.as_ref(), record.as_slice());
 }
 
 #[tokio::test]
@@ -2097,40 +2133,6 @@ async fn registry_store_refusals_are_audited() {
 }
 
 #[tokio::test]
-async fn an_upload_in_another_suite_than_the_enrolled_key_is_audited() {
-    let capture = AuditCapture::install();
-    let mut state = common::app_state(SECRET, Arc::new(ObjectStoreVault::new_in_memory()));
-    state.config = Arc::new(common::development_config());
-    let app = build_app(state);
-    let steward = TenantId::generate();
-    let token = token_for(steward);
-    let enrolled = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
-    assert_eq!(
-        common::enroll_key(&app, &token, &enrolled).await,
-        StatusCode::NO_CONTENT
-    );
-    let other = TenantKeypair::generate(EnvelopeSuite::Hpk1).public_key();
-    let sealed = common::cohorts_upload(steward, &other, "upload_cohorts", None);
-    let (status, _) = common::put_upload(&app, Some(&token), "upload_cohorts", sealed.body).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-
-    assert_tenant_event(
-        &capture,
-        "crypto.suite_refused",
-        "denied",
-        steward,
-        "refused an upload sealed in a suite other than the enrolled key's",
-    );
-    assert_tenant_event(
-        &capture,
-        "data.access",
-        "denied",
-        steward,
-        "upload refused dataset=upload_cohorts reason=enrolled_suite_mismatch",
-    );
-}
-
-#[tokio::test]
 async fn an_unreadable_enrollment_record_is_audited_on_upload() {
     let capture = AuditCapture::install();
     let steward = TenantId::generate();
@@ -2166,17 +2168,17 @@ async fn an_unreadable_enrollment_record_is_audited_on_upload() {
 #[tokio::test]
 async fn an_upload_in_another_suite_than_the_snapshot_is_audited() {
     let capture = AuditCapture::install();
-    let mut state = common::app_state(SECRET, Arc::new(ObjectStoreVault::new_in_memory()));
-    state.config = Arc::new(common::development_config());
-    let app = build_app(state);
+    let vault = Arc::new(ObjectStoreVault::new_in_memory());
+    let app = build_app(common::app_state(SECRET, vault.clone()));
     let steward = TenantId::generate();
     let token = token_for(steward);
     let hpk2 = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
     let first = common::cohorts_upload(steward, &hpk2, "upload_cohorts", None);
     let (status, _) = common::put_upload(&app, Some(&token), "upload_cohorts", first.body).await;
     assert_eq!(status, StatusCode::OK);
-    let hpk1 = TenantKeypair::generate(EnvelopeSuite::Hpk1).public_key();
-    let second = common::cohorts_upload(steward, &hpk1, "upload_cohorts", Some(&first.version));
+    // A dataset uploaded in HPK1 before development refused the suite.
+    common::relabel_snapshot_as_hpk1(&*vault, steward, "upload_cohorts").await;
+    let second = common::cohorts_upload(steward, &hpk2, "upload_cohorts", Some(&first.version));
     let (status, _) = common::put_upload(&app, Some(&token), "upload_cohorts", second.body).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 

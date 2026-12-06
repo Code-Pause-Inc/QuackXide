@@ -99,8 +99,7 @@ function respond(msg: WorkerResponse): void {
 
 /** Give `keys` an `HPK2` key if it has none: on first setup, after the
  *  envelope module failed to load before, for a record saved before ADR
- *  0007's key storage, or in place of a stored `HPK1` key (enrollment then
- *  moves the account to the new key in development). The master key is
+ *  0007's key storage, or in place of a stored `HPK1` key. The master key is
  *  kept, so no file is lost. Without the module the drive still works, the
  *  stored record is left as it is, and the next call tries again. */
 async function withHpkeKey(keys: DeviceKeys): Promise<DeviceKeys> {
@@ -176,9 +175,9 @@ async function handleInit(): Promise<InitResult> {
   const hpkePublicKeyB64 = publicKeyRaw ? toB64(publicKeyRaw) : null;
 
   // Enroll the public key. Enrollment is create-once on the server, so this
-  // never replaces an `HPK2` key: a different key already enrolled for the
+  // never replaces a key: a different key already enrolled for the
   // account (another device, or a cleared browser) is refused, and the UI
-  // says so. Development alone replaces an enrolled `HPK1` key.
+  // says so.
   // An unreachable backend does not block the drive; the next init retries.
   let enrollment: InitResult["enrollment"] = "unavailable";
   const vault = vaultFor(keys);

@@ -39,8 +39,8 @@ use platform_core::{
 use platform_crypto::{EnvelopeSuite, SuitePolicy, TenantKeypair, TenantPublicKey};
 use platform_enclave::{AttestationProvider, DevAttestation};
 use platform_storage::{
-    ObjectStoreVault, ObjectVersion, StorageError, StorageUsage, TenantPaths, VaultEntry,
-    VaultPath, VaultStore, VersionedObject,
+    ObjectStoreVault, ObjectVersion, SnapshotRecord, StorageError, StorageUsage, TenantPaths,
+    VaultEntry, VaultPath, VaultStore, VersionedObject,
 };
 use platform_tenancy::{
     AccessRequest, BudgetError, BudgetLedger, BudgetState, CatalogError, CatalogRegistry,
@@ -221,7 +221,7 @@ pub fn default_config() -> PlatformConfig {
     PlatformConfig::from_source(|_| None).expect("config")
 }
 
-/// Config with `APP_ENV=development`, where `HPK1` keys are still accepted.
+/// Config with `APP_ENV=development`.
 pub fn development_config() -> PlatformConfig {
     PlatformConfig::from_source(|k| (k == "APP_ENV").then(|| "development".to_owned()))
         .expect("config")
@@ -645,17 +645,6 @@ pub fn upload_research_app(
     stewards: Vec<(TenantId, TenantKeypair)>,
     vault: Arc<dyn VaultStore>,
 ) -> Router {
-    upload_research_app_with_config(secret, default_config(), stewards, vault)
-}
-
-/// As [`upload_research_app`], under `config`: `development_config()` for
-/// stewards whose keys are `HPK1`.
-pub fn upload_research_app_with_config(
-    secret: &str,
-    config: PlatformConfig,
-    stewards: Vec<(TenantId, TenantKeypair)>,
-    vault: Arc<dyn VaultStore>,
-) -> Router {
     let mut stack = DevResearchStack::with_vault(vault.clone());
     for (steward, keypair) in stewards {
         stack.register_key(steward, keypair);
@@ -677,7 +666,7 @@ pub fn upload_research_app_with_config(
         false,
     );
     build_app(AppState {
-        config: Arc::new(config),
+        config: Arc::new(default_config()),
         research: Some(research),
         query: Some(Arc::new(service)),
         ..app_state(secret, vault)
@@ -1296,4 +1285,20 @@ impl Sealer {
         let opened = keypair.open_envelope(&info, &frame).ok()?;
         serde_json::from_slice(opened.expose()).ok()
     }
+}
+
+/// Relabel `tenant`'s only snapshot of `dataset` as `HPK1`, as a dataset
+/// uploaded before development refused the suite is stored.
+pub async fn relabel_snapshot_as_hpk1(vault: &dyn VaultStore, tenant: TenantId, dataset: &str) {
+    let slug = ConnectorSlug::new(dataset).expect("slug");
+    let path = vault
+        .list(&TenantPaths::connector_records_prefix(tenant, &slug))
+        .await
+        .expect("list")
+        .remove(0);
+    let version = TenantPaths::connector_record_version(tenant, &slug, &path).expect("record path");
+    let mut record =
+        SnapshotRecord::parse(&vault.get(&path).await.expect("record"), &version).expect("parse");
+    record.suite = EnvelopeSuite::Hpk1.id().to_owned();
+    vault.put(&path, record.to_bytes()).await.expect("put");
 }
