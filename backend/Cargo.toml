@@ -75,7 +75,7 @@ dotenvy = "0.15"
 # ── cryptography (server side holds public-key / index material ONLY —
 #     drive master keys are browser-generated and never exist here) ──────────
 aes-gcm = "0.10"
-# ADR 0007 pins 0.14.1 exactly; its x-wing and ml-kem are pinned in Cargo.lock.
+# ADR 0007 pins hpke exactly (now 0.15.2); its x-wing and ml-kem are pinned in Cargo.lock.
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "aes", "hkdfsha2"] }
 hmac = "0.12"
 # SHA-1 only for TOTP (RFC 6238 HMAC): virtually every authenticator app
@@ -137,9 +137,9 @@ proptest = "1"
 # The schema vectors' hand-built Arrow IPC message, a list field without
 # a child (#303); the version arrow-ipc uses.
 flatbuffers = "25"
-# X-Wing known-answer tests (ADR 0007); the same version hpke 0.14.1 uses.
+# X-Wing known-answer tests (ADR 0007); the same version hpke 0.15.2 uses.
 x-wing = "=0.1.1"
-# The RNG traits `hpke` 0.14 takes, for tests that pass a seeded RNG.
+# The RNG traits `hpke` 0.15 takes, for tests that pass a seeded RNG.
 rand_core = "0.10"
 # Seeded RNG for synth-data. synth-data uses rand_chacha's own rand_core
 # re-export, so this need not match `rand` above.
