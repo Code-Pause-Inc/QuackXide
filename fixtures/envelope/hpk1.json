@@ -141,13 +141,13 @@
   "recipients": [
     {
       "name": "a",
-      "private_b64_test_only": "rvC96ZRxMLyhvl9x/ytxiFFGVYCtS5K48eQQElv3v44=",
+      "private_b64_test_only": "qPC96ZRxMLyhvl9x/ytxiFFGVYCtS5K48eQQElv3v04=",
       "public_b64": "US3Rm/muzmaQqBEQ1XXuQezAUboQNFl0Xo35p9TKbk4=",
       "seed_utf8": "test-only envelope recipient a"
     },
     {
       "name": "b",
-      "private_b64_test_only": "Jqu/bp5VGSXH1ubLP64lYKMDt1HqbFDUKk5UOealrUc=",
+      "private_b64_test_only": "IKu/bp5VGSXH1ubLP64lYKMDt1HqbFDUKk5UOealrUc=",
       "public_b64": "SdvXaRQ9HiNLLYlLnZxU5BBm8yIYLU3t7/7zy/nmjiA=",
       "seed_utf8": "test-only envelope recipient b"
     }
