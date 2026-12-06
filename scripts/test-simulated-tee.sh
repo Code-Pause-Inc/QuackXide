@@ -23,6 +23,7 @@ COMPOSE_FILE="docker-compose.simulated-tee.yml"
 # The steward: it enrolls its key, uploads the dataset and publishes it.
 TENANT_ID="6f2c8a2e-1111-4222-8333-444455556666"
 RESEARCHER_ID="0b7d3c1e-2222-4333-8444-555566667777"
+OTHER_RESEARCHER_ID="0b7d3c1e-2222-4333-8444-555566667778"
 JWT_SECRET="simulated-tee-local-jwt-secret-32b!!"
 # The uploaded dataset: synth-data's cohort, whose groups are built around
 # k. With k = 2, lupus has 1 row, celiac 2 and gout 3, so a research query
@@ -128,9 +129,9 @@ enclave_check() {
 # runs in a subshell and cannot hand one back.
 research_query() {
   enclave_check seal-query --api http://enclave-api:8080 \
-    --researcher "${RESEARCHER_ID}" --grant "$1" \
+    --researcher "${4:-${RESEARCHER_ID}}" --grant "$1" \
     --steward "${TENANT_ID}" --connector "${DATASET}" \
-    --recipient-key "${RESEARCHER_PUBKEY}" \
+    --recipient-key "${5:-${RESEARCHER_PUBKEY}}" \
     --nonce "${3:-$(openssl rand 32 | b64url)}" --sql "$2"
 }
 
@@ -354,6 +355,15 @@ expect_response "steward publishes a listing" 200 '.listing_id | type == "string
 LISTING_ID=$(printf '%s' "${RESP_BODY}" | jq -r .listing_id)
 
 api POST "/api/v1/catalog/${LISTING_ID}/request" "${RESEARCHER_TOKEN}" '{}'
+expect_response "researcher requests access for the denial case" 200 '.status == "pending"'
+DENIED_REQUEST_ID=$(printf '%s' "${RESP_BODY}" | jq -r .request_id)
+api POST "/api/v1/research/requests/${DENIED_REQUEST_ID}/deny" "${TOKEN}" '{}'
+expect_response "steward denies the request" 200 '.request.status == "denied"'
+api POST /api/v1/research/query "${RESEARCHER_TOKEN}" \
+  "$(research_query 00000000-0000-4000-8000-000000000000 "${AGG_SQL}")"
+expect_response "research query after denial is refused" 403
+
+api POST "/api/v1/catalog/${LISTING_ID}/request" "${RESEARCHER_TOKEN}" '{}'
 expect_response "researcher requests access" 200 '.status == "pending"'
 REQUEST_ID=$(printf '%s' "${RESP_BODY}" | jq -r .request_id)
 
@@ -361,6 +371,18 @@ REQUEST_ID=$(printf '%s' "${RESP_BODY}" | jq -r .request_id)
 api POST "/api/v1/research/requests/${REQUEST_ID}/approve" "${TOKEN}" '{"query_budget":3}'
 expect_response "steward approves with a 3-unit budget" 200 '.grant.revoked == false'
 GRANT_ID=$(printf '%s' "${RESP_BODY}" | jq -r .grant.grant_id)
+
+# A second researcher has their own enrolled key, but not this grant.
+OTHER_TOKEN=$(mint_jwt "${OTHER_RESEARCHER_ID}")
+OTHER_PUBKEY=$(enclave_check keygen | jq -r .public_key)
+api PUT /api/v1/drive/enrollment "${OTHER_TOKEN}" \
+  "{\"hpke_public_key_b64\":\"$(printf '%s' "${OTHER_PUBKEY}" | b64std)\"}"
+expect_response "second researcher enrolls a separate key" 204
+api GET "/api/v1/grants/${GRANT_ID}/budget" "${OTHER_TOKEN}"
+expect_response "second researcher cannot see the grant budget" 404
+api POST /api/v1/research/query "${OTHER_TOKEN}" \
+  "$(research_query "${GRANT_ID}" "${AGG_SQL}" "" "${OTHER_RESEARCHER_ID}" "${OTHER_PUBKEY}")"
+expect_response "second researcher cannot use the grant" 403
 
 NONCE=$(openssl rand 32 | b64url)
 SEALED=$(research_query "${GRANT_ID}" "${AGG_SQL}" "${NONCE}")
@@ -399,6 +421,14 @@ expect_result "the refused probe still cost a unit, and the replay none" \
 api POST /api/v1/research/query "${RESEARCHER_TOKEN}" "$(research_query "${GRANT_ID}" "${AGG_SQL}")"
 expect_response "query on a spent budget is refused" 429
 
+api POST "/api/v1/grants/${GRANT_ID}/budget" "${TOKEN}" '{"additional":1}'
+expect_response "steward adds one unit to the spent budget" 200 '.limit == 4 and .remaining == 1'
+NONCE=$(openssl rand 32 | b64url)
+api POST /api/v1/research/query "${RESEARCHER_TOKEN}" \
+  "$(research_query "${GRANT_ID}" "${AGG_SQL}" "${NONCE}")"
+expect_result "research query works after the top-up" \
+  "${GRANT_ID}" "${AGG_SQL}" "${NONCE}" '.budget_remaining == 0'
+
 api DELETE "/api/v1/grants/${GRANT_ID}" "${TOKEN}"
 expect_response "steward revokes the grant" 200
 
@@ -409,6 +439,11 @@ expect_response "an approval retry after the revoke is refused" 404
 
 api POST /api/v1/research/query "${RESEARCHER_TOKEN}" "$(research_query "${GRANT_ID}" "${AGG_SQL}")"
 expect_response "query after the revoke and the retry is refused" 403
+
+api DELETE "/api/v1/catalog/${LISTING_ID}" "${TOKEN}"
+expect_response "steward unpublishes the listing" 200 '.published == false'
+api GET /api/v1/catalog "${RESEARCHER_TOKEN}"
+expect_response "unpublished listing is no longer in the catalog" 200 '.listings == []'
 
 # Sealed before the restart in step 10, under this key set.
 STALE_SEALED=$(research_query "${GRANT_ID}" "${AGG_SQL}")
@@ -428,9 +463,10 @@ fi
 echo "    Default claims accepted again after the simulator restarted with a new key."
 
 echo "==> [9/10] Checking the vault again after the queries..."
-# The researcher's enrollment record holds a public key.
-check_vault after-queries "control/enrollments/${RESEARCHER_ID}.json"
-echo "    The vault still holds only the upload's two HPK2 envelopes and its record, and the researcher's enrollment."
+# Enrollment records hold public keys only.
+check_vault after-queries "control/enrollments/${RESEARCHER_ID}.json" \
+  "control/enrollments/${OTHER_RESEARCHER_ID}.json"
+echo "    The vault still holds only the upload's two HPK2 envelopes and its record, plus the two enrollments."
 
 echo "==> [10/10] Restarting enclave-api with a dominance percent below the policy's..."
 # A restart is a new key set; this one also reports p = 9, below the floor of

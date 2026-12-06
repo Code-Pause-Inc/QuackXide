@@ -8,6 +8,9 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* Simulated TEE acceptance covers research request denial, grant isolation,
+  spent-budget top-up, and catalog unpublishing (#182).
+
 * A query budget on own-data queries (#298; ADR 0018). In ZK mode, each
   `POST /api/v1/query` spends one unit of the tenant's budget for the
   dataset, after the attestation gate and before key release, so
