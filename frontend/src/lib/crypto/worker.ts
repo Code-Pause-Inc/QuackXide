@@ -221,7 +221,9 @@ async function context(id?: number): Promise<DriveContext> {
 }
 
 /** A dataset upload seals to the device's existing key and never creates
- *  one: key setup belongs to the drive's first-run acknowledgement. */
+ *  one: key setup belongs to the drive's first-run acknowledgement. Only an
+ *  `HPK2` key is offered: a stored `HPK1` key reads as no key, so no caller
+ *  can seal to it. */
 async function existingKeys(): Promise<DeviceKeys | null> {
   let identity: KeyIdentity;
   try {
@@ -229,10 +231,18 @@ async function existingKeys(): Promise<DeviceKeys | null> {
   } catch {
     return null;
   }
-  if (deviceKeys?.hpke && sameIdentity(deviceKeys.identity, identity)) return deviceKeys;
+  if (deviceKeys?.hpke && sameIdentity(deviceKeys.identity, identity)) {
+    return hybridOnly(deviceKeys);
+  }
   const ensured = (await ensuring)?.keys;
-  if (ensured && sameIdentity(ensured.identity, identity)) return ensured;
-  return loadDeviceKeys(identity);
+  if (ensured && sameIdentity(ensured.identity, identity)) return hybridOnly(ensured);
+  return hybridOnly(await loadDeviceKeys(identity));
+}
+
+/** `keys` without its HPKE key unless that key is an `HPK2` key. */
+function hybridOnly(keys: DeviceKeys | null): DeviceKeys | null {
+  if (!keys?.hpke || isHybridKey(keys.hpke)) return keys;
+  return { ...keys, hpke: null };
 }
 
 async function dispatch(req: WorkerRequest): Promise<unknown> {
