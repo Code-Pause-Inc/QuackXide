@@ -18,7 +18,7 @@ How to set up a machine, run the tests, and fix a failing
 * **cargo-deny**, to run the dependency audit locally:
   `cargo install --locked cargo-deny`.
 * **The `wasm-bindgen` CLI**, at exactly the version `backend/Cargo.lock`
-  pins, for the browser envelope module (`scripts/build-wasm.sh`):
+  pins, for the browser's wasm modules (`scripts/build-wasm.sh`):
   `cargo install --locked wasm-bindgen-cli --version <version>`. The
   script prints the command with the pinned version when the CLI is missing
   or differs. The `wasm32-unknown-unknown` target comes with the toolchain.
@@ -78,9 +78,9 @@ cargo test --workspace           # everything
 cargo deny check                 # advisories, licences, bans, sources
 ```
 
-From `frontend/`, after building the browser envelope module once (and
-again after changing `backend/crates/envelope-wasm` or the envelope code in
-`platform-crypto`):
+From `frontend/`, after building the browser's wasm modules once (and
+again after changing `backend/crates/envelope-wasm`,
+`backend/crates/enclave-check-wasm` or the Rust code they build from):
 
 ```bash
 ../scripts/build-wasm.sh         # writes src/lib/crypto/wasm/ (git-ignored)
@@ -128,8 +128,9 @@ like its callers.
 
 ### wasm: clippy for the browser target, browser envelope module
 
-Clippy runs again for `envelope-wasm` on `wasm32-unknown-unknown`, with
-`-D warnings`. Then `scripts/build-wasm.sh` builds the module. It stops
+Clippy runs again for `envelope-wasm` and `enclave-check-wasm` on
+`wasm32-unknown-unknown`, with `-D warnings`. Then `scripts/build-wasm.sh`
+builds both modules, the seal module and the enclave-check module. It stops
 before building when the `wasm-bindgen` CLI is missing or is not the
 version `backend/Cargo.lock` pins (after a `wasm-bindgen` upgrade, for
 example), and prints the `cargo install` command that fixes it; likewise
