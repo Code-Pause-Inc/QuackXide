@@ -289,6 +289,25 @@ TypeScript verifier tests. Regenerate it with
 `cargo test -p platform-enclave --test attestation_vectors -- --ignored write_vectors`
 from `backend/`. It holds no tokens: each test mints one at run time.
 
+### Sealed result vectors
+
+`fixtures/research/sealed-results.json` holds a research request (tenant,
+grant, request nonce, SQL), a test-only recipient key and enclave
+result-signing keys derived from published seeds, the result `info`, and
+sealed responses that open or must be refused, each with the step that
+refuses it: unknown version, another key set, a malformed frame, a
+classical-only (`HPK1`) frame, an unsigned, tampered or wrongly signed
+result, one for another nonce, grant, query or researcher, one sealed to
+another key, and one that is not a result. It is written by
+`backend/crates/enclave-check-wasm/tests/sealed_results.rs`, which runs the
+browser's checks in Rust and fails when the file and its generator
+disagree; regenerate with
+`UPDATE_RESEARCH_VECTORS=1 cargo test -p enclave-check-wasm --test sealed_results`.
+`frontend/src/lib/crypto/researchResult.test.ts` opens or refuses every
+response with the wasm builds, and `platform-api/tests/research_result_vectors.rs`
+checks that the server's `result_info` builds the recorded `info` and that
+every response has the route's shape.
+
 ### Parquet schema vectors
 
 `fixtures/parquet/` holds small synthetic Parquet files whose schema the
