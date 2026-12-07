@@ -302,12 +302,13 @@ identities.
 ### No downgrade
 
 The request key is hybrid (`HPK2`) from the first build, and so are the
-signatures. The browser's envelope module seals only `HPK1` until P36, so
-browser sealed queries wait on P36 as well as P85. Once the browser seals with the hybrid suite (P36, #186),
-every step refuses the classical one, as ADR 0007 requires for stored
-data: the browser refuses an evidence bundle whose request key is
-`HPK1`, and the enclave refuses an `HPK1` envelope and an X25519-only
-recipient key. There is no fallback mode.
+signatures. The browser's device key and its uploads are `HPK2` too
+(#186); browser sealed queries wait on P85. In production every step
+refuses the classical one, as ADR 0007 requires for stored data: the
+browser refuses an evidence bundle whose request key is `HPK1`, and the
+enclave refuses an `HPK1` envelope and an X25519-only recipient key.
+Development still accepts `HPK1` keys (ADR 0007, "Migration"). There is
+no fallback mode.
 
 ### Sealed and signed result
 

@@ -50,7 +50,7 @@ pub const BLIND_INDEX_BYTES: usize = 16;
 /// stays `HPK2`'s. Together with [`TenantKdf`] and [`TenantAead`] it pins the
 /// wire suite for every producer and consumer.
 type Hpk2Kem = hpke::kem::XWing;
-/// HPKE KEM of the `HPK1` suite, accepted only in development until P36.
+/// HPKE KEM of the `HPK1` suite, accepted only in development.
 type Hpk1Kem = hpke::kem::X25519HkdfSha256;
 type TenantKdf = HkdfSha256;
 type TenantAead = AesGcm256;
@@ -231,15 +231,13 @@ pub fn blind_index(index_key: &[u8], value: &[u8]) -> [u8; BLIND_INDEX_BYTES] {
 // another object fails to open.
 
 const MAGIC_BYTES: usize = 4;
-/// A raw X25519 private key: 32 bytes, any value (clamped by the KEM).
-pub const X25519_PRIVATE_KEY_BYTES: usize = 32;
 
 /// An envelope suite, named on the wire by its frame magic. Readers choose
 /// the suite from the magic and refuse any magic they do not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopeSuite {
     /// `HPK1`: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM.
-    /// Development only, until the browser moves to `HPK2` (P36).
+    /// Development only.
     Hpk1,
     /// `HPK2`: X-Wing (draft-connolly-cfrg-xwing-kem-06), HKDF-SHA256,
     /// AES-256-GCM (ADR 0007).
@@ -337,7 +335,8 @@ impl SuitePolicy {
         hpk1: false,
         hpk2: true,
     };
-    /// Development: also `HPK1`, so the browser works until P36.
+    /// Development: also `HPK1`, so an account enrolled with an `HPK1` key
+    /// can move to an `HPK2` one (`put_enrollment`).
     pub const DEVELOPMENT: Self = Self {
         hpk1: true,
         hpk2: true,
@@ -517,44 +516,6 @@ enum KeypairInner {
     },
     // Boxed for the same reason as `PublicKeyInner::Hpk2`.
     Hpk2(Box<Hpk2Keypair>),
-}
-
-/// The `HPK1` keypair of a raw X25519 private key.
-fn hpk1_keypair_from_raw(raw: &[u8]) -> Result<TenantKeypair, CryptoError> {
-    if raw.len() != X25519_PRIVATE_KEY_BYTES {
-        return Err(CryptoError::InvalidKeyLength);
-    }
-    let private_key = <Hpk1Kem as KemTrait>::PrivateKey::from_bytes(raw)
-        .map_err(|_| CryptoError::InvalidKeyLength)?;
-    let public_key = Hpk1Kem::sk_to_pk(&private_key);
-    Ok(TenantKeypair(KeypairInner::Hpk1 {
-        private_key,
-        public_key,
-    }))
-}
-
-/// The `HPK1` public key of a raw X25519 private key. The browser derives
-/// its enrollment key this way from the private key it generated
-/// (ADR 0007, "Browser private-key storage"). `HPK1` only until the browser
-/// moves to the hybrid suite (P36). Takes no `SuitePolicy`: this is the
-/// browser's raw-key `HPK1` path (`envelope-wasm`), which goes away with P36
-/// (#186).
-pub fn hpk1_public_key_from_private(raw: &[u8]) -> Result<TenantPublicKey, CryptoError> {
-    Ok(hpk1_keypair_from_raw(raw)?.public_key())
-}
-
-/// Open an `HPK1` envelope with a raw X25519 private key. This is the
-/// browser's open path: the crypto worker decrypts the device key just
-/// before the call and drops it when it returns. An `HPK2` frame is refused
-/// as a suite mismatch (P36 adds it). Fails on tamper, wrong recipient, a
-/// mismatched `info` binding or an unknown frame. Takes no `SuitePolicy`, for
-/// the same reason as [`hpk1_public_key_from_private`].
-pub fn hpk1_open_with_private_key(
-    private_key: &[u8],
-    info: &[u8],
-    envelope: &[u8],
-) -> Result<SecretBytes, CryptoError> {
-    hpk1_keypair_from_raw(private_key)?.open_envelope(info, envelope)
 }
 
 struct Hpk2Keypair {
@@ -1163,56 +1124,6 @@ mod tests {
                     .expose(),
                 b"x"
             );
-        }
-    }
-
-    #[test]
-    fn hpk1_raw_private_key_opens_what_its_public_key_sealed() {
-        let keypair = TenantKeypair::generate(EnvelopeSuite::Hpk1);
-        // The raw key is the framed export without its magic.
-        let framed = keypair.to_private_key_bytes();
-        let raw = &framed.expose()[MAGIC_BYTES..];
-        let public = hpk1_public_key_from_private(raw).expect("public key");
-        assert_eq!(public.to_raw(), keypair.public_key().to_raw());
-
-        let envelope = hpke_seal_to_tenant(&public, b"ctx", b"rows").expect("seal");
-        let opened = hpk1_open_with_private_key(raw, b"ctx", &envelope).expect("open");
-        assert_eq!(opened.expose(), b"rows");
-
-        assert!(matches!(
-            hpk1_open_with_private_key(raw, b"other", &envelope),
-            Err(CryptoError::OpenFailed)
-        ));
-        let other = TenantKeypair::generate(EnvelopeSuite::Hpk1).to_private_key_bytes();
-        assert!(matches!(
-            hpk1_open_with_private_key(&other.expose()[MAGIC_BYTES..], b"ctx", &envelope),
-            Err(CryptoError::OpenFailed)
-        ));
-        let mut relabelled = envelope.clone();
-        relabelled[..4].copy_from_slice(b"HPK9");
-        assert!(matches!(
-            hpk1_open_with_private_key(raw, b"ctx", &relabelled),
-            Err(CryptoError::InvalidEnvelope)
-        ));
-        let hpk2_recipient = TenantKeypair::generate(EnvelopeSuite::Hpk2).public_key();
-        let hpk2 = hpke_seal_to_tenant(&hpk2_recipient, b"ctx", b"rows").expect("seal");
-        assert!(matches!(
-            hpk1_open_with_private_key(raw, b"ctx", &hpk2),
-            Err(CryptoError::SuiteMismatch)
-        ));
-    }
-
-    #[test]
-    fn hpk1_raw_private_keys_of_the_wrong_length_are_refused() {
-        for raw in [&[][..], &[7u8; 31], &[7u8; 33]] {
-            assert!(matches!(
-                hpk1_public_key_from_private(raw),
-                Err(CryptoError::InvalidKeyLength)
-            ));
-            assert!(matches!(
-                hpk1_open_with_private_key(raw, b"i", b"HPK1"),
-                Err(CryptoError::InvalidKeyLength)
-            ));
         }
     }
 

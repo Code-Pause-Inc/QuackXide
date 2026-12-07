@@ -65,8 +65,8 @@ export async function sealToTenant(
   return envelope.buffer as ArrayBuffer;
 }
 
-/** Open an `HPK1` envelope with a raw X25519 private key under `info`; an
- *  `HPK2` frame is refused until P36. `privateKey` is overwritten with zeros
+/** Open an `HPK2` envelope with a 32-byte X-Wing seed under `info`; an
+ *  `HPK1` frame is refused. `privateKey` is overwritten with zeros
  *  before this returns, whether or not the open succeeds. Rejects on
  *  tamper, wrong recipient, wrong `info` or an unknown frame. */
 export async function openWithPrivateKey(

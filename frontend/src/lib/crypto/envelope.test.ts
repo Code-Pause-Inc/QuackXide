@@ -3,11 +3,17 @@
 // Node cannot fetch the module by URL, so the tests load it inline.
 
 import { beforeAll, describe, expect, it } from "vitest";
-import vectors from "../../../../fixtures/envelope/hpk1.json";
-import browserSealed from "../../../../fixtures/envelope/hpk1-browser-sealed.json";
+import vectors from "../../../../fixtures/envelope/hpk2.json";
+import browserSealed from "../../../../fixtures/envelope/hpk2-browser-sealed.json";
 import { fromB64 } from "../encoding";
 import { decryptPayload, privateKeyAad } from "./core";
-import { createDeviceHpkeKey, openWithDeviceKey, PRIVATE_KEY_BYTES } from "./devicekey";
+import {
+  createDeviceHpkeKey,
+  isHybridKey,
+  openWithDeviceKey,
+  PRIVATE_KEY_BYTES,
+  PUBLIC_KEY_BYTES,
+} from "./devicekey";
 import {
   envelopeInfo,
   loadEnvelopeModule,
@@ -78,17 +84,17 @@ describe("query bindings", () => {
 });
 
 describe("enrollment keys", () => {
-  it.each(vectors.enrollment)("$name", async ({ public_b64: b64, valid }) => {
+  it.each(vectors.enrollment)("$name", async ({ public_b64: b64, error }) => {
     let raw: ArrayBuffer;
     try {
       raw = fromB64(b64);
     } catch {
-      expect(valid).toBe(false);
+      expect(error).toBe("bad base64");
       return;
     }
     const seal = sealToTenant(raw, new Uint8Array([105]), utf8("x"));
-    if (valid) await expect(seal).resolves.toBeInstanceOf(ArrayBuffer);
-    else await expect(seal).rejects.toThrow("invalid public key");
+    if (error === null) await expect(seal).resolves.toBeInstanceOf(ArrayBuffer);
+    else await expect(seal).rejects.toThrow(error);
   });
 
   it.each(vectors.recipients)("derives recipient $name's public key", async (r) => {
@@ -133,7 +139,8 @@ describe("seal", () => {
 
 describe("open", () => {
   // Rust-sealed vectors, opened by the wasm build: the reverse of
-  // hpk1-browser-sealed.json, which Rust opens.
+  // hpk2-browser-sealed.json, which Rust opens. One is a real HPK1
+  // envelope, which the module refuses.
   it.each(vectors.envelopes)("$name", async ({ recipient: name, info, envelope_b64, plaintext, error }) => {
     const open = openWithPrivateKey(
       privateKeyOf(name),
@@ -158,9 +165,11 @@ describe("open", () => {
   it("refuses a private key of the wrong length", async () => {
     const envelope = fromB64(vectors.envelopes[0]!.envelope_b64);
     for (const length of [0, 31, 33]) {
-      await expect(
-        openWithPrivateKey(new Uint8Array(length), new Uint8Array([105]), envelope),
-      ).rejects.toThrow("invalid key length");
+      const key = new Uint8Array(length).fill(7);
+      await expect(openWithPrivateKey(key, new Uint8Array([105]), envelope)).rejects.toThrow(
+        "invalid key length",
+      );
+      expect(key.every((b) => b === 0)).toBe(true);
     }
   });
 });
@@ -204,6 +213,14 @@ describe("device HPKE key (ADR 0007 storage)", () => {
     await expect(
       openWithDeviceKey(TENANT, { ...key, seedKey: other.seedKey }, info, envelope),
     ).rejects.toThrow();
+  });
+
+  it("is an HPK2 key, and a 32-byte HPK1 key is not", async () => {
+    const key = await createDeviceHpkeKey(TENANT);
+    expect(PUBLIC_KEY_BYTES).toBe(1216);
+    expect(key.publicKeyRaw.byteLength).toBe(PUBLIC_KEY_BYTES);
+    expect(isHybridKey(key)).toBe(true);
+    expect(isHybridKey({ ...key, publicKeyRaw: new Uint8Array(32).buffer })).toBe(false);
   });
 
   it("generates a distinct key each time", async () => {

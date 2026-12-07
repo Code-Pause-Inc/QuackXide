@@ -155,7 +155,7 @@ can carry several objects.
 | Manifest | Browser | `tenant-snapshot-manifest-v{n}\|{tenant}\|{slug}\|{version}` |
 
 `{n}` follows the suite (ADR 0007): 1 for `HPK1`, 2 for `HPK2`. The
-browser seals `HPK1` until P36, which production refuses.
+browser seals `HPK2`.
 
 * **Tenant:** the session's verified `tid`. The route stores the upload
   only under the tenant in the token, so a body sealed for another tenant

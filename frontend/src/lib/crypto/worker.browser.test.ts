@@ -77,7 +77,8 @@ describe("crypto worker in a real browser", () => {
     await expect(crypto.subtle.exportKey("raw", hpke.seedKey)).rejects.toThrow();
     const aad = await privateKeyAad(init.tenantId, hpke.publicKeyRaw);
     const raw = await decryptPayload(hpke.seedKey, aad, hpke.sealedPrivateKey);
-    expect(raw.byteLength).toBe(32); // a raw X25519 private key (HPK1)
+    expect(raw.byteLength).toBe(32); // an X-Wing seed (HPK2)
+    expect(hpke.publicKeyRaw.byteLength).toBe(1216);
     const otherTenant = await privateKeyAad(crypto.randomUUID(), hpke.publicKeyRaw);
     await expect(decryptPayload(hpke.seedKey, otherTenant, hpke.sealedPrivateKey)).rejects.toThrow();
   });

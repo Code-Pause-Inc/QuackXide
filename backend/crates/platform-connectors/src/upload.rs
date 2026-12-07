@@ -476,7 +476,7 @@ mod tests {
     }
 
     impl Fixture {
-        /// Sealed as the browser seals until P36: `HPK1`.
+        /// Sealed `HPK1`; [`Self::sealed_under`] takes either suite.
         fn new() -> Self {
             Self::sealed_under(EnvelopeSuite::Hpk1)
         }
@@ -811,7 +811,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_is_stored_as_a_snapshot_that_opens() {
-        // The browser seals HPK1 until P36; the route stores either suite.
+        // The route stores either suite; the policy is the API's.
         for suite in [EnvelopeSuite::Hpk1, EnvelopeSuite::Hpk2] {
             let vault = ObjectStoreVault::new_in_memory();
             let fixture = Fixture::sealed_under(suite);

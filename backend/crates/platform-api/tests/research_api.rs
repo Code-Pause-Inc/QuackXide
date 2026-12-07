@@ -258,7 +258,7 @@ async fn granted_researcher_queries_a_dataset_uploaded_through_the_route() {
     researcher_queries_an_uploaded_dataset(EnvelopeSuite::CURRENT, common::default_config()).await;
 }
 
-/// The browser seals `HPK1` until P36, which only development accepts.
+/// Development still accepts `HPK1` uploads; production refuses them.
 #[tokio::test]
 async fn granted_researcher_queries_an_hpk1_dataset_uploaded_in_development() {
     researcher_queries_an_uploaded_dataset(EnvelopeSuite::Hpk1, common::development_config()).await;

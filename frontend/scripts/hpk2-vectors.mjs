@@ -90,7 +90,7 @@ envelopes.push({ recipient: "a", kind: "steward_upload", fields: infos[2].fields
 const base = await seal("a", infos[2].info, PLAINTEXT);
 const tampered = base.slice();
 tampered[tampered.length - 1] ^= 0xff;
-const hpk1 = JSON.parse(readFileSync(new URL("hpk1.json", fixtures), "utf8")).envelopes.find((e) => !e.error);
+const hpk1 = JSON.parse(readFileSync(new URL("hpk2.json", fixtures), "utf8")).envelopes.find((e) => e.name === "an HPK1 frame");
 const negative = [
   { case: "wrong_info", recipient: "a", info: infos[3].info, envelope_b64: b64(base), expect: "open_failed" },
   { case: "tampered", recipient: "a", info: infos[2].info, envelope_b64: b64(tampered), expect: "open_failed" },

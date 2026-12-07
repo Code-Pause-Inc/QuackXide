@@ -361,8 +361,9 @@ production release (details in `docs/PROJECT_SCOPE.md`):
   results yet (P56). The own-data endpoint (`POST /api/v1/query`) returns
   JSON over TLS.
 * **Post-quantum cryptography** — target is X25519 + ML-KEM-768 and
-  Ed25519 + ML-DSA-65. Backend tenant envelopes are X-Wing (`HPK2`); the
-  browser is X25519 (`HPK1`, development only) and tokens are RS256.
+  Ed25519 + ML-DSA-65. Tenant envelopes are X-Wing (`HPK2`) on the backend
+  and in the browser; development still accepts X25519 (`HPK1`), and tokens
+  are RS256.
 
 ## Contributing
 

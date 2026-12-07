@@ -16,7 +16,7 @@ export interface InitResult {
   /** False while the envelope module cannot load on this device, so it has
    *  no HPKE key yet; the drive works without one. */
   hpkeKeyAvailable: boolean;
-  /** Raw X25519 public key (base64); null without an HPKE key. */
+  /** Raw X-Wing (`HPK2`) public key (base64); null without an HPKE key. */
   hpkePublicKeyB64: string | null;
   /** Fingerprint of the device public key; null without an HPKE key. */
   fingerprint: string | null;

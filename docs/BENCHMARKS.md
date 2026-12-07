@@ -3,8 +3,8 @@
 What QuackXide measures, how, and the recorded numbers. ADR 0001 requires
 benchmarks to track the cost of the hybrid post-quantum suites; this file
 holds the hybrid `HPK2` suite's numbers next to the classical `HPK1`
-baseline, both from one run, and the `HPK1` wasm build sealing in the
-browser ("Browser envelope seal" below).
+baseline, both from one run, and the wasm build sealing in the browser
+("Browser envelope seal" below; its recorded run is `HPK1`'s).
 
 ## Running
 
@@ -230,8 +230,8 @@ fresh crypto worker, so it includes the wasm module's cold start. The body
 crosses loopback, so the steward's uplink, which a real upload waits on, is
 not part of the measure.
 
-Whatever the machine, the sealed object is 66 969 030 bytes, 52 more than
-the file, and a file of 350 000 rows (67 691 400 bytes) is refused before
+Whatever the machine, the sealed object is 66 970 118 bytes, 1140 more
+than the file, and a file of 350 000 rows (67 691 400 bytes) is refused before
 anything is read, sealed or sent.
 
 The footer reader is a worker chunk of its own: 15 620 bytes minified,
@@ -352,7 +352,7 @@ The `wasm-seal` job of the `bench` workflow runs the same script on pull
 requests that touch the module, the script or the backend, and on demand,
 and writes the report to the job summary. Like the native benchmarks it
 reports only and never fails on the numbers; it fails only if a seal fails
-or an envelope is not 52 bytes longer than its plaintext.
+or an envelope is not 1140 bytes longer than its plaintext.
 
 ### Method
 
@@ -360,7 +360,7 @@ or an envelope is not 52 bytes longer than its plaintext.
   (`frontend/src/lib/crypto/sealBench.worker.ts`), so each starts from a new
   module instance. That worker runs `envelope.ts` as the crypto worker does,
   without its keys, vault or protocol, and seals to a throwaway key under a
-  `steward-upload-v1` `info` string.
+  `steward-upload-v2` `info` string.
 * **Seal time** is `sealToTenant` from call to resolved promise: copying the
   plaintext into wasm memory, the seal, framing, and copying the envelope
   out. The payload is fetched before timing starts. 30 seals at 1 MiB, 5 at
@@ -424,22 +424,22 @@ Agreed with the maintainer (2026-11-23). On the machine above, in Chromium:
 * a 100 MiB payload seals in under 3 s (now 1.99 s);
 * the module's peak stays at most 3.1 times the payload at 100 MiB and above;
 * the seal module (`envelope_bg.wasm`) stays under 80 KiB
-  brotli-compressed (now 68.5 KiB), with the hybrid suite (#187) linked and
-  room for the browser's `HPK2` seal (#186). Proposed on #239 (2026-11-28),
+  brotli-compressed (now 69.0 KiB), with the hybrid suite (#187) linked and
+  the browser on `HPK2` (#186). Proposed on #239 (2026-11-28),
   awaiting the maintainer.
 
 Agreed with the maintainer on #239 (2026-11-27):
 
 * the enclave-check module (`enclave_check_bg.wasm`), which only
-  researchers load, stays under 256 KiB brotli-compressed (now 208.1 KiB);
+  researchers load, stays under 256 KiB brotli-compressed (now 208.4 KiB);
   if it grows past that, a jsonwebtoken provider that only verifies RS256 is
   the first thing to try.
 
 The module sizes are from
-[run 46224586500](https://github.com/Code-Pause-Inc/QuackXide/actions/runs/46224586500)
-of #325's `browser-timings` job, on a GitHub-hosted `ubuntu-latest` runner:
-the seal module is 171 012 bytes (70 123 brotli-compressed) and the
-enclave-check module 781 694 bytes (213 129).
+[run 46818300443](https://github.com/Code-Pause-Inc/QuackXide/actions/runs/46818300443)
+of #340's `browser-timings` job, on a GitHub-hosted `ubuntu-latest` runner:
+the seal module is 172 239 bytes (70 657 brotli-compressed) and the
+enclave-check module 782 625 bytes (213 414).
 
 The regression threshold is the one above. Since these runs are
 not criterion runs, base and head are compared by running the script on
