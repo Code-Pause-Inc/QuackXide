@@ -37,7 +37,7 @@ use platform_core::{
     ZkMode,
 };
 use platform_crypto::{EnvelopeSuite, SuitePolicy, TenantKeypair, TenantPublicKey};
-use platform_enclave::{AttestationProvider, DevAttestation};
+use platform_enclave::{AttestationProvider, DevAttestation, fresh_nonce};
 use platform_storage::{
     ObjectStoreVault, ObjectVersion, StorageError, StorageUsage, TenantPaths, VaultEntry,
     VaultPath, VaultStore, VersionedObject,
@@ -1191,7 +1191,7 @@ pub async fn attestation_bundle(app: &Router) -> AttestationBundle {
     let (status, body) = call(
         app,
         "GET",
-        &format!("/api/v1/attestation?nonce={}", B64URL.encode([5u8; 32])),
+        &format!("/api/v1/attestation?nonce={}", B64URL.encode(fresh_nonce())),
         "",
         None,
     )
@@ -1224,14 +1224,14 @@ impl Sealer {
         }
     }
 
-    /// `sql` sealed under `grant_id` with a request nonce of 32 `nonce`
-    /// bytes, naming the enrolled key as the recipient.
-    pub fn body(&self, grant_id: &str, nonce: u8, sql: &str) -> String {
+    /// `sql` sealed under `grant_id` with request nonce `nonce`, naming the
+    /// enrolled key as the recipient.
+    pub fn body(&self, grant_id: &str, nonce: &[u8; 32], sql: &str) -> String {
         let plaintext = SealedQueryPlaintext {
             steward_tenant: self.steward.to_string(),
             connector: "health".to_owned(),
             sql: Zeroizing::new(sql.to_owned()),
-            request_nonce: B64URL.encode([nonce; 32]),
+            request_nonce: B64URL.encode(nonce),
             recipient_key: KeyWire::from_public_key(&self.keypair.public_key()),
         };
         let request_key = self
@@ -1261,7 +1261,7 @@ impl Sealer {
         &self,
         response: &serde_json::Value,
         grant_id: &str,
-        nonce: u8,
+        nonce: &[u8; 32],
         sql: &str,
     ) -> Option<serde_json::Value> {
         self.open_with(&self.keypair, response, grant_id, nonce, sql)
@@ -1275,7 +1275,7 @@ impl Sealer {
         keypair: &TenantKeypair,
         response: &serde_json::Value,
         grant_id: &str,
-        nonce: u8,
+        nonce: &[u8; 32],
         sql: &str,
     ) -> Option<serde_json::Value> {
         let response: SealedQueryResponse = serde_json::from_value(response.clone()).ok()?;
@@ -1285,7 +1285,7 @@ impl Sealer {
         let frame = B64URL.decode(&response.sealed_result).ok()?;
         let binding = ResultBinding {
             grant_id,
-            request_nonce: &[nonce; 32],
+            request_nonce: nonce,
             sql,
             schema_version: None,
         };

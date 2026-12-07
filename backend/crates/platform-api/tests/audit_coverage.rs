@@ -26,7 +26,7 @@ use platform_enclave::simulated_token::{
     SIMULATED_IMAGE_DIGEST, SimulatedClaims, SimulatedTokenProvider, TokenSigner,
 };
 use platform_enclave::token::ReleasePolicy;
-use platform_enclave::{AttestationProvider, DevAttestation};
+use platform_enclave::{AttestationProvider, DevAttestation, fresh_nonce};
 use platform_storage::{ObjectStoreVault, TenantPaths, VaultStore};
 use platform_telemetry::capture::AuditCapture;
 use platform_tenancy::{BudgetLedger, InMemoryBudgetLedger, InMemoryTenantRegistry};
@@ -1479,7 +1479,7 @@ async fn sealed_research_query_refusals_are_audited() {
     let rtoken = token_for(researcher);
     let with = |field: &str, value: serde_json::Value| {
         let mut body: serde_json::Value =
-            serde_json::from_str(&sealer.body(grant_id, 1, sql)).unwrap();
+            serde_json::from_str(&sealer.body(grant_id, &fresh_nonce(), sql)).unwrap();
         body[field] = value;
         body.to_string()
     };
@@ -1501,11 +1501,12 @@ async fn sealed_research_query_refusals_are_audited() {
         );
     }
 
+    let used = fresh_nonce();
     let (status, _) = post(
         &app,
         "/api/v1/research/query",
         &rtoken,
-        &sealer.body(grant_id, 2, sql),
+        &sealer.body(grant_id, &used, sql),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1513,7 +1514,7 @@ async fn sealed_research_query_refusals_are_audited() {
         &app,
         "/api/v1/research/query",
         &rtoken,
-        &sealer.body(grant_id, 2, sql),
+        &sealer.body(grant_id, &used, sql),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -1527,7 +1528,7 @@ async fn sealed_research_query_refusals_are_audited() {
         ),
     );
 
-    let body = sealer.body(grant_id, 3, sql);
+    let body = sealer.body(grant_id, &fresh_nonce(), sql);
     let (status, _) = post(&app, "/api/v1/research/query", &rtoken, &body).await;
     assert_eq!(status, StatusCode::OK);
     let metered = count_kind(&capture, "engine.query");

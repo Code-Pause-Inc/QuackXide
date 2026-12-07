@@ -29,6 +29,7 @@ use platform_api::research::{ResearchService, ResearchStores};
 use platform_api::{AppState, build_app};
 use platform_core::{ConnectorSlug, TenantId, ZkMode};
 use platform_crypto::TenantKeypair;
+use platform_enclave::fresh_nonce;
 use quackxide_engine::{EngineSettings, QueryLimits};
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -96,6 +97,7 @@ async fn query_literals_and_cell_values_never_reach_logs_or_responses() {
 
     // A sealed query releasing the sentinel cohort (k = 5 rows).
     let sealer = Sealer::new(&app, SECRET, researcher, steward).await;
+    let nonce = fresh_nonce();
     let grant_id = grant["grant_id"].as_str().expect("grant id");
     let sealed_sql = format!(
         "SELECT label, COUNT(*) AS n FROM {CONNECTOR} \
@@ -106,7 +108,7 @@ async fn query_literals_and_cell_values_never_reach_logs_or_responses() {
         "POST",
         "/api/v1/research/query",
         &[bearer(&token), json_header()],
-        sealer.body(grant_id, 1, &sealed_sql).into_bytes(),
+        sealer.body(grant_id, &nonce, &sealed_sql).into_bytes(),
     )
     .await;
     let sealed_value: serde_json::Value =
@@ -114,7 +116,7 @@ async fn query_literals_and_cell_values_never_reach_logs_or_responses() {
     let sealed_body = String::from_utf8_lossy(&sealed_body).into_owned();
     assert_eq!(status, StatusCode::OK, "{sealed_body}");
     let opened = sealer
-        .open(&sealed_value, grant_id, 1, &sealed_sql)
+        .open(&sealed_value, grant_id, &nonce, &sealed_sql)
         .expect("opens");
     assert_eq!(
         opened["rows"],

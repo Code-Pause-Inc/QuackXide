@@ -16,6 +16,7 @@ use platform_api::checker;
 use platform_api::key_release::sim_attestation_router;
 use platform_core::TenantId;
 use platform_crypto::{EnvelopeSuite, TenantKeypair};
+use platform_enclave::fresh_nonce;
 use platform_enclave::simulated_token::TokenSigner;
 use tokio::net::TcpListener;
 
@@ -233,11 +234,12 @@ async fn sealed_result(d: &Deployment) -> (String, String, Vec<String>) {
     assert_eq!(status, StatusCode::OK, "grant: {grant}");
     let grant_id = grant["grant_id"].as_str().expect("grant id").to_owned();
     let sealer = common::Sealer::new(&d.app, SECRET, researcher, d.steward).await;
+    let nonce = fresh_nonce();
     let (status, response) = post(
         &d.app,
         "/api/v1/research/query",
         &common::token_for(SECRET, researcher),
-        &sealer.body(&grant_id, 1, OPEN_SQL),
+        &sealer.body(&grant_id, &nonce, OPEN_SQL),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{response}");
@@ -254,7 +256,7 @@ async fn sealed_result(d: &Deployment) -> (String, String, Vec<String>) {
         "--grant",
         &grant_id,
         "--nonce",
-        &B64URL.encode([1u8; 32]),
+        &B64URL.encode(nonce),
         "--sql",
         OPEN_SQL,
     ]);
@@ -293,16 +295,13 @@ async fn open_result_refuses_each_tampering() {
         *frame.last_mut().expect("byte") ^= 1;
         v["sealed_result"] = serde_json::json!(B64URL.encode(frame));
     });
-    let other_nonce: Vec<String> = flags
+    let mut other_nonce = flags.clone();
+    let at = other_nonce
         .iter()
-        .map(|f| {
-            if *f == B64URL.encode([1u8; 32]) {
-                B64URL.encode([2u8; 32])
-            } else {
-                f.clone()
-            }
-        })
-        .collect();
+        .position(|f| f == "--nonce")
+        .expect("--nonce flag")
+        + 1;
+    other_nonce[at] = B64URL.encode(fresh_nonce());
     let other_key = B64URL.encode(
         TenantKeypair::generate(EnvelopeSuite::Hpk2)
             .to_private_key_bytes()
