@@ -994,7 +994,7 @@ mod tests {
         let public = recipient.public_key();
         let verified = check_recipient(researcher, &public, Some(&public))
             .unwrap_or_else(|_| panic!("enrolled"));
-        let nonce = [9u8; 32];
+        let nonce = platform_enclave::fresh_nonce();
         let body = serde_json::to_vec(&payload()).expect("json");
         let response = seal_and_sign(&identity, &verified, &binding(&nonce, SQL), &body)
             .unwrap_or_else(|_| panic!("seal"));
@@ -1185,7 +1185,7 @@ mod tests {
     fn a_result_replayed_against_another_request_is_refused() {
         let s = sealed(EnvelopeSuite::Hpk2);
         let keys = s.identity.verifying_keys();
-        let other_nonce = [10u8; 32];
+        let other_nonce = platform_enclave::fresh_nonce();
         let other_sql = "SELECT COUNT(*) AS n FROM health";
         let requests = [
             // Another request nonce: the replay ADR 0010 binds against.
@@ -1226,7 +1226,7 @@ mod tests {
     #[test]
     fn the_result_info_carries_the_role_label_and_researcher() {
         let researcher = TenantId::generate();
-        let nonce = [9u8; 32];
+        let nonce = platform_enclave::fresh_nonce();
         let b = binding(&nonce, SQL);
         let query = platform_crypto::info::research_query_binding("grant-1", &nonce, SQL, None)
             .expect("binding");
@@ -1249,7 +1249,7 @@ mod tests {
 
     #[test]
     fn debug_does_not_print_the_bound_sql_or_the_recipient_key() {
-        let nonce = [9u8; 32];
+        let nonce = platform_enclave::fresh_nonce();
         let printed = format!("{:?}", binding(&nonce, "SELECT secret_column FROM t"));
         assert!(!printed.contains("secret_column"), "{printed}");
         let s = sealed(EnvelopeSuite::Hpk2);
