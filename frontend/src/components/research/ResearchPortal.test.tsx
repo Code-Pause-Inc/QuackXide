@@ -853,6 +853,29 @@ describe("ResearchPortal key setup and sealed queries", () => {
     expect(worker.setupKeys).not.toHaveBeenCalled();
   });
 
+  it("sets up the key when a later reload first finds a grant, and only once", async () => {
+    api.grants.mockResolvedValue([issuedGrant]);
+    api.requestAccess.mockResolvedValue(request("r-new", openListing, ME, "pending"));
+    const user = await openPortal();
+    await screen.findByText(/None yet/);
+    expect(worker.setupKeys).not.toHaveBeenCalled();
+
+    // A steward approved meanwhile: the reload after the next action finds the grant.
+    api.grants.mockResolvedValue([myGrant, issuedGrant]);
+    const requestAccess = async () => {
+      await user.click(catalogItem("Survey responses").getByRole("button", { name: "Request access" }));
+      await user.click(screen.getByRole("button", { name: "Submit request" }));
+    };
+    await requestAccess();
+    expect(await authorizedItem("Claims aggregates").findByRole("button", { name: "Run query" })).toBeInTheDocument();
+    expect(worker.setupKeys).toHaveBeenCalledTimes(1);
+
+    // Later reloads keep the key rather than setting it up again.
+    await requestAccess();
+    await waitFor(() => expect(api.requestAccess).toHaveBeenCalledTimes(2));
+    expect(worker.setupKeys).toHaveBeenCalledTimes(1);
+  });
+
   it("briefs a researcher with the key's fingerprint before the first query on this browser", async () => {
     localStorage.clear();
     const user = await openPortal();

@@ -143,6 +143,8 @@ export default function ResearchPortal() {
    *  opens results, started on first use. */
   const workerRef = useRef<DriveWorkerClient | null>(null);
   const [keys, setKeys] = useState<ResearchKeyState>({ phase: "idle" });
+  /** Whether key setup has started since the portal last connected. */
+  const keySetupStarted = useRef(false);
   const [plainQuery, setPlainQuery] = useState(false);
 
   useEffect(() => () => workerRef.current?.terminate(), []);
@@ -164,6 +166,7 @@ export default function ResearchPortal() {
   /** Create and enroll this browser's key for the signed-in researcher if it
    *  has none, in the crypto worker, as the drive does. */
   const setUpKeys = async () => {
+    keySetupStarted.current = true;
     setKeys({ phase: "loading" });
     try {
       await worker().setSession(token);
@@ -172,6 +175,17 @@ export default function ResearchPortal() {
       setKeys(researchKeyState(info, acknowledged));
     } catch (err) {
       setKeys({ phase: "failed", error: errorMessage(err, "key setup failed") });
+    }
+  };
+
+  /** A researcher with access sets up a key before the first query: on
+   *  connecting, or when a later reload first finds their grant (once a
+   *  steward approves their request, say). */
+  const setUpKeysOnFirstGrant = (loaded: PortalData) => {
+    if (keySetupStarted.current) return;
+    const researcher = tenantFromJwt(token);
+    if (loaded.grants.some((g) => g.researcher_tenant === researcher && !g.revoked)) {
+      void setUpKeys();
     }
   };
 
@@ -218,21 +232,18 @@ export default function ResearchPortal() {
       datasetsError: stored.error,
     };
     setData(next);
+    setUpKeysOnFirstGrant(next);
     return next;
   };
 
   const connect = async () => {
     setError(null);
     setLoading(true);
+    // Each connection sets up keys afresh, for whoever the token names.
+    keySetupStarted.current = false;
+    setKeys({ phase: "idle" });
     try {
-      const loaded = await refresh();
-      // A researcher with access sets up a key before the first query.
-      const researcher = tenantFromJwt(token);
-      if (loaded.grants.some((g) => g.researcher_tenant === researcher && !g.revoked)) {
-        void setUpKeys();
-      } else {
-        setKeys({ phase: "idle" });
-      }
+      await refresh();
     } catch (err) {
       setError(errorMessage(err, "failed to load the portal"));
       setData(null);
