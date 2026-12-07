@@ -4,7 +4,7 @@ import { decodeSessionClaims, parseWorkerRequest } from "./protocol";
 describe("parseWorkerRequest", () => {
   it("accepts every well-formed request", () => {
     const file = new File(["x"], "a.txt");
-    expect(parseWorkerRequest({ id: 1, op: "init" })).toEqual({ id: 1, op: "init" });
+    expect(parseWorkerRequest({ id: 1, op: "setupKeys" })).toEqual({ id: 1, op: "setupKeys" });
     expect(parseWorkerRequest({ id: 2, op: "list" })).toEqual({ id: 2, op: "list" });
     expect(parseWorkerRequest({ id: 3, op: "upload", file })).toEqual({ id: 3, op: "upload", file });
     expect(parseWorkerRequest({ id: 4, op: "download", objectId: "o" })).toEqual({
@@ -89,6 +89,29 @@ describe("parseWorkerRequest: research queries", () => {
     ["SQL over 65,536 UTF-8 bytes", { sql: "é".repeat(32_769) }],
   ])("rejects %s", (_name, override) => {
     expect(parseWorkerRequest({ ...query, ...override })).toBeNull();
+  });
+});
+
+describe("parseWorkerRequest: opening research results", () => {
+  const resultId = "fad986e9-b0b7-4108-854a-4c8b415eefe3";
+
+  it("accepts a result handle, keeping only it", () => {
+    expect(parseWorkerRequest({ id: 3, op: "openResearchResult", resultId, sealed_result: "x" })).toEqual({
+      id: 3,
+      op: "openResearchResult",
+      resultId,
+    });
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["not a string", 7],
+    ["empty", ""],
+    ["not a v4 UUID", "fad986e9-b0b7-1108-854a-4c8b415eefe3"],
+    ["upper case", resultId.toUpperCase()],
+    ["with a suffix", `${resultId}x`],
+  ])("refuses a handle that is %s", (_, handle) => {
+    expect(parseWorkerRequest({ id: 3, op: "openResearchResult", resultId: handle })).toBeNull();
   });
 });
 

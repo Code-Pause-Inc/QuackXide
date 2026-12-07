@@ -11,7 +11,8 @@ import type {
   GrantView,
   ListingView,
 } from "../../lib/research/client";
-import ResearchPortal from "./ResearchPortal";
+import type { KeySetupResult } from "../../lib/crypto/protocol";
+import ResearchPortal, { researchKeyState } from "./ResearchPortal";
 
 const api = vi.hoisted(() => ({
   constructed: vi.fn(),
@@ -29,12 +30,16 @@ const api = vi.hoisted(() => ({
   revokeGrant: vi.fn(),
   datasets: vi.fn(),
   deleteDataset: vi.fn(),
+  researchQuery: vi.fn(),
 }));
 
 const worker = vi.hoisted(() => ({
   constructed: vi.fn(),
   setSession: vi.fn(async () => null),
   uploadDataset: vi.fn(),
+  setupKeys: vi.fn(),
+  researchQuery: vi.fn(),
+  openResearchResult: vi.fn(),
   terminate: vi.fn(),
 }));
 
@@ -45,6 +50,9 @@ vi.mock("../../lib/crypto/workerClient", () => ({
     }
     setSession = worker.setSession;
     uploadDataset = worker.uploadDataset;
+    setupKeys = worker.setupKeys;
+    researchQuery = worker.researchQuery;
+    openResearchResult = worker.openResearchResult;
     terminate = worker.terminate;
   },
 }));
@@ -73,6 +81,7 @@ vi.mock("../../lib/research/client", async (importOriginal) => ({
     revokeGrant = api.revokeGrant;
     datasets = api.datasets;
     deleteDataset = api.deleteDataset;
+    researchQuery = api.researchQuery;
   },
 }));
 
@@ -229,7 +238,21 @@ const withQuickbooks: DatasetListingView = {
   ],
 };
 
+const IDENTITY = JSON.stringify(["https://issuer.test", "me", ME]);
+const KEY_INFO: KeySetupResult = {
+  created: false,
+  tenantId: ME,
+  hpkeKeyAvailable: true,
+  hpkePublicKeyB64: "AAAA",
+  fingerprint: "ab12-cd34-ef56-7890",
+  identityKey: IDENTITY,
+  enrollment: "enrolled",
+};
+
 function seed() {
+  // A researcher who already set up a key and read the briefing here.
+  localStorage.setItem(`research-key-acknowledged:${IDENTITY}`, "1");
+  worker.setupKeys.mockResolvedValue(KEY_INFO);
   api.datasets.mockResolvedValue(storedDatasets);
   api.catalog.mockResolvedValue(leakyCatalog);
   api.connectors.mockResolvedValue([quickbooks]);
@@ -783,5 +806,150 @@ describe("ResearchPortal", () => {
     expect(screen.queryByRole("textbox", { name: "Column 1 name" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add column" })).toBeEnabled();
     expect(screen.queryByText(/failed to load connector columns/)).not.toBeInTheDocument();
+  });
+});
+
+describe("ResearchPortal key setup and sealed queries", () => {
+  const VIEW = {
+    rows: [{ condition: "flu", n: 23 }],
+    row_count: 1,
+    suppressed_rows: 2,
+    min_cohort: 11,
+    budget_remaining: 37,
+    tee_platform: "simulated",
+  };
+  const RESULT_ID = "fad986e9-b0b7-4108-854a-4c8b415eefe3";
+
+  beforeEach(() => {
+    seed();
+    worker.setupKeys.mockClear();
+    worker.setSession.mockClear();
+    worker.researchQuery.mockReset();
+    worker.openResearchResult.mockReset();
+    api.researchQuery.mockReset();
+  });
+
+  it("maps a key setup to the state the portal shows", () => {
+    expect(researchKeyState(KEY_INFO, true)).toEqual({ phase: "ready" });
+    expect(researchKeyState(KEY_INFO, false)).toEqual({ phase: "gate", info: KEY_INFO });
+    expect(researchKeyState({ ...KEY_INFO, enrollment: "refused" }, true)).toMatchObject({ phase: "refused" });
+    expect(researchKeyState({ ...KEY_INFO, hpkeKeyAvailable: false, enrollment: "unavailable" }, true)).toEqual({
+      phase: "unsupported",
+    });
+    expect(researchKeyState({ ...KEY_INFO, enrollment: "failed" }, true)).toMatchObject({ phase: "failed" });
+  });
+
+  it("sets up the researcher's key in the crypto worker under the portal's token", async () => {
+    await openPortal();
+    await waitFor(() => expect(worker.setupKeys).toHaveBeenCalledTimes(1));
+    expect(worker.setSession).toHaveBeenCalledWith(TOKEN);
+    expect(await authorizedItem("Claims aggregates").findByRole("button", { name: "Run query" })).toBeInTheDocument();
+  });
+
+  it("sets up no key when the portal has no authorized dataset", async () => {
+    api.grants.mockResolvedValue([issuedGrant]);
+    await openPortal();
+    await screen.findByText(/None yet/);
+    expect(worker.setupKeys).not.toHaveBeenCalled();
+  });
+
+  it("briefs a researcher with the key's fingerprint before the first query on this browser", async () => {
+    localStorage.clear();
+    const user = await openPortal();
+    expect(await screen.findByText("Query results open only on this device")).toBeInTheDocument();
+    expect(screen.getByText(KEY_INFO.fingerprint!)).toBeInTheDocument();
+    expect(screen.getByText(/If you lose this device/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Run query" })).not.toBeInTheDocument();
+    const proceed = screen.getByRole("button", { name: "Continue to my datasets" });
+    expect(proceed).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: /results open only with the key/ }));
+    await user.click(proceed);
+    expect(await screen.findByRole("button", { name: "Run query" })).toBeInTheDocument();
+    expect(localStorage.getItem(`research-key-acknowledged:${IDENTITY}`)).toBe("1");
+  });
+
+  it("refuses a second device, with no query box", async () => {
+    worker.setupKeys.mockResolvedValue({ ...KEY_INFO, enrollment: "refused" });
+    await openPortal();
+    expect(await screen.findByText(/keys are on another device/i)).toBeInTheDocument();
+    expect(screen.getByText(/run your queries from the original device/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Run query" })).not.toBeInTheDocument();
+  });
+
+  it("refuses a browser that cannot hold a hybrid key, and sends nothing", async () => {
+    worker.setupKeys.mockResolvedValue({
+      ...KEY_INFO,
+      hpkeKeyAvailable: false,
+      hpkePublicKeyB64: null,
+      fingerprint: null,
+      enrollment: "unavailable",
+    });
+    await openPortal();
+    expect(await screen.findByText(/cannot run the encryption module/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Run query" })).not.toBeInTheDocument();
+    expect(worker.researchQuery).not.toHaveBeenCalled();
+    expect(api.researchQuery).not.toHaveBeenCalled();
+  });
+
+  it("retries a key setup that failed", async () => {
+    worker.setupKeys.mockRejectedValueOnce(new Error("no session token"));
+    const user = await openPortal();
+    expect(await screen.findByText(/Your key could not be set up: no session token/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Run query" })).toBeInTheDocument();
+    expect(worker.setupKeys).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs a query sealed and renders the result only once the worker opened it", async () => {
+    worker.researchQuery.mockResolvedValue({ sealed: { resultId: RESULT_ID } });
+    worker.openResearchResult.mockResolvedValue({ result: VIEW });
+    const user = await openPortal();
+    const item = authorizedItem("Claims aggregates");
+    await user.click(await item.findByRole("button", { name: "Run query" }));
+    expect(await item.findByRole("cell", { name: "flu" })).toBeInTheDocument();
+    expect(item.getByText(/opened in this browser/)).toBeInTheDocument();
+    expect(worker.researchQuery).toHaveBeenCalledWith({
+      grantId: "g-mine",
+      steward: STEWARD,
+      connector: "claims",
+      sql: expect.stringContaining("claims"),
+    });
+    expect(worker.openResearchResult).toHaveBeenCalledWith(RESULT_ID);
+    expect(api.researchQuery).not.toHaveBeenCalled();
+  });
+
+  it("shows nothing of a result the worker discarded", async () => {
+    worker.researchQuery.mockResolvedValue({ sealed: { resultId: RESULT_ID } });
+    worker.openResearchResult.mockResolvedValue({
+      discarded: { step: "signature", message: "the sealed result's signature does not match" },
+    });
+    const user = await openPortal();
+    const item = authorizedItem("Claims aggregates");
+    await user.click(await item.findByRole("button", { name: "Run query" }));
+    expect(await item.findByText(/The result was discarded unopened/)).toBeInTheDocument();
+    expect(item.queryByRole("table", { name: "Query result" })).not.toBeInTheDocument();
+  });
+
+  it("shows the API's refusal of a sealed query by its code", async () => {
+    worker.researchQuery.mockResolvedValue({
+      refused: { status: 429, code: "budget_exhausted", reason: null, message: "exhausted" },
+      maybeCharged: false,
+    });
+    const user = await openPortal();
+    const item = authorizedItem("Claims aggregates");
+    await user.click(await item.findByRole("button", { name: "Run query" }));
+    expect(await item.findByText(/query allowance is used up/)).toBeInTheDocument();
+    expect(worker.openResearchResult).not.toHaveBeenCalled();
+  });
+
+  it("sends the plain query only when a development build is asked to", async () => {
+    api.researchQuery.mockResolvedValue(VIEW);
+    const user = await openPortal();
+    await user.click(await screen.findByRole("checkbox", { name: /Send queries in the clear/ }));
+    const item = authorizedItem("Claims aggregates");
+    await user.click(await item.findByRole("button", { name: "Run query" }));
+    expect(await item.findByText(/Unsealed result \(development build\)/)).toBeInTheDocument();
+    expect(api.researchQuery).toHaveBeenCalledWith(STEWARD, "claims", expect.any(String));
+    expect(worker.researchQuery).not.toHaveBeenCalled();
   });
 });

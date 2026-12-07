@@ -214,10 +214,33 @@ export class ApiRefusal extends Error {
     readonly code: string | null,
     readonly reason: string | null,
     message: string,
+    /** True when this refusal answered the resend of a sealed query whose
+     *  first answer was lost, so the first send may have been charged. */
+    readonly maybeCharged = false,
   ) {
     super(message);
     this.name = "ApiRefusal";
   }
+}
+
+/** A sealed result the crypto worker received but discarded: it failed a
+ *  check against the request (ADR 0010), at `step`, so nothing of it is
+ *  shown. The query ran, so it was charged. */
+export class ResultDiscarded extends Error {
+  constructor(
+    readonly step: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ResultDiscarded";
+  }
+}
+
+/** A result to show, and whether the crypto worker opened it from a sealed
+ *  response. A release build shows only sealed ones. */
+export interface ShownResult {
+  view: ResearchResultView;
+  sealed: boolean;
 }
 
 /** The refusal `response` carries. A body that is not the API's JSON (the
@@ -351,13 +374,16 @@ export class ResearchClient {
     return (await response.json()) as T;
   }
 
-  /** Runs an aggregate query over a granted dataset. The body is the plain
-   *  query, which only `dev` builds accept; a release build takes the sealed
-   *  query instead (ADR 0010, #239). A refusal throws an {@link ApiRefusal}
-   *  with the API's code, reason and fixed message. */
-  // The sealed query is the crypto worker's `researchQuery` operation
-  // (#239); this form switches to it once P56 (#222) opens sealed results.
+  /** Runs an aggregate query over a granted dataset in the clear: the plain
+   *  query, which only `dev` builds of the API accept, for the local stack.
+   *  The portal sends sealed queries through the crypto worker
+   *  (`sealedQuery.ts`); a release build of this page never sends a plain
+   *  one. A refusal throws an {@link ApiRefusal} with the API's code, reason
+   *  and fixed message. */
   async researchQuery(steward: string, connector: string, sql: string): Promise<ResearchResultView> {
+    if (import.meta.env.MODE === "release") {
+      throw new Error("a release build sends research queries only sealed to the enclave");
+    }
     const response = await fetch(this.url("/api/v1/research/query"), {
       method: "POST",
       headers: this.headers(true),

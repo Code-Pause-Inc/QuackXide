@@ -2,7 +2,8 @@
 // run in the crypto worker. The enclave is verified (or the verified one
 // reused) before anything about the query leaves the worker; the query is
 // then sealed to its HPK2 request key under a fresh request nonce and sent.
-// Opening the sealed result is P56 (#222); this returns it as received.
+// This returns the sealed result as received; researchResult.ts checks it
+// against the request and opens it.
 //
 // Imported only by worker-side code.
 
@@ -109,7 +110,7 @@ export async function sendSealedQuery(
   // A stored `HPK1` key reads as no key, as for an upload: the result must
   // never be sealed to a classical key.
   if (!hpke || !isHybridKey(hpke)) {
-    throw new Error("this browser has no data key yet; open the Drive tab once to create and enroll it");
+    throw new Error("this browser has no data key yet; set up your key in the research portal first");
   }
   const { token, claims } = session;
   const recipient = { suite: "HPK2", publicKeyRaw: hpke.publicKeyRaw };

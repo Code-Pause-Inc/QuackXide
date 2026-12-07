@@ -2,10 +2,10 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { brand } from "../config/brand";
-import type { InitResult } from "../lib/crypto/protocol";
+import type { KeySetupResult } from "../lib/crypto/protocol";
 import KeySetupGate from "./KeySetupGate";
 
-const info: InitResult = {
+const info: KeySetupResult = {
   created: true,
   tenantId: "6f2c8a2e-1111-4222-8333-444455556666",
   hpkeKeyAvailable: true,
@@ -57,5 +57,26 @@ describe("KeySetupGate", () => {
     );
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.queryByRole("checkbox")).toBeNull();
+  });
+
+  it("briefs a researcher on results and device loss before the first query", async () => {
+    const user = userEvent.setup();
+    const onAcknowledge = vi.fn();
+    render(<KeySetupGate info={info} onAcknowledge={onAcknowledge} purpose="research" />);
+    expect(screen.getByText("Query results open only on this device")).toBeInTheDocument();
+    expect(screen.getByText(info.fingerprint!)).toBeInTheDocument();
+    expect(screen.getByText(/not a result still on its way/)).toBeInTheDocument();
+    expect(screen.queryByText(/encrypted drive/i)).not.toBeInTheDocument();
+    const proceed = screen.getByRole("button", { name: "Continue to my datasets" });
+    expect(proceed).toBeDisabled();
+    await user.click(screen.getByRole("checkbox"));
+    await user.click(proceed);
+    expect(onAcknowledge).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a researcher's second device, pointing to the original one", () => {
+    render(<KeySetupGate info={{ ...info, enrollment: "refused" }} onAcknowledge={vi.fn()} purpose="research" />);
+    expect(screen.getByRole("alert")).toHaveTextContent("run your queries from the original device");
+    expect(screen.queryByRole("button")).toBeNull();
   });
 });

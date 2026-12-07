@@ -8,7 +8,9 @@ import {
   isRowCap,
   type DeclaredColumn,
 } from "../datasets/schema";
-import type { ResearchQueryFields } from "./researchQuery";
+import type { ResearchResultView } from "../research/client";
+import type { QueryRefusal, ResearchQueryFields } from "./researchQuery";
+import type { ResultRefusalStep } from "./researchResult";
 
 /** A tenant id as the API spells it; an `info` string binds this spelling. */
 export const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -18,7 +20,7 @@ const MAX_GRANT_ID_CHARS = 128;
 /** ADR 0010's sealed plaintext limit; the SQL alone can't be longer. */
 const MAX_SQL_BYTES = 64 * 1024;
 
-export interface InitResult {
+export interface KeySetupResult {
   /** True when device keys were generated for the first time in this call. */
   created: boolean;
   tenantId: string;
@@ -63,6 +65,23 @@ export interface DatasetUploadFields {
   maxBytes: number;
 }
 
+/** What the page learns of a sent research query: a handle to its sealed
+ *  result, which stays in the worker with the request it answers until
+ *  `openResearchResult` opens it, or the API's refusal. `maybeCharged` is
+ *  true when the refusal answered a resend after a lost answer. */
+export type ResearchQueryAnswer =
+  | { sealed: { resultId: string } }
+  | { refused: QueryRefusal; maybeCharged: boolean };
+
+/** An opened research result, or why the worker discarded it unopened (or
+ *  its plaintext unread). The page renders only `result`. */
+export type OpenedResearchResult =
+  | { result: ResearchResultView }
+  | { discarded: { step: ResultRefusalStep; message: string } };
+
+/** A result handle: the worker's own `crypto.randomUUID()`. */
+const RESULT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
 /** What the UI may learn about the verified enclave; never its keys. */
 export interface EnclaveStatus {
   keyId: string;
@@ -70,7 +89,7 @@ export interface EnclaveStatus {
 }
 
 export type WorkerRequest =
-  | { id: number; op: "init" }
+  | { id: number; op: "setupKeys" }
   | { id: number; op: "upload"; file: File }
   | { id: number; op: "list" }
   | { id: number; op: "download"; objectId: string }
@@ -83,7 +102,9 @@ export type WorkerRequest =
   | { id: number; op: "session"; token: string }
   | ({ id: number; op: "uploadDataset" } & DatasetUploadFields)
   /** Seal a research query to the verified enclave and send it. */
-  | ({ id: number; op: "researchQuery" } & ResearchQueryFields);
+  | ({ id: number; op: "researchQuery" } & ResearchQueryFields)
+  /** Check and open the sealed result a `researchQuery` answer names. */
+  | { id: number; op: "openResearchResult"; resultId: string };
 
 function parseDatasetUpload(req: Record<string, unknown>): DatasetUploadFields | null {
   const { file, dataset, schema, rowCap, currentVersion, maxBytes } = req;
@@ -142,7 +163,11 @@ export function parseWorkerRequest(data: unknown): WorkerRequest | null {
       const fields = parseResearchQuery(req);
       return fields ? { id, op: "researchQuery", ...fields } : null;
     }
-    case "init":
+    case "openResearchResult":
+      return typeof req.resultId === "string" && RESULT_ID.test(req.resultId)
+        ? { id, op: "openResearchResult", resultId: req.resultId }
+        : null;
+    case "setupKeys":
     case "list":
     case "verifyEnclave":
     case "invalidateEnclave":

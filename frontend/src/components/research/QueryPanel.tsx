@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { ApiRefusal, type BudgetView, type ResearchResultView } from "../../lib/research/client";
+import { ApiRefusal, ResultDiscarded, type BudgetView, type ShownResult } from "../../lib/research/client";
 import QueryResultView from "./QueryResultView";
 import { inputCls, primaryBtnCls } from "./styles";
 
@@ -11,8 +11,16 @@ import { inputCls, primaryBtnCls } from "./styles";
  *  message whatever its cause, so missing, revoked, unknown and foreign
  *  grants cannot be told apart. */
 export function refusalMessage(err: unknown): string {
+  if (err instanceof ResultDiscarded) {
+    return `The result was discarded unopened: ${err.message}. Nothing from it is shown.`;
+  }
   if (!(err instanceof ApiRefusal)) {
-    return "The query could not be sent. Check your connection and try again.";
+    // The crypto worker's messages name what failed (no data key, the
+    // enclave not verified, a lost answer) and never carry query contents. A
+    // TypeError is fetch's own network failure.
+    return err instanceof Error && !(err instanceof TypeError) && err.message
+      ? `The query did not complete: ${err.message}.`
+      : "The query could not be sent. Check your connection and try again.";
   }
   switch (err.code) {
     case "unauthorized":
@@ -66,6 +74,12 @@ const FREE = new Set([
 ]);
 
 export function chargeLine(err: unknown): string | null {
+  // A sealed result arrived, so the query most likely ran and was charged;
+  // the allowance line shows the API's figure.
+  if (err instanceof ResultDiscarded) return "A result arrived, so this attempt was likely charged against your allowance.";
+  if (err instanceof ApiRefusal && err.maybeCharged) {
+    return "The first answer was lost and the resend was refused, so this attempt may have been charged.";
+  }
   if (!(err instanceof ApiRefusal) || !err.code) return null;
   if (CHARGED.has(err.code)) return "This attempt was charged against your allowance.";
   if (FREE.has(err.code)) return "This attempt was not charged.";
@@ -84,7 +98,9 @@ export default function QueryPanel({
   table: string;
   /** The grant's allowance as last loaded: undefined while unavailable. */
   budget: BudgetView | undefined;
-  run: (sql: string) => Promise<ResearchResultView>;
+  /** Runs the query; resolves with the result to show, which the crypto
+   *  worker opened from a sealed response unless `sealed` is false. */
+  run: (sql: string) => Promise<ShownResult>;
   /** Every run, refused or not, may spend a unit: reload the allowance.
    *  A refusal's allowance line waits for this, so it shows the figure the
    *  API reports after the run, never one inferred from the status. */
@@ -93,7 +109,7 @@ export default function QueryPanel({
   const ids = useId();
   const [sql, setSql] = useState(initialSql);
   const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<ResearchResultView | null>(null);
+  const [result, setResult] = useState<ShownResult | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [refused, setRefused] = useState(false);
 
@@ -163,7 +179,7 @@ export default function QueryPanel({
           )}
         </div>
       )}
-      {result && <QueryResultView result={result} />}
+      {result && <QueryResultView result={result.view} sealed={result.sealed} />}
     </div>
   );
 }
