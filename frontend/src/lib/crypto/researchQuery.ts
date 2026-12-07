@@ -9,19 +9,13 @@
 import { fromB64url, toB64url } from "../encoding";
 import { readRefusal } from "../research/client";
 import type { EnclaveCache, VerifiedEnclave } from "./attestation";
+import { isHybridKey } from "./devicekey";
 import type { sealResearchQuery } from "./envelope";
 import type { DeviceKeys } from "./keystore";
 import type { SessionClaims } from "./protocol";
 
 /** ADR 0010's limit on the plaintext the enclave parses. */
 export const MAX_SEALED_QUERY_PLAINTEXT_BYTES = 64 * 1024;
-/** A raw public key's length names its suite (`EnvelopeSuite::id()`), so the
- *  recipient key keeps the right suite while the device key moves from HPK1
- *  to HPK2 (P36, #186). */
-const SUITE_BY_KEY_BYTES = new Map([
-  [32, "HPK1"],
-  [1216, "HPK2"],
-]);
 const REQUEST_NONCE_BYTES = 32;
 /** Statuses that may have come after the enclave charged the query, so the
  *  same envelope is sent once more (the replay store answers it free). */
@@ -49,11 +43,13 @@ export interface QueryRefusal {
   message: string;
 }
 
-/** A sealed result with the nonce #222 needs to open it, or the API's
- *  refusal. `maybeCharged` is true when the refusal answered the resend
- *  after a lost answer, since the first send may have been charged. */
+/** A sealed result with what #222 needs to open it: the request nonce, and
+ *  the verified enclave the query was sealed to, whose signing keys the
+ *  result is checked against. Or the API's refusal: `maybeCharged` is true
+ *  when the refusal answered the resend after a lost answer, since the first
+ *  send may have been charged. */
 export type ResearchQueryOutcome =
-  | { sealed: SealedQueryResponse; requestNonce: string }
+  | { sealed: SealedQueryResponse; requestNonce: string; enclave: VerifiedEnclave }
   | { refused: QueryRefusal; maybeCharged: boolean };
 
 export interface ResearchQueryContext {
@@ -110,11 +106,13 @@ export async function sendSealedQuery(
   const session = ctx.session;
   const hpke = ctx.keys?.hpke;
   if (!session) throw new Error("not signed in");
-  if (!hpke) throw new Error("this browser has no data key");
+  // A stored `HPK1` key reads as no key, as for an upload: the result must
+  // never be sealed to a classical key.
+  if (!hpke || !isHybridKey(hpke)) {
+    throw new Error("this browser has no data key yet; open the Drive tab once to create and enroll it");
+  }
   const { token, claims } = session;
-  const suite = SUITE_BY_KEY_BYTES.get(hpke.publicKeyRaw.byteLength);
-  if (!suite) throw new Error("this browser's data key has no known suite");
-  const recipient = { suite, publicKeyRaw: hpke.publicKeyRaw };
+  const recipient = { suite: "HPK2", publicKeyRaw: hpke.publicKeyRaw };
   // The nonce has a fixed length, so the size is known before attesting.
   const size = encoder.encode(
     researchRequestPlaintext(fields, new Uint8Array(REQUEST_NONCE_BYTES), recipient),
@@ -132,7 +130,7 @@ export async function sendSealedQuery(
       grant_id: fields.grantId,
       envelope: toB64url(envelope),
     });
-    return { nonce, body };
+    return { nonce, body, enclave };
   };
   const post = (body: string) =>
     ctx.fetch(`${ctx.apiBaseUrl}/api/v1/research/query`, {
@@ -164,7 +162,9 @@ export async function sendSealedQuery(
   let { response, resent } = await send(request.body);
   if (response.status === 409) {
     const refusal = await readRefusal(response, "query failed");
-    if (refusal.code !== "reattest") {
+    // After a resend the first send may have been charged, so a fresh seal
+    // could run a second charged query: report the refusal instead.
+    if (refusal.code !== "reattest" || resent) {
       const { status, code, reason, message } = refusal;
       return { refused: { status, code, reason, message }, maybeCharged: resent };
     }
@@ -175,5 +175,11 @@ export async function sendSealedQuery(
   }
   if (!response.ok) return refused(response, resent);
   const body: unknown = await response.json().catch(() => null);
-  return { sealed: sealedResponse(body), requestNonce: toB64url(request.nonce) };
+  const sealed = sealedResponse(body);
+  // The result must come from the key set the query was sealed to; any other
+  // would be verified against the wrong signing keys.
+  if (sealed.key_id !== request.enclave.keyId) {
+    throw new Error("the sealed result names another enclave key set than the query was sealed to");
+  }
+  return { sealed, requestNonce: toB64url(request.nonce), enclave: request.enclave };
 }

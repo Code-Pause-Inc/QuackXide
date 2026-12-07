@@ -15,9 +15,11 @@ uses [Semantic Versioning](https://semver.org/).
   worker's `researchQuery` operation verifies the enclave, seals the query
   to its `HPK2` request key under the session's tenant and a fresh request
   nonce, and sends it; it re-attests once on 409 `reattest` and resends the
-  identical body once when an answer is lost. The seal module's
-  `sealResearchQuery` refuses any key but `HPK2`. Opening the result is
-  P56 (#222).
+  identical body once when an answer is lost, reporting any refusal to that
+  resend as possibly charged. A result must name the key set the query was
+  sealed to, and is returned with that verified enclave. The recipient key
+  is the device's `HPK2` key, and the seal module's `sealResearchQuery`
+  refuses any key but `HPK2`. Opening the result is P56 (#222).
 
 * A query budget on own-data queries (#298; ADR 0018). In ZK mode, each
   `POST /api/v1/query` spends one unit of the tenant's budget for the

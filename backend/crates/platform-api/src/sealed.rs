@@ -588,9 +588,9 @@ mod tests {
         assert_eq!(parsed.recipient_key.suite, inputs["recipient_suite"]);
         let key = parsed
             .recipient_key
-            .to_public_key(SuitePolicy::only(EnvelopeSuite::Hpk1))
+            .to_public_key(SuitePolicy::PRODUCTION)
             .expect("recipient key");
-        assert_eq!(key.to_raw(), [9u8; 32]);
+        assert_eq!(key.to_raw(), [9u8; 1216]);
     }
 
     #[test]
