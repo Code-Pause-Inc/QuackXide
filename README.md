@@ -233,9 +233,13 @@ request access to the listing. Paste the steward token, open the portal
 again and approve the request. Paste the researcher token again: the
 dataset now appears under "Authorized datasets" with a query box. Run the
 query above to see the released groups, the suppressed count and the
-remaining allowance, or `SELECT * FROM health` to see a refusal. Like the
-`curl` steps, the portal sends the plaintext query, so it works only against
-a development build.
+remaining allowance, or `SELECT * FROM health` to see a refusal. The portal sends
+queries sealed to the enclave by default, and the local stack serves no
+attestation key set, so tick **Send queries in the clear** (development
+builds only) to send the plaintext query, like the `curl` steps. Against
+the simulated TEE the sealed query runs as in production: the portal sets
+up the researcher's key on first use, and the result is opened in the
+browser.
 
 ### Simulated TEE (local Docker)
 
@@ -357,8 +361,9 @@ production release (details in `docs/PROJECT_SCOPE.md`):
   (`docs/TESTING.md`), and the identity and session stores follow in P63.
 * **Encrypted results** — a sealed research query's result leaves sealed to
   the researcher's enrolled key and signed by the enclave (ADR 0010), and
-  `enclave-check open-result` checks and opens it; the browser does not open
-  results yet (P56). The own-data endpoint (`POST /api/v1/query`) returns
+  `enclave-check open-result` and the researcher's browser check and open
+  it; the portal renders a result only once the crypto worker has opened
+  it. The own-data endpoint (`POST /api/v1/query`) returns
   JSON over TLS.
 * **Post-quantum cryptography** — target is X25519 + ML-KEM-768 and
   Ed25519 + ML-DSA-65. Tenant envelopes are X-Wing (`HPK2`) on the backend

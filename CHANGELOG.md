@@ -11,6 +11,26 @@ uses [Semantic Versioning](https://semver.org/).
 * Simulated TEE acceptance covers research request denial, grant isolation,
   spent-budget top-up, and catalog unpublishing (#182).
 
+* Sealed research results opened in the researcher's browser (#222; ADR
+  0010). The crypto worker keeps the request it sent and hands the page a
+  handle; its `openResearchResult` operation checks the response version,
+  the key set, the `HPK2` frame (a classical-only result is refused), and
+  both signatures, Ed25519 and ML-DSA-65, against the verified enclave over
+  the `info` it recomputes from its own tenant, grant, nonce and SQL, and
+  only then opens the result with the device key. A failed check discards
+  the result and names the step. The signature check is
+  `verifyResultSignature` in the enclave-check module, which only
+  researchers load. The research portal sets up the researcher's key
+  through the worker's `setupKeys` operation (formerly `init`, shared with
+  the drive), with a briefing and the key's fingerprint, refuses a second
+  device or a browser without key support, sends queries sealed, and
+  renders only opened results; a release build refuses to render an
+  unsealed one and never sends the plain query. Cross-implementation
+  vectors (`fixtures/research/sealed-results.json`) pin each refusal, and
+  the server's `result_info`, between Rust and the wasm builds. The
+  researcher guide says what losing the device means for results in
+  flight and to come. The open is benchmarked with the browser timings.
+
 * Sealed research queries from the browser (#239; ADR 0010). The crypto
   worker's `researchQuery` operation verifies the enclave, seals the query
   to its `HPK2` request key under the session's tenant and a fresh request

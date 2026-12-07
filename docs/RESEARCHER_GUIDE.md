@@ -4,8 +4,9 @@ A research query returns aggregates over a steward's dataset, never its
 rows. Every query that reaches the dataset costs one unit of the grant's
 budget, whether it returns a result or is refused, so this guide sets out
 the rules before you spend budget learning them: how to name the table,
-what a query may contain, what the result holds, what costs a unit, and
-what each refusal means.
+what a query may contain, what the result holds, how your key opens it
+and what losing your device means, what costs a unit, and what each
+refusal means.
 
 Every SQL example below runs as a test
 (`backend/crates/quackxide-engine/tests/researcher_guide.rs`) and gets the
@@ -177,6 +178,50 @@ SELECT COUNT(*) AS n, SUM(salary) AS total FROM people WHERE dept IN ('ceo', 'en
 ```
 
 `HAVING`, `ORDER BY` and expressions over a masked sum read the null.
+
+## Your key and sealed results
+
+The research portal sends each query sealed to the verified enclave, and
+the result comes back sealed to your key and signed by the enclave (ADR
+0010). Your browser's crypto worker checks the result against the query it
+sent (the enclave it verified, your tenant, the grant, the SQL and a
+fresh nonce drawn for that query) and opens it; the portal shows a result
+only after that. A result that fails a check is discarded unopened, and
+the portal names the check: another enclave key set, a classical-only
+(`HPK1`) result, a signature that does not match, or a result sealed to
+another key. Such a result arrived after the query was sent, so the
+query was most likely charged; the allowance the portal reloads says.
+
+Before the first query, the portal sets up your key in this browser: it
+creates a hybrid (`HPK2`) key pair, keeps the private key encrypted under
+a non-extractable browser key, and enrolls the public key with the
+service, which keeps the first key an account enrolls and refuses any
+other. The portal shows the key's fingerprint and asks you to acknowledge
+what follows. A browser that cannot run the encryption module is refused,
+and sends no query.
+
+### If you lose this device
+
+Only the key in this browser opens your results. Losing the device,
+clearing this browser's site data, or moving to another browser or profile
+loses that key, and no one can recover it, the operator included.
+
+* **Results already shown** are not stored anywhere: the portal keeps a
+  result only while its page is open, so copy what you need before you
+  leave it.
+* **Results in flight** (a query sent whose result has not opened yet)
+  are lost. The result is sealed to the lost key, so no one can open it,
+  and the query was charged. The same holds on the same device if you
+  close or reload the page before the result opens: the browser keeps the
+  nonce it drew for the query only in memory, and a result opens only
+  against the query it answers. Run the query again, which is charged
+  again.
+* **Future results** cannot reach you. Enrollment is create-once, so a new
+  device or a cleared browser is refused ("Your account's keys are on
+  another device"), and this version has no way to replace a lost key.
+  Your grants and their budgets belong to your account and are not
+  affected, but no query can return a result until key replacement is
+  supported.
 
 ## The budget
 

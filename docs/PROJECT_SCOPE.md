@@ -50,7 +50,7 @@ completion, review, and failure-path tests), or **Build** (does not exist).
 | Query | **Harden** | DataFusion inside `QueryScope`, plaintext zeroized after use; a query decodes only the columns it reads, after the plan gates; per-query time, memory, input, decode and result limits, and nothing spilled to disk. |
 | Disclosure control | **Harden** | Plan gate, genuine-count check, `MinCountThreshold`, budget ledger. |
 | Result | **Harden** | Aggregates, suppressed-row count, and remaining budget. |
-| Encrypted results | **Build** | Results sealed to the researcher's key inside the enclave and opened only in the researcher's browser. A sealed research query's result leaves sealed and signed, and `enclave-check open-result` opens it; the browser does not open results yet (P56), and own-data results leave as JSON over TLS. |
+| Encrypted results | **Build** | Results sealed to the researcher's key inside the enclave and opened only in the researcher's browser. A sealed research query's result leaves sealed and signed; the researcher's browser checks it against the request it sent and opens it in its crypto worker (P56), as `enclave-check open-result` does. Own-data results leave as JSON over TLS. |
 
 ### Across both lifecycles
 
