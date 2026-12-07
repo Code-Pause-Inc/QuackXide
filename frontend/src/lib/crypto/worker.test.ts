@@ -46,6 +46,12 @@ vi.mock("./devicekey", async (importOriginal) => ({
   }),
 }));
 
+// The real upload runs; the spy shows which keys the worker handed it.
+vi.mock("./datasetUpload", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./datasetUpload")>();
+  return { ...actual, uploadDataset: vi.fn(actual.uploadDataset) };
+});
+
 // The envelope WebAssembly is a build artifact; sealing is not under test.
 vi.mock("./envelope", () => ({ loadEnvelopeModule: vi.fn(async () => undefined) }));
 
@@ -308,6 +314,22 @@ describe("crypto worker dataset uploads", () => {
     const response = await send(upload);
     expect(response).toMatchObject({ type: "error" });
     expect((response as { message: string }).message).toMatch(/no data key/);
+    expect(createDeviceHpkeKey).not.toHaveBeenCalled();
+    expect(saveDeviceKeys).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("hands an upload no key when the stored key is HPK1, and creates none", async () => {
+    stored.hasHpke = true;
+    stored.hpkeBytes = 32;
+    const { uploadDataset } = await import("./datasetUpload");
+    const { saveDeviceKeys } = await import("./keystore");
+    const { createDeviceHpkeKey } = await import("./devicekey");
+    await send({ op: "session", token: jwt("user-1", "6f2c8a2e-1111-4222-8333-444455556666") });
+    const response = await send(upload);
+    expect(response).toMatchObject({ type: "error" });
+    expect((response as { message: string }).message).toMatch(/no data key/);
+    expect(vi.mocked(uploadDataset).mock.calls[0]?.[0].keys?.hpke).toBeNull();
     expect(createDeviceHpkeKey).not.toHaveBeenCalled();
     expect(saveDeviceKeys).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
