@@ -37,7 +37,7 @@ async function harness(options: StubOptions = {}, refusal?: string) {
     return new Response(JSON.stringify(SEALED));
   }) as typeof fetch;
   const ctx = {
-    keys: { hpke: { publicKeyRaw: new Uint8Array(32).fill(9).buffer } } as unknown as DeviceKeys,
+    keys: { hpke: { publicKeyRaw: new Uint8Array(1216).fill(9).buffer } } as unknown as DeviceKeys,
     session: { token: "session-token", claims: { iss: "i", sub: "s", tid: "11111111-2222-4333-8444-555555555555" } },
     apiBaseUrl: API,
     enclave: new EnclaveCache(() => ({

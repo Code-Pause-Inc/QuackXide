@@ -27,7 +27,9 @@ const SESSION = {
   token: "session-token",
   claims: { iss: "https://issuer.test", sub: "researcher", tid: "11111111-2222-4333-8444-555555555555" },
 };
-const KEYS = { hpke: { publicKeyRaw: new Uint8Array(32).fill(9).buffer } } as unknown as DeviceKeys;
+const keysOf = (bytes: number) =>
+  ({ hpke: { publicKeyRaw: new Uint8Array(bytes).fill(9).buffer } }) as unknown as DeviceKeys;
+const KEYS = keysOf(1216);
 const FIELDS: ResearchQueryFields = {
   grantId: "grant-1",
   steward: "6f2c8a2e-1111-4222-8333-444455556666",
@@ -111,7 +113,11 @@ describe("sendSealedQuery", () => {
     expect(magicOf(post)).toBe("HPK2");
     expect(post.headers.get("Authorization")).toBe(`Bearer ${SESSION.token}`);
     expect(post.headers.get("Content-Type")).toBe("application/json");
-    expect(outcome).toEqual({ sealed: SEALED, requestNonce: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    expect(outcome).toEqual({
+      sealed: SEALED,
+      requestNonce: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      enclave: expect.objectContaining({ keyId: bound.bundle.key_id }),
+    });
   });
 
   it("seals_under_the_session_tenant", async () => {
@@ -120,21 +126,18 @@ describe("sendSealedQuery", () => {
     expect(h.sealTenants).toEqual([SESSION.claims.tid]);
   });
 
-  it.each([
-    [32, "HPK1"],
-    [1216, "HPK2"],
-  ])("names_a_%i_byte_recipient_key_%s", async (bytes, suite) => {
+  it("names_the_recipient_key_hpk2", async () => {
     const h = await harness([ok]);
-    const keys = { hpke: { publicKeyRaw: new Uint8Array(bytes).fill(9).buffer } } as unknown as DeviceKeys;
-    await sendSealedQuery({ ...h.ctx, keys }, FIELDS);
+    await sendSealedQuery(h.ctx, FIELDS);
     const sent = JSON.parse(h.sealPlaintexts[0]!) as { recipient_key: { suite: string } };
-    expect(sent.recipient_key.suite).toBe(suite);
+    expect(sent.recipient_key.suite).toBe("HPK2");
   });
 
-  it("refuses_a_recipient_key_of_no_suite", async () => {
+  it.each([32, 33])("refuses_a_%i_byte_device_key_as_no_data_key", async (bytes) => {
+    // A stored HPK1 (X25519) key, or any other non-HPK2 key: the result must
+    // never be sealed to it.
     const h = await harness([ok]);
-    const keys = { hpke: { publicKeyRaw: new Uint8Array(33).buffer } } as unknown as DeviceKeys;
-    await expect(sendSealedQuery({ ...h.ctx, keys }, FIELDS)).rejects.toThrow("data key");
+    await expect(sendSealedQuery({ ...h.ctx, keys: keysOf(bytes) }, FIELDS)).rejects.toThrow("no data key");
     expect(h.calls).toHaveLength(0);
   });
 
@@ -213,6 +216,23 @@ describe("sendSealedQuery", () => {
     expect(outcome).toMatchObject({ sealed: SEALED });
   });
 
+  it.each([
+    ["network failure", offline],
+    ["503", unavailable],
+  ])("a_reattest_to_a_resend_after_%s_is_maybe_charged", async (_name, lost) => {
+    // The first send's outcome is unknown, so a fresh seal could be a second
+    // charged query: the refusal is reported, not re-sealed.
+    const h = await harness([lost, reattest, ok]);
+    const outcome = await sendSealedQuery(h.ctx, FIELDS);
+    expect(h.posts).toHaveLength(2);
+    expect(h.posts[1]!.body).toBe(h.posts[0]!.body);
+    expect(h.attestations()).toBe(1);
+    expect(outcome).toEqual({
+      refused: { status: 409, code: "reattest", reason: null, message: "re-attest" },
+      maybeCharged: true,
+    });
+  });
+
   it("two_lost_answers_say_maybe_charged", async () => {
     const dropped = await harness([offline, offline]);
     await expect(sendSealedQuery(dropped.ctx, FIELDS)).rejects.toThrow("may have been charged");
@@ -262,6 +282,12 @@ describe("sendSealedQuery", () => {
       const h = await harness([() => new Response(body, { status: 200 })]);
       await expect(sendSealedQuery(h.ctx, FIELDS)).rejects.toThrow("malformed sealed response");
     }
+  });
+
+  it("refuses_a_200_from_another_key_set", async () => {
+    const h = await harness([json(200, { ...SEALED, key_id: "another-key-set" })]);
+    await expect(sendSealedQuery(h.ctx, FIELDS)).rejects.toThrow("another enclave key set");
+    expect(h.posts).toHaveLength(1);
   });
 
   it("uses_one_session_snapshot", async () => {
