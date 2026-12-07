@@ -1,8 +1,14 @@
 import type { ResearchResultView } from "../../lib/research/client";
 
-// A research query's result. It takes an already-decoded result object, not
-// the HTTP response, so opening a sealed result (#222) can sit in front of it
-// without changing this component.
+// A research query's result, as the crypto worker opened it from a sealed
+// response (ADR 0010), or, in a development build only, as the plain query
+// returned it. A release build refuses to render a result that was not
+// opened from a sealed response.
+
+/** Whether a build may render a result: a release build only a sealed one. */
+export function mayRender(sealed: boolean, release = import.meta.env.MODE === "release"): boolean {
+  return sealed || !release;
+}
 
 function columnsOf(rows: readonly Record<string, unknown>[]): string[] {
   const seen = new Set<string>();
@@ -25,11 +31,42 @@ function Stat({ label, value }: { label: string; value: number }) {
   );
 }
 
-export default function QueryResultView({ result }: { result: ResearchResultView }) {
+export default function QueryResultView({
+  result,
+  sealed,
+  release,
+}: {
+  result: ResearchResultView;
+  /** True when the crypto worker opened it from a sealed response. */
+  sealed: boolean;
+  /** The build's mode, for tests; a release build otherwise. */
+  release?: boolean;
+}) {
+  if (!mayRender(sealed, release)) {
+    return (
+      <p role="alert" className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+        This result was not sealed to your key, so it is not shown. This build shows only results
+        opened in your browser.
+      </p>
+    );
+  }
   const rows = Array.isArray(result.rows) ? result.rows : [];
   const columns = columnsOf(rows);
   return (
     <div className="space-y-3 rounded-lg bg-white p-3 ring-1 ring-slate-200">
+      {sealed ? (
+        <p className="text-[11px] text-slate-500">
+          Sealed to your key, signed by the verified enclave, and opened in this browser.
+        </p>
+      ) : (
+        <p
+          role="note"
+          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800"
+        >
+          Unsealed result (development build): the query and its result crossed the network in the
+          clear
+        </p>
+      )}
       {result.tee_platform === "simulated" && (
         <p
           role="note"

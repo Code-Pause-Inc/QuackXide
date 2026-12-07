@@ -3,13 +3,15 @@
 
 import { resolveVaultConfig } from "../../config/vault";
 import type { DatasetUploadResult } from "./datasetUpload";
-import type { ResearchQueryFields, ResearchQueryOutcome } from "./researchQuery";
+import type { ResearchQueryFields } from "./researchQuery";
 import type {
   DatasetUploadFields,
   DownloadResult,
   DriveFileSummary,
   EnclaveStatus,
-  InitResult,
+  KeySetupResult,
+  OpenedResearchResult,
+  ResearchQueryAnswer,
   WorkerRequest,
   WorkerResponse,
 } from "./protocol";
@@ -91,13 +93,23 @@ export class DriveWorkerClient {
   }
 
   /** Seal a research query to the verified enclave and send it. Resolves
-   *  with the sealed result and its request nonce, or the API's refusal. */
-  researchQuery(fields: ResearchQueryFields): Promise<ResearchQueryOutcome> {
-    return this.call<ResearchQueryOutcome>({ op: "researchQuery", ...fields });
+   *  with a handle to its sealed result, which stays in the worker, or the
+   *  API's refusal. */
+  researchQuery(fields: ResearchQueryFields): Promise<ResearchQueryAnswer> {
+    return this.call<ResearchQueryAnswer>({ op: "researchQuery", ...fields });
   }
 
-  init(): Promise<InitResult> {
-    return this.call<InitResult>({ op: "init" });
+  /** Check a sealed result against the request it answers and open it, in
+   *  the worker. Resolves with the result, or with why it was discarded. */
+  openResearchResult(resultId: string): Promise<OpenedResearchResult> {
+    return this.call<OpenedResearchResult>({ op: "openResearchResult", resultId });
+  }
+
+  /** Create this browser's keys for the signed-in identity if it has none,
+   *  and enroll the public key (create-once). The drive and the research
+   *  portal both start here. */
+  setupKeys(): Promise<KeySetupResult> {
+    return this.call<KeySetupResult>({ op: "setupKeys" });
   }
 
   upload(file: File, onProgress?: ProgressHandler): Promise<DriveFileSummary> {

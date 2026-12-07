@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DriveWorkerClient } from "../lib/crypto/workerClient";
-import type { DriveFileSummary, InitResult } from "../lib/crypto/protocol";
+import type { DriveFileSummary, KeySetupResult } from "../lib/crypto/protocol";
 import { errorMessage } from "../lib/format";
 import DropZone from "./DropZone";
 import FileList from "./FileList";
@@ -24,7 +24,7 @@ type Phase = "loading" | "gate" | "ready" | "failed";
 export default function DrivePanel() {
   const clientRef = useRef<DriveWorkerClient | null>(null);
   const [phase, setPhase] = useState<Phase>("loading");
-  const [info, setInfo] = useState<InitResult | null>(null);
+  const [info, setInfo] = useState<KeySetupResult | null>(null);
   const [files, setFiles] = useState<DriveFileSummary[]>([]);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
@@ -43,7 +43,7 @@ export default function DrivePanel() {
     let cancelled = false;
     (async () => {
       try {
-        const result = await client().init();
+        const result = await client().setupKeys();
         if (cancelled) return;
         setInfo(result);
         // The acknowledgement is per identity: another account signing in on

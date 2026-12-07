@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { brand } from "../../config/brand";
-import type { DatasetUploadFields } from "../../lib/crypto/protocol";
+import type { DatasetUploadFields, KeySetupResult } from "../../lib/crypto/protocol";
 import { DriveWorkerClient } from "../../lib/crypto/workerClient";
 import { readFooterInWorker } from "../../lib/datasets/footerClient";
 import { errorMessage } from "../../lib/format";
@@ -19,6 +19,8 @@ import {
   tenantFromJwt,
 } from "../../lib/research/client";
 import { exampleQuery, quotedTableName } from "../../lib/research/dictionary";
+import { runSealedQuery } from "../../lib/research/sealedQuery";
+import KeySetupGate from "../KeySetupGate";
 import DataDictionaryPanel from "./DataDictionaryPanel";
 import DatasetList from "./DatasetList";
 import DatasetUploadForm from "./DatasetUploadForm";
@@ -31,16 +33,75 @@ import { Meter, SectionLabel, StatusChip } from "./ui";
 
 // Research portal for both roles. Researchers see authorized datasets and the
 // priced catalog, each with its data dictionary, query what they are granted
-// (the plain query of `dev` builds), and can request access;
+// (sealed to the verified enclave, with the result opened in the crypto
+// worker after key setup, ADR 0010), and can request access;
 // stewards upload and delete datasets, review requests, manage listings, and
 // top up or revoke issued access. The token is pasted in (or prefilled from
 // VITE_DEV_JWT) for development.
 
 const NOTE_MAX = 1000;
-/** The query box sends the plaintext query, a development path: a release
- *  bundle (`vite build --mode release`, ADR 0009) leaves it out, so no SQL
- *  leaves the page in the clear. The sealed query (#239) lifts this. */
-const PLAIN_QUERY = import.meta.env.MODE !== "release";
+/** A development build may send the plain query instead of the sealed one,
+ *  when the researcher asks: the local stack (`devstack`) serves no
+ *  attestation key set, so a sealed query cannot verify the enclave there.
+ *  A release bundle (`vite build --mode release`, ADR 0009) leaves it out,
+ *  so no SQL leaves the page in the clear. */
+const PLAIN_QUERY_AVAILABLE = import.meta.env.MODE !== "release";
+
+const RESEARCH_ACK_KEY = "research-key-acknowledged";
+const researchAckKey = (identityKey: string) => `${RESEARCH_ACK_KEY}:${identityKey}`;
+
+/** Where the researcher's key setup stands. Queries run only when `ready`. */
+export type ResearchKeyState =
+  | { phase: "idle" | "loading" | "ready" | "unsupported" }
+  | { phase: "gate" | "refused"; info: KeySetupResult }
+  | { phase: "failed"; error: string };
+
+/** The key state a finished key setup leaves: a refused enrollment (the
+ *  account's key is on another device), a browser that cannot hold a hybrid
+ *  key, an enrollment that did not complete, or a key that is ready once the
+ *  researcher has acknowledged the briefing on this browser. */
+export function researchKeyState(info: KeySetupResult, acknowledged: boolean): ResearchKeyState {
+  if (info.enrollment === "refused") return { phase: "refused", info };
+  if (!info.hpkeKeyAvailable) return { phase: "unsupported" };
+  if (info.enrollment !== "enrolled") {
+    return { phase: "failed", error: "your key could not be enrolled with the service" };
+  }
+  return acknowledged ? { phase: "ready" } : { phase: "gate", info };
+}
+
+/** Why queries are not offered yet, under the authorized datasets. */
+function KeyStatus({ keys, onRetry }: { keys: ResearchKeyState; onRetry: () => void }) {
+  switch (keys.phase) {
+    case "loading":
+      return <p className="mt-3 text-xs text-slate-500">Preparing your key…</p>;
+    case "gate":
+    case "refused":
+      return (
+        <p className="mt-3 text-xs text-slate-500">
+          Queries open once your key is set up on this device (above).
+        </p>
+      );
+    case "unsupported":
+      return (
+        <p role="alert" className="mt-3 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          This browser cannot run the encryption module that opens sealed results, so it cannot
+          receive them, and no query is sent from it. Use a current version of Chrome, Edge,
+          Firefox or Safari.
+        </p>
+      );
+    case "failed":
+      return (
+        <div role="alert" className="mt-3 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          <p>Your key could not be set up: {keys.error}. No query is sent until it is.</p>
+          <button type="button" onClick={onRetry} className="mt-1 font-semibold underline">
+            Try again
+          </button>
+        </div>
+      );
+    default:
+      return null;
+  }
+}
 
 interface PortalData {
   catalog: CatalogView;
@@ -78,19 +139,40 @@ export default function ResearchPortal() {
   const [showPublishForm, setShowPublishForm] = useState(false);
   const [showUploadForm, setShowUploadForm] = useState(false);
   const [uploadTarget, setUploadTarget] = useState("");
-  /** The crypto worker that seals uploads, started on the first one. */
+  /** The crypto worker that sets up keys, seals uploads and queries, and
+   *  opens results, started on first use. */
   const workerRef = useRef<DriveWorkerClient | null>(null);
+  const [keys, setKeys] = useState<ResearchKeyState>({ phase: "idle" });
+  const [plainQuery, setPlainQuery] = useState(false);
 
   useEffect(() => () => workerRef.current?.terminate(), []);
 
   const me = useMemo(() => tenantFromJwt(token), [token]);
   const client = () => new ResearchClient(brand.apiBaseUrl, token);
 
+  const worker = () => {
+    workerRef.current ??= new DriveWorkerClient();
+    return workerRef.current;
+  };
+
   /** Seal and upload in the crypto worker, under this portal's token. */
   const uploadDataset = async (fields: DatasetUploadFields) => {
-    workerRef.current ??= new DriveWorkerClient();
-    await workerRef.current.setSession(token);
-    return workerRef.current.uploadDataset(fields);
+    await worker().setSession(token);
+    return worker().uploadDataset(fields);
+  };
+
+  /** Create and enroll this browser's key for the signed-in researcher if it
+   *  has none, in the crypto worker, as the drive does. */
+  const setUpKeys = async () => {
+    setKeys({ phase: "loading" });
+    try {
+      await worker().setSession(token);
+      const info = await worker().setupKeys();
+      const acknowledged = localStorage.getItem(researchAckKey(info.identityKey)) === "1";
+      setKeys(researchKeyState(info, acknowledged));
+    } catch (err) {
+      setKeys({ phase: "failed", error: errorMessage(err, "key setup failed") });
+    }
   };
 
   const refresh = async () => {
@@ -125,7 +207,7 @@ export default function ResearchPortal() {
       else if (budget === null) unfunded.add(grantId);
     }
     const stored = await datasets;
-    setData({
+    const next: PortalData = {
       catalog,
       grants,
       budgets,
@@ -134,14 +216,23 @@ export default function ResearchPortal() {
       connectors: await connectors,
       datasets: stored.listing,
       datasetsError: stored.error,
-    });
+    };
+    setData(next);
+    return next;
   };
 
   const connect = async () => {
     setError(null);
     setLoading(true);
     try {
-      await refresh();
+      const loaded = await refresh();
+      // A researcher with access sets up a key before the first query.
+      const researcher = tenantFromJwt(token);
+      if (loaded.grants.some((g) => g.researcher_tenant === researcher && !g.revoked)) {
+        void setUpKeys();
+      } else {
+        setKeys({ phase: "idle" });
+      }
     } catch (err) {
       setError(errorMessage(err, "failed to load the portal"));
       setData(null);
@@ -279,6 +370,17 @@ export default function ResearchPortal() {
         </p>
       )}
 
+      {data && !plainQuery && (keys.phase === "gate" || keys.phase === "refused") && (
+        <KeySetupGate
+          purpose="research"
+          info={keys.info}
+          onAcknowledge={() => {
+            localStorage.setItem(researchAckKey(keys.info.identityKey), "1");
+            setKeys({ phase: "ready" });
+          }}
+        />
+      )}
+
       {data && (
         <div className="rounded-2xl bg-white text-slate-900 shadow-sm ring-1 ring-slate-200">
           <header className="border-b border-slate-100 px-6 py-5">
@@ -291,6 +393,18 @@ export default function ResearchPortal() {
 
           <div className="px-6 py-5">
             <SectionLabel>Authorized datasets</SectionLabel>
+            {PLAIN_QUERY_AVAILABLE && authorized.length > 0 && (
+              <label className="mt-2 flex items-center gap-2 text-[11px] text-slate-500">
+                <input
+                  type="checkbox"
+                  checked={plainQuery}
+                  onChange={(ev) => setPlainQuery(ev.target.checked)}
+                />
+                Send queries in the clear (development build only, for the local stack, which
+                cannot attest an enclave)
+              </label>
+            )}
+            {authorized.length > 0 && !plainQuery && <KeyStatus keys={keys} onRetry={setUpKeys} />}
             {authorized.length === 0 ? (
               <p className="mt-3 text-sm text-slate-500">
                 None yet. Request access from the catalog below; approved datasets appear here
@@ -324,17 +438,23 @@ export default function ResearchPortal() {
                     {listing ? (
                       <>
                         <DataDictionaryPanel dictionary={listing.data_dictionary} />
-                        {PLAIN_QUERY && (
+                        {(plainQuery || keys.phase === "ready") && (
                           <QueryPanel
                             initialSql={exampleQuery(listing.data_dictionary.table)}
                             table={listing.data_dictionary.table}
                             budget={budget}
                             run={(sql) =>
-                              client().researchQuery(grant.steward_tenant, grant.connector, sql)
+                              plainQuery
+                                ? client()
+                                    .researchQuery(grant.steward_tenant, grant.connector, sql)
+                                    .then((view) => ({ view, sealed: false }))
+                                : runSealedQuery(worker(), token, grant, sql)
                             }
                             onRan={() =>
-                              refresh().catch((err: unknown) =>
-                                setError(errorMessage(err, "failed to reload the portal")),
+                              refresh().then(
+                                () => undefined,
+                                (err: unknown) =>
+                                  setError(errorMessage(err, "failed to reload the portal")),
                               )
                             }
                           />

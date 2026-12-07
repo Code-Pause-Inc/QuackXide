@@ -7,7 +7,11 @@
 
 import type { AttestationTrust } from "../../config/attestation";
 import enclaveCheckWasmUrl from "./wasm/enclave_check_bg.wasm?url";
-import init, { keySetHoldsTokenKey as wasmKeySetHoldsTokenKey, verifyAttestation } from "./wasm/enclave_check";
+import init, {
+  keySetHoldsTokenKey as wasmKeySetHoldsTokenKey,
+  verifyAttestation,
+  verifyResultSignature as wasmVerifyResultSignature,
+} from "./wasm/enclave_check";
 
 let loading: Promise<void> | null = null;
 
@@ -74,4 +78,26 @@ export async function verifyAttestationBundle(
 export async function keySetHoldsTokenKey(bundleJson: string, jwksJson: string): Promise<boolean> {
   await loadEnclaveCheckModule();
   return wasmKeySetHoldsTokenKey(bundleJson, jwksJson);
+}
+
+/** Check both signatures over a sealed research result (ADR 0010 "Sealed and
+ *  signed result"): Ed25519 and ML-DSA-65 over `info` and the sealed frame,
+ *  against the result-signing keys of the enclave verified for the query.
+ *  Keys and signatures are base64url, as the bundle and the response carry
+ *  them. Rejects unless both verify; the message names no contents. */
+export async function verifyResultSignature(
+  signingKeys: VerifiedEnclave["signingKeys"],
+  signature: { ed25519: string; ml_dsa_65: string },
+  info: Uint8Array,
+  frame: Uint8Array,
+): Promise<void> {
+  await loadEnclaveCheckModule();
+  wasmVerifyResultSignature(
+    signingKeys.ed25519,
+    signingKeys.mlDsa65,
+    signature.ed25519,
+    signature.ml_dsa_65,
+    info,
+    frame,
+  );
 }

@@ -1,11 +1,11 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { DriveFileSummary, InitResult } from "../lib/crypto/protocol";
+import type { DriveFileSummary, KeySetupResult } from "../lib/crypto/protocol";
 import DrivePanel from "./DrivePanel";
 
 const worker = vi.hoisted(() => ({
-  init: vi.fn(),
+  setupKeys: vi.fn(),
   list: vi.fn(),
   upload: vi.fn(),
   download: vi.fn(),
@@ -15,7 +15,7 @@ const worker = vi.hoisted(() => ({
 
 vi.mock("../lib/crypto/workerClient", () => ({
   DriveWorkerClient: class {
-    init = worker.init;
+    setupKeys = worker.setupKeys;
     list = worker.list;
     upload = worker.upload;
     download = worker.download;
@@ -24,7 +24,7 @@ vi.mock("../lib/crypto/workerClient", () => ({
   },
 }));
 
-const ready: InitResult = {
+const ready: KeySetupResult = {
   created: false,
   tenantId: "6f2c8a2e-1111-4222-8333-444455556666",
   hpkeKeyAvailable: true,
@@ -53,13 +53,13 @@ function deferred<T>() {
 
 describe("DrivePanel", () => {
   beforeEach(() => {
-    worker.init.mockResolvedValue(ready);
+    worker.setupKeys.mockResolvedValue(ready);
     worker.list.mockResolvedValue([]);
   });
 
   it("shows a loading state until the keys are ready", async () => {
-    const init = deferred<InitResult>();
-    worker.init.mockReturnValue(init.promise);
+    const init = deferred<KeySetupResult>();
+    worker.setupKeys.mockReturnValue(init.promise);
     render(<DrivePanel />);
 
     expect(screen.getByText(/preparing your keys/i)).toBeInTheDocument();
@@ -69,7 +69,7 @@ describe("DrivePanel", () => {
   });
 
   it("reports an initialization failure with the worker's message", async () => {
-    worker.init.mockRejectedValue(new Error("X25519 unavailable"));
+    worker.setupKeys.mockRejectedValue(new Error("X25519 unavailable"));
     render(<DrivePanel />);
     expect(
       await screen.findByText(/could not initialize device keys: X25519 unavailable/i),
@@ -79,7 +79,7 @@ describe("DrivePanel", () => {
 
   it("gates freshly generated keys behind the acknowledgement, once", async () => {
     const user = userEvent.setup();
-    worker.init.mockResolvedValue({ ...ready, created: true });
+    worker.setupKeys.mockResolvedValue({ ...ready, created: true });
     const { unmount } = render(<DrivePanel />);
 
     await user.click(await screen.findByRole("checkbox"));
