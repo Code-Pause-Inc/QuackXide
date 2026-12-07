@@ -60,7 +60,11 @@ describe("sendSealedQuery in a browser", () => {
     const envelope = (JSON.parse(h.posts[0]!) as { envelope: string }).envelope;
     const magic = new TextDecoder().decode(new Uint8Array(fromB64url(envelope)).slice(0, 4));
     expect(magic).toBe("HPK2");
-    expect(outcome).toEqual({ sealed: SEALED, requestNonce: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    expect(outcome).toEqual({
+      sealed: SEALED,
+      requestNonce: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      enclave: expect.objectContaining({ keyId: SEALED.key_id }),
+    });
   });
 
   it.each(refusals)("sends nothing after %s in a browser", async (name, options, prefix) => {
