@@ -2,8 +2,14 @@
 //! wasm32 and loaded only by the researcher's crypto worker
 //! (`frontend/src/lib/crypto/enclaveCheck.ts`), so steward pages never fetch
 //! them. They are `platform-enclave`'s own checks, the ones the server runs.
+//! The check of a sealed result's signatures (`verifyResultSignature`) is
+//! here too, for the same reason: only a researcher receives results, and
+//! the ML-DSA-65 verifier stays out of the steward's seal module.
 
-use platform_enclave::bundle::{AttestationBundle, VerifiedBundle, verify_bundle};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use platform_crypto::ResultSignature;
+use platform_enclave::bundle::{AttestationBundle, SigningKeysWire, VerifiedBundle, verify_bundle};
 use platform_enclave::config::ConfigPolicy;
 use platform_enclave::token::{BROWSER_ATTESTATION_AUDIENCE, JwkSet, ReleasePolicy, TokenVerifier};
 use wasm_bindgen::prelude::*;
@@ -61,6 +67,36 @@ pub fn key_set_holds_token_key(bundle_json: &str, jwks_json: &str) -> bool {
         .is_ok_and(|verifier| verifier.knows_kid(&bundle.token))
 }
 
+/// Check a sealed research result's two signatures (ADR 0010 "Sealed and
+/// signed result") over `info` and `frame`, against the result-signing keys
+/// of the enclave the browser verified. Keys and signatures are base64url
+/// without padding, as the bundle and the response carry them. Both
+/// signatures must verify; the refusal names which input was at fault, never
+/// its contents.
+pub fn verify_result_signature(
+    signing_ed25519: &str,
+    signing_ml_dsa_65: &str,
+    signature_ed25519: &str,
+    signature_ml_dsa_65: &str,
+    info: &[u8],
+    frame: &[u8],
+) -> Result<(), String> {
+    let keys = SigningKeysWire {
+        ed25519: signing_ed25519.to_owned(),
+        ml_dsa_65: signing_ml_dsa_65.to_owned(),
+    }
+    .to_verifying_keys()
+    .map_err(|_| "the enclave's result-signing keys are malformed".to_owned())?;
+    let malformed = || "the result's signature is malformed".to_owned();
+    let decode = |b64: &str| URL_SAFE_NO_PAD.decode(b64).map_err(|_| malformed());
+    let signature =
+        ResultSignature::from_bytes(&decode(signature_ed25519)?, &decode(signature_ml_dsa_65)?)
+            .map_err(|_| malformed())?;
+    keys.verify(info, frame, &signature).map_err(|_| {
+        "the result's signature does not verify against the verified enclave".to_owned()
+    })
+}
+
 // ── wasm exports ─────────────────────────────────────────────────────────────
 //
 // Error messages are the failed check's message, which carries no token
@@ -94,10 +130,29 @@ pub fn key_set_holds_token_key_js(bundle_json: &str, jwks_json: &str) -> bool {
     key_set_holds_token_key(bundle_json, jwks_json)
 }
 
+#[wasm_bindgen(js_name = verifyResultSignature)]
+pub fn verify_result_signature_js(
+    signing_ed25519: &str,
+    signing_ml_dsa_65: &str,
+    signature_ed25519: &str,
+    signature_ml_dsa_65: &str,
+    info: &[u8],
+    frame: &[u8],
+) -> Result<(), JsError> {
+    verify_result_signature(
+        signing_ed25519,
+        signing_ml_dsa_65,
+        signature_ed25519,
+        signature_ml_dsa_65,
+        info,
+        frame,
+    )
+    .map_err(|message| JsError::new(&message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
     use platform_enclave::simulated_token::{SIMULATED_IMAGE_DIGEST, SimulatedClaims, TokenSigner};
     use platform_enclave::token::BROWSER_ATTESTATION_AUDIENCE;
