@@ -30,7 +30,7 @@ use platform_crypto::{
 };
 use platform_enclave::bundle::SigningKeysWire;
 use rand::rngs::StdRng;
-use rand::{RngCore as _, SeedableRng};
+use rand::{Rng as _, RngCore as _, SeedableRng};
 use serde_json::{Value, json};
 
 const RNG_SEED: [u8; 32] = *b"sealed result vectors, test-only";
@@ -50,8 +50,8 @@ const TENANT: &str = "11111111-2222-4333-8444-555555555555";
 const OTHER_TENANT: &str = "99999999-2222-4333-8444-555555555555";
 const GRANT: &str = "6f2c8a2e-aaaa-4bbb-8ccc-000000000001";
 const OTHER_GRANT: &str = "6f2c8a2e-aaaa-4bbb-8ccc-000000000002";
-const REQUEST_NONCE: [u8; 32] = [0x42; 32];
-const OTHER_NONCE: [u8; 32] = [0x43; 32];
+const REQUEST_NONCE_SEED: [u8; 32] = *b"test-only request nonce seed a..";
+const OTHER_NONCE_SEED: [u8; 32] = *b"test-only request nonce seed b..";
 const SQL: &str = "SELECT condition, COUNT(*) AS n FROM health GROUP BY condition";
 const OTHER_SQL: &str = "SELECT COUNT(*) AS n FROM health";
 
@@ -80,6 +80,13 @@ impl rand_core::TryCryptoRng for Rng08 {}
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/research/sealed-results.json")
+}
+
+/// A request nonce drawn from a published seed. The browser draws its own at
+/// random; a seeded draw keeps the vectors reproducible, and unlike a
+/// repeated byte it shows a nonce reordered or truncated in the binding.
+fn request_nonce(seed: [u8; 32]) -> [u8; 32] {
+    StdRng::from_seed(seed).r#gen()
 }
 
 fn recipient(seed: &str) -> TenantKeypair {
@@ -115,7 +122,13 @@ fn result_info(
 }
 
 fn expected_info() -> Vec<u8> {
-    result_info(EnvelopeSuite::Hpk2, TENANT, GRANT, &REQUEST_NONCE, SQL)
+    result_info(
+        EnvelopeSuite::Hpk2,
+        TENANT,
+        GRANT,
+        &request_nonce(REQUEST_NONCE_SEED),
+        SQL,
+    )
 }
 
 fn response(version: u32, key_id: &str, frame: &[u8], ed25519: &[u8], ml_dsa_65: &[u8]) -> Value {
@@ -159,6 +172,8 @@ fn generate() -> Value {
     let enclave = signing_key(&SIGNING_SEEDS);
     let other_enclave = signing_key(&OTHER_SIGNING_SEEDS);
     let body = serde_json::to_vec(&payload()).expect("json");
+    let nonce = request_nonce(REQUEST_NONCE_SEED);
+    let other_nonce = request_nonce(OTHER_NONCE_SEED);
     let info = expected_info();
 
     let (frame, sig) = signed(&mut rng, &enclave, &a, &info, &body);
@@ -195,7 +210,7 @@ fn generate() -> Value {
     // Classical-only: an HPK1 frame. Refused before the signature, both when
     // signed the way an enclave would sign it for an HPK1 recipient and when
     // signed over the very info the browser expects.
-    let v1_info = result_info(EnvelopeSuite::Hpk1, TENANT, GRANT, &REQUEST_NONCE, SQL);
+    let v1_info = result_info(EnvelopeSuite::Hpk1, TENANT, GRANT, &nonce, SQL);
     let (frame_v1, sig_v1) = signed(&mut rng, &enclave, &classical, &v1_info, &body);
     results.push(refused(
         "classical-only (HPK1) frame",
@@ -266,37 +281,19 @@ fn generate() -> Value {
     for (name, wrong_info) in [
         (
             "replayed: the result of another request nonce",
-            result_info(EnvelopeSuite::Hpk2, TENANT, GRANT, &OTHER_NONCE, SQL),
+            result_info(EnvelopeSuite::Hpk2, TENANT, GRANT, &other_nonce, SQL),
         ),
         (
             "the result of another grant",
-            result_info(
-                EnvelopeSuite::Hpk2,
-                TENANT,
-                OTHER_GRANT,
-                &REQUEST_NONCE,
-                SQL,
-            ),
+            result_info(EnvelopeSuite::Hpk2, TENANT, OTHER_GRANT, &nonce, SQL),
         ),
         (
             "the result of another query",
-            result_info(
-                EnvelopeSuite::Hpk2,
-                TENANT,
-                GRANT,
-                &REQUEST_NONCE,
-                OTHER_SQL,
-            ),
+            result_info(EnvelopeSuite::Hpk2, TENANT, GRANT, &nonce, OTHER_SQL),
         ),
         (
             "addressed to another researcher",
-            result_info(
-                EnvelopeSuite::Hpk2,
-                OTHER_TENANT,
-                GRANT,
-                &REQUEST_NONCE,
-                SQL,
-            ),
+            result_info(EnvelopeSuite::Hpk2, OTHER_TENANT, GRANT, &nonce, SQL),
         ),
     ] {
         let (frame, sig) = signed(&mut rng, &enclave, &a, &wrong_info, &body);
@@ -326,7 +323,7 @@ fn generate() -> Value {
         "request": {
             "researcher_tenant": TENANT,
             "grant_id": GRANT,
-            "request_nonce_b64url": B64URL.encode(REQUEST_NONCE),
+            "request_nonce_b64url": B64URL.encode(nonce),
             "sql": SQL,
             "schema_version": null,
         },
