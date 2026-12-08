@@ -56,7 +56,9 @@ impl ResultSigningKey {
     /// [`ResultSigningKey::generate`], so the vectors pin the code production
     /// runs.
     pub fn from_seeds(ed25519_seed: &[u8; 32], ml_dsa_65_seed: &[u8; 32]) -> Self {
-        let ml_seed = Zeroizing::new(ml_dsa::B32::from(*ml_dsa_65_seed));
+        // Filled in place, so no copy of the seed outlives this call.
+        let mut ml_seed = Zeroizing::new(ml_dsa::B32::default());
+        ml_seed.copy_from_slice(ml_dsa_65_seed);
         Self {
             ed25519: ed25519_dalek::SigningKey::from_bytes(ed25519_seed),
             ml_dsa_65: ml_dsa::SigningKey::from_seed(&ml_seed),
