@@ -226,6 +226,7 @@ reword it and commit again.
 | [Connectors](ARCHITECTURE.md#3-connectors-confidential-ingress) | `EnclavePipeline` in `backend/crates/platform-connectors/src/pipeline.rs` |
 | [Query](ARCHITECTURE.md#4-query-zero-trust-analytics) | `backend/crates/platform-api/src/query.rs`, then `backend/crates/quackxide-engine/` (`QueryScope` in `src/lib.rs`, the gate in `src/policy.rs` and `src/disclosure.rs`) |
 | [Research access](ARCHITECTURE.md#5-research-access-two-principals) | `backend/crates/platform-api/src/research.rs`, then `backend/crates/platform-tenancy/` |
+| [Dataset deletion](ARCHITECTURE.md#6-dataset-deletion-steward) | `delete_dataset` in `backend/crates/platform-api/src/datasets.rs`, then `record_deletion` in `backend/crates/platform-connectors/src/snapshot.rs` and `GrantRegistry` in `backend/crates/platform-tenancy/src/grants.rs` |
 
 ## Glossary
 
@@ -247,6 +248,12 @@ Terms the architecture and threat model use without defining:
 * **`QueryScope`** — the query engine's per-query context, which drops every
   decrypted table when the query ends
   ([Query](ARCHITECTURE.md#4-query-zero-trust-analytics)).
+* **`HPK1`, `HPK2`** — the envelope suites, named by the four-byte magic
+  at the start of every envelope frame and by the suite name in an
+  enrollment record (`EnvelopeSuite` in `platform-crypto/src/lib.rs`).
+  `HPK2` (X-Wing) is the current suite; `HPK1` (X25519) is accepted in
+  development only
+  ([cryptography posture](ARCHITECTURE.md#cryptography-posture)).
 * **MoR** — merchant of record: the payment provider (Paddle) whose signed
   webhooks provision and suspend tenants (`platform-billing`;
   [crate boundaries](ARCHITECTURE.md#crate-boundaries-backendcrates)).
