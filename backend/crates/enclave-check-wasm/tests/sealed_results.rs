@@ -13,8 +13,9 @@
 //! refusal. [`accept`] runs the browser's checks in the browser's order
 //! (`frontend/src/lib/crypto/researchResult.ts`), and every vector records
 //! the step that refuses it; `researchResult.test.ts` checks the same file
-//! against the wasm builds, and `platform-api`'s `sealed_result_api.rs`
-//! checks that the server's `result_info` builds the same `info`.
+//! against the wasm builds, and `platform-api`'s
+//! `research_result_vectors.rs` checks that the server's `result_info`
+//! builds the same `info`.
 //!
 //! Every key here is test-only: derived from a seed published in this file,
 //! never used for real data (`docs/DATA_POLICY.md`).
