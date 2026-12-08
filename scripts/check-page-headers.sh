@@ -27,7 +27,10 @@ esac
 server_pid=""
 log="$(mktemp)"
 cleanup() {
-    if [ -n "$server_pid" ]; then kill "$server_pid" 2>/dev/null || true; fi
+    if [ -n "$server_pid" ]; then
+        kill "$server_pid" 2>/dev/null || true
+        wait "$server_pid" 2>/dev/null || true
+    fi
     rm -rf "$FRONTEND/$OUT" "$log"
 }
 trap cleanup EXIT
@@ -48,7 +51,9 @@ npx vite build --mode release --outDir "$OUT"
 
 port="$(node -e 'const s=require("node:net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
 base="http://127.0.0.1:$port"
-npx vite preview --mode release --outDir "$OUT" --host 127.0.0.1 --port "$port" --strictPort >"$log" 2>&1 &
+# Vite's own executable, not npx: npx runs it as a child process, so `$!`
+# would be npx's pid and killing it would leave the server running.
+node_modules/.bin/vite preview --mode release --outDir "$OUT" --host 127.0.0.1 --port "$port" --strictPort >"$log" 2>&1 &
 server_pid=$!
 for _ in $(seq 100); do
     curl -sf -o /dev/null "$base/" && break
