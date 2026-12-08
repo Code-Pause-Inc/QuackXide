@@ -63,6 +63,16 @@ export type ResearchKeyState =
 export function researchKeyState(info: KeySetupResult, acknowledged: boolean): ResearchKeyState {
   if (info.enrollment === "refused") return { phase: "refused", info };
   if (!info.hpkeKeyAvailable) return { phase: "unsupported" };
+  if (info.enrollment === "unavailable") {
+    // A key, but no service to enroll it with: only a development build on
+    // the default local vault, which a release build refuses.
+    return {
+      phase: "failed",
+      error:
+        "this development build uses the local vault, which enrolls no key with the service. " +
+        "Set VITE_VAULT_MODE=http and restart the dev server, or send queries in the clear (above)",
+    };
+  }
   if (info.enrollment !== "enrolled") {
     return { phase: "failed", error: "your key could not be enrolled with the service" };
   }
