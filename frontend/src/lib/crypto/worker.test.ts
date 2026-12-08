@@ -189,6 +189,14 @@ describe("crypto worker session", () => {
     expect(authHeaders).toEqual([]);
   });
 
+  it("never relays a response it could not parse", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("secret-row,42", { status: 200 }));
+    await send({ op: "session", token: jwt("user-1") });
+    const listed = await send({ op: "list" });
+    expect(listed).toMatchObject({ type: "error", message: "the service's answer could not be read" });
+    expect(JSON.stringify(listed)).not.toContain("secret-row");
+  });
+
   it("refuses vault calls in http mode without a token", async () => {
     expect(await send({ op: "list" })).toMatchObject({ type: "error", message: "no session token" });
     expect(fetch).not.toHaveBeenCalled();
