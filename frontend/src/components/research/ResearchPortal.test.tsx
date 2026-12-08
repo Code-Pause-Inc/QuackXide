@@ -837,6 +837,11 @@ describe("ResearchPortal key setup and sealed queries", () => {
       phase: "unsupported",
     });
     expect(researchKeyState({ ...KEY_INFO, enrollment: "failed" }, true)).toMatchObject({ phase: "failed" });
+    // A key with no service to enroll it with: a development build on the local vault.
+    expect(researchKeyState({ ...KEY_INFO, enrollment: "unavailable" }, true)).toEqual({
+      phase: "failed",
+      error: expect.stringContaining("Set VITE_VAULT_MODE=http"),
+    });
   });
 
   it("sets up the researcher's key in the crypto worker under the portal's token", async () => {
