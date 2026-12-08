@@ -208,6 +208,14 @@ describe("QueryPanel", () => {
     );
   });
 
+  it("does not quote an answer that was not JSON", async () => {
+    const err = new SyntaxError(`Unexpected token 's', "secret-row,42" is not valid JSON`);
+    await runWith(() => Promise.reject(err));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The query did not complete: the service's answer could not be read.");
+    expect(alert.textContent).not.toContain("secret-row");
+  });
+
   it("says a refused resend may have been charged", async () => {
     const err = new ApiRefusal(409, "nonce_used", null, "nonce used", true);
     await runWith(() => Promise.reject(err));

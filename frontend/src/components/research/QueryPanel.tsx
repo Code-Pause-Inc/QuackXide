@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { ApiRefusal, ResultDiscarded, type BudgetView, type ShownResult } from "../../lib/research/client";
+import { UNREADABLE_ANSWER } from "../../lib/format";
 import QueryResultView from "./QueryResultView";
 import { inputCls, primaryBtnCls } from "./styles";
 
@@ -15,6 +16,9 @@ export function refusalMessage(err: unknown): string {
     return `The result was discarded unopened: ${err.message}. Nothing from it is shown.`;
   }
   if (!(err instanceof ApiRefusal)) {
+    // A SyntaxError is a response that is not JSON; its message quotes the
+    // body, so it is not shown.
+    if (err instanceof SyntaxError) return `The query did not complete: ${UNREADABLE_ANSWER}.`;
     // The crypto worker's messages name what failed (no data key, the
     // enclave not verified, a lost answer) and never carry query contents. A
     // TypeError is fetch's own network failure.

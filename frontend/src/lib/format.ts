@@ -12,6 +12,10 @@ export function formatBytes(n: number): string {
   return `${rounded} ${BYTE_UNITS[unit]}`;
 }
 
+/** Shown in place of a JSON parse error, whose message quotes the response
+ *  it could not parse. */
+export const UNREADABLE_ANSWER = "the service's answer could not be read";
+
 export function errorMessage(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }

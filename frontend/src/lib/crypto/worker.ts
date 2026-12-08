@@ -6,7 +6,7 @@ import { resolveAttestationTrust } from "../../config/attestation";
 import { resolveBrand } from "../../config/brand";
 import { resolveVaultConfig } from "../../config/vault";
 import { fromB64url, toB64 } from "../encoding";
-import { errorMessage } from "../format";
+import { errorMessage, UNREADABLE_ANSWER } from "../format";
 import { EnrollmentRefusedError, HttpVault } from "../vault/httpVault";
 import { LocalVault } from "../vault/localVault";
 import type { VaultClient } from "../vault/types";
@@ -373,7 +373,9 @@ scope.addEventListener("message", (ev: MessageEvent) => {
     .then((result) => respond({ id: req.id, type: "result", result }))
     .catch((err: unknown) => {
       // Crypto failures surface as generic OperationErrors, so messages carry
-      // no key material or content.
-      respond({ id: req.id, type: "error", message: errorMessage(err, "operation failed") });
+      // no key material or content. A SyntaxError's message quotes the
+      // response that failed to parse, so it is replaced.
+      const message = err instanceof SyntaxError ? UNREADABLE_ANSWER : errorMessage(err, "operation failed");
+      respond({ id: req.id, type: "error", message });
     });
 });
