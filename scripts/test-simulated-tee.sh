@@ -383,6 +383,9 @@ expect_response "second researcher cannot see the grant budget" 404
 api POST /api/v1/research/query "${OTHER_TOKEN}" \
   "$(research_query "${GRANT_ID}" "${AGG_SQL}" "" "${OTHER_RESEARCHER_ID}" "${OTHER_PUBKEY}")"
 expect_response "second researcher cannot use the grant" 403
+api GET "/api/v1/grants/${GRANT_ID}/budget" "${RESEARCHER_TOKEN}"
+expect_response "the second researcher's refusals cost the grant nothing" 200 \
+  '.limit == 3 and .remaining == 3'
 
 NONCE=$(openssl rand 32 | b64url)
 SEALED=$(research_query "${GRANT_ID}" "${AGG_SQL}" "${NONCE}")
