@@ -8,6 +8,8 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+* Steward-side CSV fixture with 5,000 fictional demo patients.
+
 * Simulated TEE acceptance covers research request denial, grant isolation,
   spent-budget top-up, and catalog unpublishing (#182).
 
