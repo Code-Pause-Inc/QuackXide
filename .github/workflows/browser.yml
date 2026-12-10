@@ -2,8 +2,10 @@ name: browser
 
 # The crypto worker, Web Crypto and IndexedDB in real browsers (#223 stage A,
 # `npm run test:browser`). Chromium on every pull request; Chromium, Firefox
-# and WebKit on main, nightly and on demand. Not a required check: the
-# maintainer adds it once it is stable.
+# and WebKit on main, nightly and on demand. The `e2e` job runs the steward's
+# upload from the production build against the simulated TEE in Chromium
+# (stage B, scripts/test-browser-e2e.sh). Not required checks: the
+# maintainer adds them once they are stable.
 
 on:
   pull_request:
@@ -122,4 +124,79 @@ jobs:
         with:
           name: browser-${{ matrix.browser }}-timings
           path: frontend/.vitest/
+          if-no-files-found: ignore
+
+  # On pull requests the e2e job runs only when what it exercises changed:
+  # the frontend, the backend, the compose files, the scripts it runs, the
+  # toolchain or this workflow. Elsewhere, and if this check fails, it runs.
+  e2e-paths:
+    name: e2e paths
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.diff.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          changed="$(git diff --name-only "$BASE_SHA" HEAD)"
+          if grep -qE '^(frontend/|backend/|docker-compose[^/]*\.ya?ml$|rust-toolchain\.toml$|scripts/(test-browser-e2e|build-wasm|check-vault)\.sh$|\.github/workflows/browser\.yml$)' <<<"$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  e2e:
+    name: e2e (chromium)
+    needs: e2e-paths
+    if: ${{ !cancelled() && needs.e2e-paths.outputs.run != 'false' }}
+    runs-on: ubuntu-latest
+    # The image build alone takes about 20 minutes when backend/ changes,
+    # as in ci.yml's simulated-tee job, then devtoken's cargo build.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The script builds the wasm modules and runs `devtoken`. No Rust cache:
+      # this job's (the backend with dev features) would be about as large as
+      # a required job's and evict theirs.
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add wasm32-unknown-unknown
+      - name: Install wasm-bindgen CLI (the version backend/Cargo.lock pins)
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: wasm-bindgen@0.2.126
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Warms the builder from the `simulated-tee` job's cache (ci.yml), which
+      # alone writes it, so the script's `docker compose build` reuses layers.
+      - uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with:
+          source: .
+          files: docker-compose.simulated-tee.yml
+          targets: sim-attestation,key-release-service,enclave-api
+          set: |
+            *.cache-from=type=gha,scope=simulated-tee
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Install Chromium
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - run: scripts/test-browser-e2e.sh
+      - name: Keep the failure trace
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-chromium
+          path: frontend/.vitest/e2e/
           if-no-files-found: ignore

@@ -117,6 +117,14 @@ else
     echo "skipped: jq is not installed (CI runs it on every pull request)"
 fi
 
+echo "== vault check: what the simulated TEE runs accept as stored =="
+# CI always runs it; locally it runs only when jq is installed.
+if command -v jq >/dev/null 2>&1; then
+    "$ROOT/scripts/check-vault.sh" selftest
+else
+    echo "skipped: jq is not installed (CI runs it on every pull request)"
+fi
+
 echo "== attribution guard: tools are never credited =="
 "$ROOT/scripts/attribution-guard.sh" selftest
 "$ROOT/scripts/attribution-guard.sh" tree

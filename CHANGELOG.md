@@ -42,6 +42,12 @@ uses [Semantic Versioning](https://semver.org/).
   sealed to, and is returned with that verified enclave. The recipient key
   is the device's `HPK2` key, and the seal module's `sealResearchQuery`
   refuses any key but `HPK2`. Opening the result is P56 (#222).
+* A browser end-to-end test in CI (#223 stage B). The `e2e (chromium)` job
+  runs `scripts/test-browser-e2e.sh`: the production frontend build, in
+  Chromium, enrolls its key and uploads a dataset to `enclave-api` on the
+  simulated TEE, and the vault then holds only the upload's `HPK2`
+  envelopes, its record and the enrolled key. The vault check is shared with
+  `scripts/test-simulated-tee.sh` (`scripts/check-vault.sh`).
 
 * A query budget on own-data queries (#298; ADR 0018). In ZK mode, each
   `POST /api/v1/query` spends one unit of the tenant's budget for the
