@@ -126,8 +126,35 @@ jobs:
           path: frontend/.vitest/
           if-no-files-found: ignore
 
+  # On pull requests the e2e job runs only when what it exercises changed:
+  # the frontend, the backend, the compose files, the scripts it runs, the
+  # toolchain or this workflow. Elsewhere, and if this check fails, it runs.
+  e2e-paths:
+    name: e2e paths
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.diff.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          changed="$(git diff --name-only "$BASE_SHA" HEAD)"
+          if grep -qE '^(frontend/|backend/|docker-compose[^/]*\.ya?ml$|rust-toolchain\.toml$|scripts/(test-browser-e2e|build-wasm|check-vault)\.sh$|\.github/workflows/browser\.yml$)' <<<"$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   e2e:
     name: e2e (chromium)
+    needs: e2e-paths
+    if: ${{ !cancelled() && needs.e2e-paths.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     # The image build alone takes about 20 minutes when backend/ changes,
     # as in ci.yml's simulated-tee job, then devtoken's cargo build.
@@ -141,7 +168,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - run: rustup target add wasm32-unknown-unknown
       - name: Install wasm-bindgen CLI (the version backend/Cargo.lock pins)
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: wasm-bindgen@0.2.126
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
