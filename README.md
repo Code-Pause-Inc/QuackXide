@@ -1,56 +1,87 @@
-<p align="center"><img src="assets/logo.png" alt="QuackXide" width="200"></p>
+<p align="center"><img src="assets/logo.png" alt="QuackXide" width="320"></p>
 
 # QuackXide
 
-**Data goes in. Analysis comes out. The dataset doesn’t.**
+**Confidential analytics for organizations that need to work with sensitive data.**
 
-QuackXide lets organizations run collaborative analysis on sensitive data
-without handing over the underlying records. The data owner decides who
-can use a dataset. Approved collaborators can ask their own aggregate
-questions, and the owner keeps an audit trail of access and activity.
+> Data goes in. Analysis comes out. The dataset doesn't.
 
-## When to use it
+## Purpose
+
+QuackXide lets organizations open a dataset for analysis while keeping the
+underlying records under their control. Data stewards decide who can use a
+dataset and can revoke access. Approved collaborators can ask their own
+aggregate questions, and the steward gets an audit trail of access and query
+activity.
+
+## Why use it
+
+Sending a copy of a dataset gives the recipient more than the answer they
+need. Sending a report means the data owner has to prepare another one every
+time someone has a follow-up question. QuackXide gives approved collaborators
+a way to explore the data while enforcing the rules on what comes back.
 
 - **Clinical research.** A hospital lets an outside research team compare
-  outcomes across cohorts while keeping patient records under hospital control.
+  outcomes across cohorts without transferring patient records.
 - **Supply chain analysis.** A carrier lets a customer compare average delivery
   delays by region without sending individual shipment or customer records.
-
-Use QuackXide when collaborators need to ask follow-up questions, but the
-organization holding the data needs to keep control of the records.
+- **Internal reporting.** A data-owning team gives another department access
+  to aggregate trends while keeping the underlying records in its own workspace.
 
 ## How it works
 
-1. **Publish a dataset.** A data steward uploads the encrypted dataset and
-   publishes a dictionary that describes what’s available.
-2. **Grant access.** The steward approves a collaborator’s access to that
-   dataset and can revoke it when the work is finished.
-3. **Run the analysis.** The collaborator submits aggregate queries from
-   their browser. QuackXide applies the disclosure rules to each answer and
-   returns the results the collaborator is allowed to see.
+1. **Upload and publish.** A steward uploads a Parquet dataset. The browser
+   encrypts it before sending it. The steward publishes a listing with a data
+   dictionary so collaborators know what questions the dataset can answer.
+2. **Request and approve access.** A researcher requests access to the listed
+   dataset. The steward decides whether to grant it and can withdraw it later.
+3. **Query and review results.** The researcher runs a supported aggregate
+   query in the browser. QuackXide checks access, runs the query in a verified
+   enclave, and applies disclosure controls before returning the result.
 
-## How the data stays protected
+The [researcher guide](docs/RESEARCHER_GUIDE.md) shows supported queries and
+how to interpret released groups, withheld results, and refusals.
 
-QuackXide stores dataset contents encrypted and runs queries in a verified
-confidential computing environment. It withholds small groups and masks
-overly revealing totals before releasing results. Results are signed and
-encrypted for the intended collaborator; access and query activity are
-recorded for audit.
+## Security posture
 
-## Explore the documentation
+| Boundary | What it protects |
+| --- | --- |
+| **Data at rest** | Dataset contents are encrypted before storage. Listings and access records are separate from the encrypted dataset. |
+| **Data in use** | The query engine decrypts and processes the data in an attested confidential computing environment, in memory. |
+| **Results** | Researchers receive aggregates, not source records. Disclosure rules withhold small groups and mask totals that would reveal too much about individual records. The enclave signs and encrypts the released result for the intended researcher. |
+| **Oversight** | Dataset grants are revocable. The audit stream records security decisions and outcomes without copying source records into the log. |
 
-- [Architecture](docs/ARCHITECTURE.md): how the browser, storage, and query engine fit together.
-- [Threat model](docs/THREAT_MODEL.md): who can see what, and how the controls are enforced.
-- [Researcher guide](docs/RESEARCHER_GUIDE.md): supported analysis, query examples, and how to read results.
-- [Benchmarks](docs/BENCHMARKS.md): what is measured and how to reproduce it.
-- [Release scope](docs/PROJECT_SCOPE.md) and [design decisions](docs/adr/): the v1 design and decisions behind it.
+The [threat model](docs/THREAT_MODEL.md) explains the trust boundaries, the
+scope of each control, and how those controls are tested.
+
+## System at a glance
+
+| Component | Role |
+| --- | --- |
+| **Steward and researcher workspaces** | React and TypeScript frontends for publishing datasets, approving access, and running research queries. The browser crypto worker handles encryption and opens results. |
+| **Encrypted Drive** | A separate workspace for files encrypted with browser-held keys before upload. |
+| **API and query engine** | A Rust service built on Axum, with Apache DataFusion, Arrow, and Parquet for aggregate analysis and disclosure checks. |
+| **Vault and access registry** | The vault stores encrypted dataset snapshots. The registry records listings, requests, grants, and usage. |
+
+The production deployment design runs the API and query engine together in
+Google Confidential Space on Intel TDX, with Cloud KMS controlling key release
+to the attested workload. See the [architecture](docs/ARCHITECTURE.md) for
+the full data paths and [design decisions](docs/adr/) for the reasoning
+behind them.
 
 ## Development
 
-[Run QuackXide locally](docs/LOCAL_SETUP.md), including the
-[simulated enclave](docs/LOCAL_SETUP.md#simulated-tee-local-docker).
-See the [development guide](docs/DEVELOPMENT.md),
-[testing guide](docs/TESTING.md), and [data policy](docs/DATA_POLICY.md).
+For a hands-on walkthrough with synthetic data, follow the
+[local setup guide](docs/LOCAL_SETUP.md). The
+[simulated enclave](docs/LOCAL_SETUP.md#simulated-tee-local-docker) lets the team
+exercise the upload and research workflow locally.
+
+| For more detail | Read |
+| --- | --- |
+| Set up a workstation and run checks | [Development guide](docs/DEVELOPMENT.md) |
+| Understand verification and performance | [Testing](docs/TESTING.md) and [benchmarks](docs/BENCHMARKS.md) |
+| Compare the local simulation and production topology | [Simulated enclave and Google Cloud](docs/SIMULATED_TEE_GCP_GUIDE.md) |
+| Check release scope and fixture requirements | [Project scope](docs/PROJECT_SCOPE.md) and [data policy](docs/DATA_POLICY.md) |
 
 ## Team
 
