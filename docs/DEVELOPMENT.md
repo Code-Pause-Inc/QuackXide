@@ -11,7 +11,7 @@ How to set up a machine, run the tests, and fix a failing
   install a separate Rust.
 * **Node**, at the version in `.nvmrc` (for example `nvm install` from the
   repository root).
-* **openssl**, to generate the local JWT secret (README "Development").
+* **openssl**, to generate the local JWT secret ([Local setup](LOCAL_SETUP.md#development)).
 * **bash**, for `scripts/`. CI runs on Linux and macOS only. On Windows, use
   WSL2 and keep the clone inside the WSL2 file system (`~/…`, not `/mnt/c/…`),
   where builds are much faster.
@@ -30,7 +30,7 @@ How to set up a machine, run the tests, and fix a failing
     `npx playwright install chromium firefox webkit` from `frontend/`
     ([`docs/TESTING.md`](TESTING.md#frontend-tests));
   * **Docker** with Compose, for the
-    [simulated TEE](../README.md#simulated-tee-local-docker) and
+    [simulated TEE](LOCAL_SETUP.md#simulated-tee-local-docker) and
     `scripts/test-simulated-tee.sh`.
 
 Then, once per clone:
@@ -97,9 +97,9 @@ their own instructions in [`backend/fuzz/README.md`](../backend/fuzz/README.md).
 Where each kind of test goes is in [`docs/TESTING.md`](TESTING.md).
 
 To run the API, mint a dev token, or run the sealed-query demo, follow
-README [Development](../README.md#development). For the steward and
+[Local setup](LOCAL_SETUP.md#development). For the steward and
 researcher lifecycle on one machine, use the
-[local research stack](../README.md#local-research-stack-dev-only).
+[local research stack](LOCAL_SETUP.md#local-research-stack-dev-only).
 
 ## Why check.sh failed
 
