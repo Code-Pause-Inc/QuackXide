@@ -5,6 +5,8 @@ import {
   ApiRefusal,
   type BudgetView,
   type ResearchResultView,
+  ResultDiscarded,
+  type ShownResult,
   readRefusal,
 } from "../../lib/research/client";
 import QueryPanel from "./QueryPanel";
@@ -27,7 +29,7 @@ async function refusal(status: number, body: object | string) {
 }
 
 async function runWith(
-  run: (sql: string) => Promise<ResearchResultView>,
+  run: (sql: string) => Promise<ShownResult>,
   { budget }: { budget?: BudgetView } = { budget: BUDGET },
 ) {
   const onRan = vi.fn(async () => undefined);
@@ -54,7 +56,7 @@ describe("QueryPanel", () => {
   });
 
   it("shows the released groups of a result and reloads the allowance", async () => {
-    const onRan = await runWith(() => Promise.resolve(RESULT));
+    const onRan = await runWith(() => Promise.resolve({ view: RESULT, sealed: true }));
     expect(await screen.findByRole("cell", { name: "eng" })).toBeInTheDocument();
     expect(screen.getByText(/2 groups were withheld/)).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -181,5 +183,42 @@ describe("QueryPanel", () => {
   it("explains a network failure", async () => {
     await runWith(() => Promise.reject(new TypeError("fetch")));
     expect(await screen.findByRole("alert")).toHaveTextContent("could not be sent");
+  });
+
+  it("shows a sealed result as opened in the browser", async () => {
+    await runWith(() => Promise.resolve({ view: RESULT, sealed: true }));
+    expect(await screen.findByText(/opened in this browser/)).toBeInTheDocument();
+    expect(screen.getByRole("cell", { name: "eng" })).toBeInTheDocument();
+  });
+
+  it("shows nothing of a discarded result, and says it was likely charged", async () => {
+    const err = new ResultDiscarded("signature", "the sealed result's signature does not match");
+    await runWith(() => Promise.reject(err));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The result was discarded unopened");
+    expect(alert).toHaveTextContent("signature does not match");
+    expect(alert).toHaveTextContent("likely charged");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("names the crypto worker's reason when a sealed query did not complete", async () => {
+    await runWith(() => Promise.reject(new Error("enclave attestation unavailable (timeout)")));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The query did not complete: enclave attestation unavailable (timeout).",
+    );
+  });
+
+  it("does not quote an answer that was not JSON", async () => {
+    const err = new SyntaxError(`Unexpected token 's', "secret-row,42" is not valid JSON`);
+    await runWith(() => Promise.reject(err));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The query did not complete: the service's answer could not be read.");
+    expect(alert.textContent).not.toContain("secret-row");
+  });
+
+  it("says a refused resend may have been charged", async () => {
+    const err = new ApiRefusal(409, "nonce_used", null, "nonce used", true);
+    await runWith(() => Promise.reject(err));
+    expect(await screen.findByRole("alert")).toHaveTextContent("may have been charged");
   });
 });

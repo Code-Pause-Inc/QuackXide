@@ -257,6 +257,20 @@ describe("ResearchClient.researchQuery", () => {
     });
   });
 
+  it("refuses to send a plain query from a release build, before any request", async () => {
+    vi.stubEnv("MODE", "release");
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await expect(
+        new ResearchClient("https://api.example", "tok").researchQuery("s1", "health", "SELECT 1"),
+      ).rejects.toThrow("only sealed");
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("throws the refusal's status, code, reason and fixed message", async () => {
     const body = { error: "joins are not permitted", code: "query_rejected", reason: "join" };
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status: 422 })));

@@ -45,11 +45,22 @@ impl ResultSigningKey {
     /// enclave never starts with weak keys.
     pub fn generate() -> Self {
         let mut ed_seed = Zeroizing::new([0u8; 32]);
-        let mut ml_seed = Zeroizing::new(ml_dsa::B32::default());
+        let mut ml_seed = Zeroizing::new([0u8; 32]);
         getrandom::fill(ed_seed.as_mut()).expect("OS RNG available");
-        getrandom::fill(ml_seed.as_mut_slice()).expect("OS RNG available");
+        getrandom::fill(ml_seed.as_mut()).expect("OS RNG available");
+        Self::from_seeds(&ed_seed, &ml_seed)
+    }
+
+    /// The key pair for two 32-byte seeds, one per scheme. Only the committed
+    /// test-vector generators pass published seeds; everything else calls
+    /// [`ResultSigningKey::generate`], so the vectors pin the code production
+    /// runs.
+    pub fn from_seeds(ed25519_seed: &[u8; 32], ml_dsa_65_seed: &[u8; 32]) -> Self {
+        // Filled in place, so no copy of the seed outlives this call.
+        let mut ml_seed = Zeroizing::new(ml_dsa::B32::default());
+        ml_seed.copy_from_slice(ml_dsa_65_seed);
         Self {
-            ed25519: ed25519_dalek::SigningKey::from_bytes(&ed_seed),
+            ed25519: ed25519_dalek::SigningKey::from_bytes(ed25519_seed),
             ml_dsa_65: ml_dsa::SigningKey::from_seed(&ml_seed),
         }
     }

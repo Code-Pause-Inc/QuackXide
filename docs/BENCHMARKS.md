@@ -209,6 +209,49 @@ own rather than across:
   Chromium timings with its base commit's, on one runner ("Comparing a
   change").
 
+## Opening a sealed research result
+
+The researcher's crypto worker opens each sealed result (ADR 0010,
+`frontend/src/lib/crypto/researchResult.ts`). `npm run bench:browser` times
+the whole open as the `open research result (verify + open)` bench in
+`timings.browser.bench.ts`, so the `browser-timings` job of the `bench`
+workflow runs it and compares it with the base commit like the other
+browser timings.
+
+**Method.** One call is the worker's `openSealedResult` on the valid
+response of `fixtures/research/sealed-results.json` (a 201-byte payload
+of two groups): recompute the result `info` from the request in the
+envelope module, check the Ed25519 and ML-DSA-65 signatures in the
+enclave-check module, decrypt the device seed under its non-extractable
+AES-GCM key, open the `HPK2` frame (X-Wing decapsulation and the AEAD) and
+parse the payload. Both modules are loaded and the call has run once
+before timing, so neither module's load is in it; the attestation round
+trip and the network are not either. Each sample is a batch of calls
+lasting at least 50 ms, as for the other browser timings, on the page's
+main thread. The signatures and the decapsulation cost the same at any
+result size, and a result is at most the engine's row limit of aggregate
+groups, so the open's time barely depends on the result.
+
+**Numbers.** A documented manual run on the laptop of the `HPK1`
+baseline below (13th Gen Intel Core i7-1355U, Linux under WSL2), in
+Chromium 159.0.8154.6 (Playwright's headless shell), 64 samples:
+
+| Bench | p50 | p99 | Mean |
+| --- | --- | --- | --- |
+| `open research result (verify + open)` | 2.40 ms | 3.13 ms | 2.42 ms |
+
+`verifyResultSignature` adds 15,630 bytes (3,898 brotli-compressed) to
+the enclave-check module: 798,243 bytes, 217,339 brotli-compressed,
+under its 256 KiB target ("Targets" below). The seal module does not
+change, so stewards download nothing more.
+
+**Target, proposed, needs @AxolDad:** in Chromium on the GitHub-hosted
+`ubuntu-latest` runner the `browser-timings` job uses, the open's p50 at
+most 10 ms and its p99 at most 20 ms, read from that job's numbers on
+the pull request that adds it. On a slower device the open stays well
+under the query's own round trip, which includes the enclave's query
+time.
+
 ## Steward upload in the browser
 
 The browser side of a steward upload (ADR 0014), timed end to end at the
@@ -424,8 +467,9 @@ Agreed with the maintainer (2026-11-23). On the machine above, in Chromium:
 * a 100 MiB payload seals in under 3 s (now 1.99 s);
 * the module's peak stays at most 3.1 times the payload at 100 MiB and above;
 * the seal module (`envelope_bg.wasm`) stays under 80 KiB
-  brotli-compressed (now 69.0 KiB), with the hybrid suite (#187) linked and
-  the browser on `HPK2` (#186). Proposed on #239 (2026-11-28),
+  brotli-compressed (now 69.1 KiB), with the hybrid suite (#187) linked,
+  the browser on `HPK2` (#186) and the research query's `HPK2` seal (#239).
+  Proposed on #239 (2026-11-28),
   awaiting the maintainer.
 
 Agreed with the maintainer on #239 (2026-11-27):
@@ -436,10 +480,10 @@ Agreed with the maintainer on #239 (2026-11-27):
   the first thing to try.
 
 The module sizes are from
-[run 46818300443](https://github.com/Code-Pause-Inc/QuackXide/actions/runs/46818300443)
-of #340's `browser-timings` job, on a GitHub-hosted `ubuntu-latest` runner:
-the seal module is 172 239 bytes (70 657 brotli-compressed) and the
-enclave-check module 782 625 bytes (213 414).
+[run 47737617516](https://github.com/Code-Pause-Inc/QuackXide/actions/runs/47737617516)
+of #338's `browser-timings` job, on a GitHub-hosted `ubuntu-latest` runner:
+the seal module is 172 904 bytes (70 716 brotli-compressed) and the
+enclave-check module 782 625 bytes (213 450).
 
 The regression threshold is the one above. Since these runs are
 not criterion runs, base and head are compared by running the script on

@@ -5,16 +5,18 @@
 import { resolveAttestationTrust } from "../../config/attestation";
 import { resolveBrand } from "../../config/brand";
 import { resolveVaultConfig } from "../../config/vault";
-import { toB64 } from "../encoding";
-import { errorMessage } from "../format";
+import { fromB64url, toB64 } from "../encoding";
+import { errorMessage, UNREADABLE_ANSWER } from "../format";
 import { EnrollmentRefusedError, HttpVault } from "../vault/httpVault";
 import { LocalVault } from "../vault/localVault";
 import type { VaultClient } from "../vault/types";
 import { EnclaveCache } from "./attestation";
 import { generateMasterKey, keyFingerprint } from "./core";
 import { uploadDataset } from "./datasetUpload";
-import { createDeviceHpkeKey, isHybridKey } from "./devicekey";
+import { createDeviceHpkeKey, isHybridKey, openWithDeviceKey } from "./devicekey";
 import { downloadFile, listFiles, removeFile, uploadFile, type DriveContext } from "./drive";
+import { verifyResultSignature } from "./enclaveCheck";
+import { envelopeInfo, sealResearchQuery } from "./envelope";
 import {
   identityKey,
   LOCAL_IDENTITY,
@@ -25,7 +27,17 @@ import {
   type KeyIdentity,
 } from "./keystore";
 import { decodeSessionClaims, parseWorkerRequest } from "./protocol";
-import type { EnclaveStatus, InitResult, SessionClaims, WorkerRequest, WorkerResponse } from "./protocol";
+import type {
+  EnclaveStatus,
+  KeySetupResult,
+  OpenedResearchResult,
+  ResearchQueryAnswer,
+  SessionClaims,
+  WorkerRequest,
+  WorkerResponse,
+} from "./protocol";
+import { sendSealedQuery, type ResearchQueryContext, type ResearchQueryFields, type SealedQueryResponse } from "./researchQuery";
+import { openSealedResult, SealedResultRefusal, type SentQuery } from "./researchResult";
 
 type WorkerScope = {
   addEventListener(type: "message", cb: (ev: MessageEvent) => void): void;
@@ -55,6 +67,14 @@ const enclave = new EnclaveCache(() => {
   };
 });
 
+/** Research queries this worker sent whose sealed result is not opened yet,
+ *  by result handle, in memory only: the request each answers, which the
+ *  result is checked against, never the page's account of it. An entry is
+ *  taken by its one open attempt, and all are dropped when the tenant
+ *  changes; the oldest is dropped past `MAX_WAITING_RESULTS`. */
+const waitingResults = new Map<string, { sent: SentQuery; response: SealedQueryResponse }>();
+const MAX_WAITING_RESULTS = 16;
+
 async function handleVerifyEnclave(): Promise<EnclaveStatus> {
   const { keyId, expiresAt } = await enclave.current();
   return { keyId, expiresAtIso: new Date(expiresAt * 1000).toISOString() };
@@ -67,10 +87,15 @@ function handleSession(token: string): null {
     // never leave stale credentials in use.
     session = null;
     enclave.clear();
+    waitingResults.clear();
     throw new Error("malformed session token");
   }
-  // A verified enclave is not carried across tenants.
-  if (session?.claims.tid !== claims.tid) enclave.clear();
+  // A verified enclave, and results waiting to open, are not carried
+  // across tenants.
+  if (session?.claims.tid !== claims.tid) {
+    enclave.clear();
+    waitingResults.clear();
+  }
   session = { token, claims };
   return null;
 }
@@ -166,7 +191,7 @@ async function loadOrCreateKeys(): Promise<{ keys: DeviceKeys; created: boolean 
   return { keys: deviceKeys, created: true };
 }
 
-async function handleInit(): Promise<InitResult> {
+async function handleSetupKeys(): Promise<KeySetupResult> {
   // When no HPKE key is stored yet, ensureKeys loads the envelope module to
   // create one, so a browser that cannot run it is reported here rather than
   // first on an upload. With a stored key the module loads on first use.
@@ -179,7 +204,7 @@ async function handleInit(): Promise<InitResult> {
   // account (another device, or a cleared browser) is refused, and the UI
   // says so.
   // An unreachable backend does not block the drive; the next init retries.
-  let enrollment: InitResult["enrollment"] = "unavailable";
+  let enrollment: KeySetupResult["enrollment"] = "unavailable";
   const vault = vaultFor(keys);
   if (hpkePublicKeyB64 && vault.enrollTenantKey) {
     try {
@@ -219,8 +244,9 @@ async function context(id?: number): Promise<DriveContext> {
   };
 }
 
-/** A dataset upload seals to the device's existing key and never creates
- *  one: key setup belongs to the drive's first-run acknowledgement. Only an
+/** A dataset upload or a research query uses the device's existing key and
+ *  never creates one: key setup (`setupKeys`) belongs to the first-run
+ *  acknowledgement, the drive's or the research portal's. Only an
  *  `HPK2` key is offered: a stored `HPK1` key reads as no key, so no caller
  *  can seal to it. */
 async function existingKeys(): Promise<DeviceKeys | null> {
@@ -236,6 +262,63 @@ async function existingKeys(): Promise<DeviceKeys | null> {
   const ensured = (await ensuring)?.keys;
   if (ensured && sameIdentity(ensured.identity, identity)) return hybridOnly(ensured);
   return hybridOnly(await loadDeviceKeys(identity));
+}
+
+/** Seal and send a research query; keep the request with its sealed result
+ *  and hand the page only a handle to it. */
+async function handleResearchQuery(fields: ResearchQueryFields): Promise<ResearchQueryAnswer> {
+  const ctx: ResearchQueryContext = {
+    keys: await existingKeys(),
+    // One snapshot, which the query is sealed under and its result checked
+    // against.
+    session: session ? { token: session.token, claims: { ...session.claims } } : null,
+    apiBaseUrl: resolveBrand(import.meta.env).apiBaseUrl.replace(/\/$/, ""),
+    enclave,
+    fetch: (input, init) => fetch(input, init),
+    seal: sealResearchQuery,
+  };
+  const outcome = await sendSealedQuery(ctx, fields);
+  if ("refused" in outcome) return outcome;
+  // sendSealedQuery sends nothing without both.
+  if (!ctx.session || !ctx.keys) throw new Error("not signed in");
+  const sent: SentQuery = {
+    tid: ctx.session.claims.tid,
+    grantId: fields.grantId,
+    sql: fields.sql,
+    requestNonce: new Uint8Array(fromB64url(outcome.requestNonce)),
+    enclave: outcome.enclave,
+    keys: ctx.keys,
+  };
+  const resultId = crypto.randomUUID();
+  if (waitingResults.size >= MAX_WAITING_RESULTS) {
+    const oldest = waitingResults.keys().next().value;
+    if (oldest !== undefined) waitingResults.delete(oldest);
+  }
+  waitingResults.set(resultId, { sent, response: outcome.sealed });
+  return { sealed: { resultId } };
+}
+
+/** Check and open a waiting sealed result. A result that fails a check is
+ *  reported as discarded, with the step that refused it. */
+async function handleOpenResearchResult(resultId: string): Promise<OpenedResearchResult> {
+  const waiting = waitingResults.get(resultId);
+  // One attempt per result: a refused result cannot be offered again.
+  waitingResults.delete(resultId);
+  if (!waiting) throw new Error("no sealed result is waiting under this handle");
+  if (session?.claims.tid !== waiting.sent.tid) throw new Error("the session changed; the result was discarded");
+  try {
+    const result = await openSealedResult(waiting.sent, waiting.response, {
+      verify: verifyResultSignature,
+      info: envelopeInfo,
+      open: openWithDeviceKey,
+    });
+    return { result };
+  } catch (err) {
+    if (err instanceof SealedResultRefusal) {
+      return { discarded: { step: err.step, message: err.message } };
+    }
+    throw err;
+  }
 }
 
 /** `keys` without its HPKE key unless that key is an `HPK2` key. */
@@ -257,13 +340,17 @@ async function dispatch(req: WorkerRequest): Promise<unknown> {
         },
         req,
       );
+    case "researchQuery":
+      return handleResearchQuery(req);
+    case "openResearchResult":
+      return handleOpenResearchResult(req.resultId);
     case "verifyEnclave":
       return handleVerifyEnclave();
     case "invalidateEnclave":
       enclave.invalidate();
       return null;
-    case "init":
-      return handleInit();
+    case "setupKeys":
+      return handleSetupKeys();
     case "upload":
       return uploadFile(await context(req.id), req.file);
     case "list":
@@ -285,7 +372,9 @@ scope.addEventListener("message", (ev: MessageEvent) => {
     .then((result) => respond({ id: req.id, type: "result", result }))
     .catch((err: unknown) => {
       // Crypto failures surface as generic OperationErrors, so messages carry
-      // no key material or content.
-      respond({ id: req.id, type: "error", message: errorMessage(err, "operation failed") });
+      // no key material or content. A SyntaxError's message quotes the
+      // response that failed to parse, so it is replaced.
+      const message = err instanceof SyntaxError ? UNREADABLE_ANSWER : errorMessage(err, "operation failed");
+      respond({ id: req.id, type: "error", message });
     });
 });

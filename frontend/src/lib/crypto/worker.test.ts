@@ -53,7 +53,11 @@ vi.mock("./datasetUpload", async (importOriginal) => {
 });
 
 // The envelope WebAssembly is a build artifact; sealing is not under test.
-vi.mock("./envelope", () => ({ loadEnvelopeModule: vi.fn(async () => undefined) }));
+vi.mock("./envelope", () => ({
+  loadEnvelopeModule: vi.fn(async () => undefined),
+  sealResearchQuery: vi.fn(),
+  envelopeInfo: {},
+}));
 
 // Stand-in drive layer: makes one vault request and reports the session
 // claims the worker handed to the crypto core.
@@ -66,6 +70,18 @@ vi.mock("./drive", () => ({
   downloadFile: vi.fn(),
   removeFile: vi.fn(),
 }));
+
+// Sending and opening are under test in researchQuery.test.ts and
+// researchResult.test.ts; here only what the worker keeps and hands out is.
+vi.mock("./researchQuery", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./researchQuery")>();
+  return { ...actual, sendSealedQuery: vi.fn(actual.sendSealedQuery) };
+});
+vi.mock("./researchResult", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./researchResult")>()),
+  openSealedResult: vi.fn(),
+}));
+vi.mock("./enclaveCheck", () => ({ verifyResultSignature: vi.fn() }));
 
 // The cache is under test in attestation.test.ts; here only the wiring is.
 const { cache, EnclaveCacheCtor } = vi.hoisted(() => {
@@ -173,6 +189,14 @@ describe("crypto worker session", () => {
     expect(authHeaders).toEqual([]);
   });
 
+  it("never relays a response it could not parse", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("secret-row,42", { status: 200 }));
+    await send({ op: "session", token: jwt("user-1") });
+    const listed = await send({ op: "list" });
+    expect(listed).toMatchObject({ type: "error", message: "the service's answer could not be read" });
+    expect(JSON.stringify(listed)).not.toContain("secret-row");
+  });
+
   it("refuses vault calls in http mode without a token", async () => {
     expect(await send({ op: "list" })).toMatchObject({ type: "error", message: "no session token" });
     expect(fetch).not.toHaveBeenCalled();
@@ -190,7 +214,7 @@ describe("crypto worker session", () => {
 describe("crypto worker keys and enrollment", () => {
   it("binds the keys and tenant id to the session identity", async () => {
     await send({ op: "session", token: jwt("user-1", "tenant-9") });
-    const init = await send({ op: "init" });
+    const init = await send({ op: "setupKeys" });
     expect(init).toMatchObject({
       type: "result",
       result: {
@@ -201,22 +225,22 @@ describe("crypto worker keys and enrollment", () => {
   });
 
   it("has no keys without a session in http mode", async () => {
-    expect(await send({ op: "init" })).toMatchObject({ type: "error", message: "no session token" });
+    expect(await send({ op: "setupKeys" })).toMatchObject({ type: "error", message: "no session token" });
   });
 
   it("reports an enrolled key, and a refused one from another device", async () => {
     stored.hasHpke = true;
     await send({ op: "session", token: jwt("user-1") });
-    expect(await send({ op: "init" })).toMatchObject({ result: { enrollment: "enrolled" } });
+    expect(await send({ op: "setupKeys" })).toMatchObject({ result: { enrollment: "enrolled" } });
 
     stored.enrollStatus = 409;
-    expect(await send({ op: "init" })).toMatchObject({ result: { enrollment: "refused" } });
+    expect(await send({ op: "setupKeys" })).toMatchObject({ result: { enrollment: "refused" } });
   });
 
   it("adds an HPKE key later without replacing the master key", async () => {
     const keystore = await import("./keystore");
     await send({ op: "session", token: jwt("user-1") });
-    expect(await send({ op: "init" })).toMatchObject({ result: { enrollment: "unavailable" } });
+    expect(await send({ op: "setupKeys" })).toMatchObject({ result: { enrollment: "unavailable" } });
     expect(keystore.saveDeviceKeys).not.toHaveBeenCalled();
 
     // The envelope module now loads; a new worker starts.
@@ -225,7 +249,7 @@ describe("crypto worker keys and enrollment", () => {
     await import("./worker");
     const ks = await import("./keystore");
     await send({ op: "session", token: jwt("user-1") });
-    expect(await send({ op: "init" })).toMatchObject({ result: { enrollment: "enrolled" } });
+    expect(await send({ op: "setupKeys" })).toMatchObject({ result: { enrollment: "enrolled" } });
     expect(ks.saveDeviceKeys).toHaveBeenCalledWith(
       expect.objectContaining({
         kek: { stand_in: "kek" },
@@ -240,7 +264,7 @@ describe("crypto worker keys and enrollment", () => {
     stored.moduleLoads = true;
     const keystore = await import("./keystore");
     await send({ op: "session", token: jwt("user-1") });
-    const init = await send({ op: "init" });
+    const init = await send({ op: "setupKeys" });
     const saved = vi.mocked(keystore.saveDeviceKeys).mock.calls.at(-1)?.[0];
     expect(saved?.hpke?.publicKeyRaw.byteLength).toBe(1216);
     expect(init).toMatchObject({ result: { hpkeKeyAvailable: true, enrollment: "enrolled" } });
@@ -255,7 +279,7 @@ describe("crypto worker keys and enrollment", () => {
     stored.moduleLoads = true;
     const keystore = await import("./keystore");
     await send({ op: "session", token: jwt("user-1") });
-    await send({ op: "init" });
+    await send({ op: "setupKeys" });
     expect(keystore.saveDeviceKeys).toHaveBeenCalledWith({
       identity: { iss: "quackxide-dev", sub: "user-1", tid: "tenant-1" },
       tenantId: "tenant-1",
@@ -270,7 +294,7 @@ describe("crypto worker keys and enrollment", () => {
     stored.hpkeBytes = 32;
     const keystore = await import("./keystore");
     await send({ op: "session", token: jwt("user-1") });
-    expect(await send({ op: "init" })).toMatchObject({
+    expect(await send({ op: "setupKeys" })).toMatchObject({
       result: { hpkeKeyAvailable: false, hpkePublicKeyB64: null, enrollment: "unavailable" },
     });
     expect(keystore.saveDeviceKeys).not.toHaveBeenCalled();
@@ -368,6 +392,19 @@ describe("crypto worker enclave operations", () => {
     });
   });
 
+  it("refuses a research query without a session and sends nothing", async () => {
+    const res = await send({
+      op: "researchQuery",
+      grantId: "grant-1",
+      steward: "6f2c8a2e-1111-4222-8333-444455556666",
+      connector: "upload-cohort",
+      sql: "SELECT 1",
+    });
+    expect(res).toMatchObject({ type: "error", message: "not signed in" });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(cache.current).not.toHaveBeenCalled();
+  });
+
   it("invalidates the cache on request", async () => {
     expect(await send({ op: "invalidateEnclave" })).toMatchObject({ type: "result" });
     expect(cache.invalidate).toHaveBeenCalledTimes(1);
@@ -388,6 +425,124 @@ describe("crypto worker enclave operations", () => {
     cache.clear.mockClear();
     await send({ op: "session", token: "not.a-jwt" });
     expect(cache.clear).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("crypto worker research results", () => {
+  const FIELDS = {
+    grantId: "grant-1",
+    steward: "6f2c8a2e-1111-4222-8333-444455556666",
+    connector: "upload-cohort",
+    sql: "SELECT condition, COUNT(*) AS n FROM t GROUP BY condition",
+  };
+  const NONCE = new Uint8Array(32).fill(0x42);
+  const SEALED = {
+    version: 1,
+    key_id: "k1",
+    sealed_result: "c2VhbGVkLXJlc3VsdC1ieXRlcw",
+    signature: { ed25519: "ZWQtc2lnbmF0dXJl", ml_dsa_65: "bWwtZHNhLXNpZ25hdHVyZQ" },
+  };
+  const ENCLAVE = {
+    keyId: "k1",
+    expiresAt: 1_800_000_000,
+    requestKey: { suite: "HPK2", publicKey: "cmVxdWVzdC1rZXk" },
+    signingKeys: { ed25519: "c2lnbmluZy1lZA", mlDsa65: "c2lnbmluZy1tbA" },
+  };
+  const VIEW = {
+    rows: [{ condition: "flu", n: 23 }],
+    row_count: 1,
+    suppressed_rows: 0,
+    min_cohort: 11,
+    budget_remaining: 9,
+    tee_platform: "simulated",
+  };
+
+  async function sealedQuery(): Promise<string> {
+    const { sendSealedQuery } = await import("./researchQuery");
+    vi.mocked(sendSealedQuery).mockResolvedValueOnce({
+      sealed: SEALED,
+      requestNonce: btoa(String.fromCharCode(...NONCE)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+      enclave: ENCLAVE,
+    });
+    const res = await send({ op: "researchQuery", ...FIELDS });
+    const resultId = (res as { result: { sealed: { resultId: string } } }).result.sealed.resultId;
+    return resultId;
+  }
+
+  beforeEach(async () => {
+    stored.hasHpke = true;
+    await send({ op: "session", token: jwt("researcher", "tenant-r") });
+  });
+
+  it("hands the page a handle, never the sealed result, nonce or enclave keys", async () => {
+    const { sendSealedQuery } = await import("./researchQuery");
+    vi.mocked(sendSealedQuery).mockResolvedValueOnce({ sealed: SEALED, requestNonce: "QkJC", enclave: ENCLAVE });
+    const res = await send({ op: "researchQuery", ...FIELDS });
+    expect(res).toMatchObject({ type: "result", result: { sealed: { resultId: expect.any(String) } } });
+    const text = JSON.stringify(res);
+    for (const secret of [SEALED.sealed_result, SEALED.signature.ml_dsa_65, ENCLAVE.signingKeys.ed25519, "QkJC"]) {
+      expect(text).not.toContain(secret);
+    }
+  });
+
+  it("passes the API's refusal through", async () => {
+    const { sendSealedQuery } = await import("./researchQuery");
+    const refused = { refused: { status: 403, code: "grant_refused", reason: null, message: "no" }, maybeCharged: false };
+    vi.mocked(sendSealedQuery).mockResolvedValueOnce(refused);
+    expect(await send({ op: "researchQuery", ...FIELDS })).toMatchObject({ type: "result", result: refused });
+  });
+
+  it("opens a result against the request it sent, once", async () => {
+    const { openSealedResult } = await import("./researchResult");
+    vi.mocked(openSealedResult).mockResolvedValueOnce(VIEW);
+    const resultId = await sealedQuery();
+    expect(await send({ op: "openResearchResult", resultId })).toMatchObject({
+      type: "result",
+      result: { result: VIEW },
+    });
+    const [sent, response] = vi.mocked(openSealedResult).mock.calls[0]!;
+    expect(sent).toMatchObject({ tid: "tenant-r", grantId: FIELDS.grantId, sql: FIELDS.sql, enclave: ENCLAVE });
+    expect([...sent.requestNonce]).toEqual([...NONCE]);
+    expect(sent.keys.identity.tid).toBe("tenant-r");
+    expect(response).toEqual(SEALED);
+    // A second attempt finds nothing: a result is offered for opening once.
+    expect(await send({ op: "openResearchResult", resultId })).toMatchObject({
+      type: "error",
+      message: "no sealed result is waiting under this handle",
+    });
+  });
+
+  it("reports a refused result as discarded, with its step", async () => {
+    const { openSealedResult, SealedResultRefusal } = await import("./researchResult");
+    vi.mocked(openSealedResult).mockRejectedValueOnce(new SealedResultRefusal("signature"));
+    const resultId = await sealedQuery();
+    expect(await send({ op: "openResearchResult", resultId })).toMatchObject({
+      type: "result",
+      result: { discarded: { step: "signature", message: expect.stringMatching(/signature/) } },
+    });
+    expect(await send({ op: "openResearchResult", resultId })).toMatchObject({ type: "error" });
+  });
+
+  it("drops waiting results when the tenant changes", async () => {
+    const { openSealedResult } = await import("./researchResult");
+    const resultId = await sealedQuery();
+    await send({ op: "session", token: jwt("researcher", "tenant-other") });
+    expect(await send({ op: "openResearchResult", resultId })).toMatchObject({ type: "error" });
+    expect(openSealedResult).not.toHaveBeenCalled();
+  });
+
+  it("keeps waiting results across a refreshed token for the same tenant", async () => {
+    const { openSealedResult } = await import("./researchResult");
+    vi.mocked(openSealedResult).mockResolvedValueOnce(VIEW);
+    const resultId = await sealedQuery();
+    await send({ op: "session", token: jwt("researcher-refreshed", "tenant-r") });
+    expect(await send({ op: "openResearchResult", resultId })).toMatchObject({ result: { result: VIEW } });
+  });
+
+  it("ignores an open request whose handle is not one it issues", async () => {
+    handler?.(new MessageEvent("message", { data: { id: 999, op: "openResearchResult", resultId: "../x" } }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(responses.some((r) => r.id === 999)).toBe(false);
   });
 });
 

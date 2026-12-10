@@ -108,19 +108,24 @@ Client key architecture:
   `lib/crypto/envelope.ts` and the worker protocol. `envelope.ts` loads the
   wasm32 build of the backend's own envelope code (`envelope-wasm`, built by
   `scripts/build-wasm.sh`), so the browser and the enclave share one
-  implementation. It seals to a tenant's raw public key, opens with the
-  device's HPKE private key (`openWithDeviceKey`) and derives the public
-  key it enrolls. `enclaveCheck.ts` loads a second module, the backend's
-  own evidence checks (`enclave-check-wasm`), and runs ADR 0010's enclave
-  checks on an evidence bundle (`verifyAttestation`); only the researcher's
-  attestation path loads it, so steward pages never download it. Neither
+  implementation. It seals to a tenant's raw public key, seals a research
+  query to the enclave's `HPK2` request key (`sealResearchQuery`), opens
+  with the device's HPKE private key (`openWithDeviceKey`) and derives the
+  public key it enrolls. `enclaveCheck.ts` loads a second module, the
+  backend's own evidence checks (`enclave-check-wasm`), and runs ADR 0010's enclave
+  checks on an evidence bundle (`verifyAttestation`) and on a sealed
+  result's two signatures (`verifyResultSignature`); only the researcher's
+  attestation and result paths load it, so steward pages never download it. Neither
   module sees the KEK or file keys. The frame magic names the suite, so a
   new suite changes no caller. Only the worker loads the modules (an ESLint
-  rule refuses their glue elsewhere). One worker
-  operation seals: `uploadDataset`, a steward's upload (section 2); none
-  exposes opening to the UI. The worker's `verifyEnclave` fetches the
-  attestation bundle and the issuer's key set, runs the checks and keeps the
-  verified enclave in worker memory until its token nears expiry.
+  rule refuses their glue elsewhere). Two worker operations seal:
+  `uploadDataset`, a steward's upload (section 2), and `researchQuery`
+  (section 5). One opens: `openResearchResult` opens the result of a query
+  the worker itself sent (section 5) and returns only the parsed result; no
+  operation opens bytes the page supplies, and none returns a key. The worker's `verifyEnclave`
+  fetches the attestation bundle and the issuer's key set, runs the checks
+  and keeps the verified enclave in worker memory until its token nears
+  expiry.
 * **Vault backends** — the worker picks by `VITE_VAULT_MODE`: `LocalVault`
   (IndexedDB, offline) or `HttpVault` (drive API), both behind the same
   ciphertext-only `VaultClient` interface. Server side, one
@@ -662,10 +667,44 @@ simulator's, and any other build without them refuses to verify. The worker
 reads the key set through the browser's HTTP cache and fetches it once more,
 past the cache, when the token names a key the set does not hold.
 
-The worker has no seal operation yet (#239 part 2). Sealing a query to the
-bundle's request key (ADR 0010 "Sealed request") is done by
-`enclave-check seal-query`, so its SQL is plaintext only in the researcher's
-client and inside the enclave. A sealed query runs in a task of its own, so a client that
+The worker's `researchQuery` operation then seals the query to the
+bundle's request key (ADR 0010 "Sealed request"), so its SQL is plaintext
+only in the researcher's client and inside the enclave; `enclave-check
+seal-query` does the same from the command line. The worker verifies (or
+reuses the verified enclave) before anything about the query leaves it,
+seals under the session's tenant and a fresh request nonce, and sends.
+The result is sealed to the device's `HPK2` key; a browser still holding
+an `HPK1` key has no data key until key setup replaces it. On 409
+`reattest` it verifies again, re-seals and sends once more. When no
+answer arrives, or a 502, 503 or 504 does, it sends the identical body
+once more, never a new nonce, which would be a second charged query;
+whatever answers that resend, short of a result, a 409 `reattest`
+included, is reported as possibly charged. It refuses a result whose
+`key_id` is not the key set the query was sealed to.
+
+The worker keeps the request it sent (the session's tenant, the grant,
+the SQL, the request nonce it drew, the verified enclave and the device
+keys) with the sealed result, in memory, and hands the page only a handle.
+Its `openResearchResult` operation (`researchResult.ts`) takes the handle,
+once, and checks the result against that request and nothing the page or
+the API supplies, in this order: the response version (1), the key set,
+the encoding, the `HPK2` frame magic (a classical-only `HPK1` result is
+refused), then both signatures (Ed25519 and ML-DSA-65, in the
+enclave-check module, `verifyResultSignature`) over the result `info` it
+recomputes from its own tenant, grant, nonce and SQL. Only then does it
+decrypt the device seed and open the frame (the envelope module), and it
+parses the payload into the result contract's fields. A failed check
+discards the result, unopened or unread, and names the step; the page
+renders a result only after a successful open, and a release build
+refuses to render one the worker did not open. A tenant change drops
+waiting results. The cross-implementation vectors in
+`fixtures/research/sealed-results.json` pin every step against the
+enclave's own `result_info` and wire type. The research portal runs key
+setup (`setupKeys`, the same operation the drive uses) before the first
+query, with a briefing and the key's fingerprint; development builds can
+still send the plaintext body when the researcher asks, for the local
+stack, which serves no attestation key set.
+A sealed query runs in a task of its own, so a client that
 disconnects does not cancel it: its response is stored for an hour, and
 the same envelope sent again gets it with no new charge. A stored error
 replays unchanged, `Retry-After` included, so a client retries an error
@@ -1035,7 +1074,7 @@ browser ──redirect──▶ Auth0 Universal Login (OIDC code + PKCE)
 | platform-telemetry | JSON tracing init, `SECURITY_AUDIT_EVENT` emitter | Secrets/customer content in events |
 | platform-crypto | AEAD seal/open, HPKE suite pin, envelope frame check and suite names, envelope `info` strings, blind indexes, TOTP, `SecretBytes` | Tenant drive private keys (they don't exist server-side) |
 | envelope-wasm | wasm32 build of `platform-crypto`'s envelope seal and open, public-key derivation and `info` strings, for the browser's crypto worker (without the `server` feature: no AEAD helpers, blind indexes or TOTP) | Private keys beyond one open or derivation (zeroized before returning), the drive KEK or file keys; I/O or log output |
-| enclave-check-wasm | wasm32 build of `platform-enclave`'s evidence-bundle checks (`verifyAttestation`, ADR 0010), loaded only by the researcher's attestation path in the crypto worker | A second verifier implementation; key material; I/O or log output (`tracing` is linked through `platform-enclave`, with no subscriber) |
+| enclave-check-wasm | wasm32 build of `platform-enclave`'s evidence-bundle checks (`verifyAttestation`, ADR 0010) and of `platform-crypto`'s result-signature check (`verifyResultSignature`), loaded only by the researcher's attestation and result paths in the crypto worker | A second verifier implementation; key material; I/O or log output (`tracing` is linked through `platform-enclave`, with no subscriber) |
 | platform-auth | JWT verification (HS256 dev / RS256+JWKS), `TokenSigner`, keygen | Signing keys on verify-only replicas |
 | platform-storage | `TenantPaths` (sole `VaultPath` factory), `VaultStore` trait, the plaintext `SnapshotRecord` | Raw-string storage paths |
 | platform-enclave | `AttestationProvider` seam, Confidential Space token verifier, the evidence-bundle wire types and `verify_bundle` (builds for wasm32, because `enclave-check-wasm` links it), fail-closed dev stub; token simulator behind the dev-only `simulated` feature | "Trust me" attestation bypasses |

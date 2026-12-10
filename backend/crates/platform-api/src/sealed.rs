@@ -594,6 +594,32 @@ mod tests {
         ));
     }
 
+    /// The browser's crypto worker builds this plaintext in TypeScript
+    /// (`frontend/src/lib/crypto/researchQuery.ts`); both sides test the
+    /// shared fixture, so neither can drift from the other.
+    #[test]
+    fn the_browser_request_plaintext_fixture_parses() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/research/sealed-query-plaintext.json");
+        let fixture: Value =
+            serde_json::from_slice(&std::fs::read(path).expect("read fixture")).expect("JSON");
+        let inputs = &fixture["inputs"];
+        let text = fixture["plaintext"].as_str().expect("plaintext");
+        let Ok(parsed) = SealedQueryPlaintext::parse(text.as_bytes()) else {
+            panic!("the fixture does not parse");
+        };
+        assert_eq!(parsed.steward_tenant, inputs["steward"]);
+        assert_eq!(parsed.connector, inputs["connector"]);
+        assert_eq!(parsed.sql.as_str(), inputs["sql"]);
+        assert!(matches!(parsed.request_nonce_bytes(), Ok(nonce) if nonce == [7u8; 32]));
+        assert_eq!(parsed.recipient_key.suite, inputs["recipient_suite"]);
+        let key = parsed
+            .recipient_key
+            .to_public_key(SuitePolicy::PRODUCTION)
+            .expect("recipient key");
+        assert_eq!(key.to_raw(), [9u8; 1216]);
+    }
+
     #[test]
     fn a_malformed_plaintext_is_a_bad_request() {
         for bad in [&b"not json"[..], b"{}", b""] {

@@ -52,7 +52,7 @@ afterEach(() => {
 
 describe("crypto worker in a real browser", () => {
   it("starts the module worker and creates device keys", async () => {
-    const init = await client().init();
+    const init = await client().setupKeys();
     expect(init.created).toBe(true);
     // Local mode has one fixed identity; its tid is the tenant id.
     expect(init.tenantId).toBe(LOCAL_IDENTITY.tid);
@@ -63,7 +63,7 @@ describe("crypto worker in a real browser", () => {
   });
 
   it("keeps the KEK non-extractable and the HPKE private key sealed", async () => {
-    const init = await client().init();
+    const init = await client().setupKeys();
     const keys = await loadDeviceKeys(LOCAL_IDENTITY);
     expect(keys).not.toBeNull();
     expect(keys!.kek.extractable).toBe(false);
@@ -85,11 +85,11 @@ describe("crypto worker in a real browser", () => {
 
   it("restores the same keys after a reload", async () => {
     const first = client();
-    const before = await first.init();
+    const before = await first.setupKeys();
     first.terminate();
 
     // A page reload recreates the worker; only IndexedDB carries the keys.
-    const after = await client().init();
+    const after = await client().setupKeys();
     expect(after.created).toBe(false);
     expect(after.tenantId).toBe(before.tenantId);
     expect(after.fingerprint).not.toBeNull();
@@ -98,7 +98,7 @@ describe("crypto worker in a real browser", () => {
 
   it("round-trips a file through the drive", async () => {
     const drive = client();
-    await drive.init();
+    await drive.setupKeys();
     const bytes = new Uint8Array(64 * 1024);
     crypto.getRandomValues(bytes);
 
