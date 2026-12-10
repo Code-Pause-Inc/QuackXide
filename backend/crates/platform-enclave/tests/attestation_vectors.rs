@@ -70,6 +70,16 @@ fn vectors_match_the_code() {
             "{name} carries a token"
         );
         let bundle = bundle_of(entry);
+        // An HPK1 request key is refused as its suite before any binding.
+        if name == "hpk1" {
+            assert!(matches!(
+                bundle.bound_keys(),
+                Err(platform_enclave::bundle::BundleError::Evidence(
+                    platform_enclave::evidence::EvidenceError::RequestKeySuite
+                ))
+            ));
+            continue;
+        }
         let binding = binding_of(&bundle, &entry.env);
         assert_eq!(binding.key_id(), bundle.key_id, "{name} key_id");
         assert_eq!(

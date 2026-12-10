@@ -103,8 +103,7 @@ fn demo_tenant(config: &PlatformConfig) -> anyhow::Result<(TenantId, TenantPubli
             let raw = B64
                 .decode(key_b64.trim())
                 .map_err(|e| anyhow::anyhow!("invalid DEMO_TENANT_PUBLIC_KEY_B64: {e}"))?;
-            let policy = SuitePolicy::for_env(config.env.is_production());
-            let key = TenantPublicKey::from_raw(&raw, policy)
+            let key = TenantPublicKey::from_raw(&raw, SuitePolicy::PRODUCTION)
                 .map_err(|e| anyhow::anyhow!("invalid DEMO_TENANT_PUBLIC_KEY_B64: {e}"))?;
             Ok((tenant, key))
         }
@@ -142,13 +141,13 @@ mod tests {
     // so no `crypto.suite_refused` event is reachable); this is the second
     // guard, should a caller reach the loader.
     #[test]
-    fn production_refuses_a_classical_demo_key_and_accepts_a_hybrid_one() {
-        let hpk1 = demo_config("production", key_b64(EnvelopeSuite::Hpk1));
-        let err = demo_tenant(&hpk1).expect_err("HPK1 refused").to_string();
-        assert!(err.contains("DEMO_TENANT_PUBLIC_KEY_B64"), "{err}");
-        let hpk2 = demo_config("production", key_b64(EnvelopeSuite::Hpk2));
-        assert!(demo_tenant(&hpk2).is_ok());
-        let development = demo_config("development", key_b64(EnvelopeSuite::Hpk1));
-        assert!(demo_tenant(&development).is_ok());
+    fn no_mode_takes_a_classical_demo_key() {
+        for env in ["production", "development"] {
+            let hpk1 = demo_config(env, key_b64(EnvelopeSuite::Hpk1));
+            let err = demo_tenant(&hpk1).expect_err("HPK1 refused").to_string();
+            assert!(err.contains("DEMO_TENANT_PUBLIC_KEY_B64"), "{env}: {err}");
+            let hpk2 = demo_config(env, key_b64(EnvelopeSuite::Hpk2));
+            assert!(demo_tenant(&hpk2).is_ok(), "{env}");
+        }
     }
 }
