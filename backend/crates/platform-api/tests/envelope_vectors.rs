@@ -2,7 +2,7 @@
 //! API: the enrollment keys the browser accepts and refuses are the ones the
 //! enrollment route accepts and refuses, and the upload route refuses the
 //! envelopes whose framing is broken. The keys are `HPK2` (X-Wing); the
-//! classical one enrolls only in development, which still accepts `HPK1`.
+//! classical one is refused as its suite in every mode.
 
 mod common;
 
@@ -54,8 +54,7 @@ async fn enrollment_vectors_are_accepted_or_refused_as_recorded() {
             body.to_string().into_bytes(),
         )
         .await;
-        let error = case["error"].as_str();
-        let accepted = error.is_none() || error == Some("envelope suite not accepted");
+        let accepted = case["error"].is_null();
         let expected = if accepted {
             StatusCode::NO_CONTENT
         } else {
@@ -74,15 +73,10 @@ async fn enrollment_vectors_are_accepted_or_refused_as_recorded() {
             body.to_string().into_bytes(),
         )
         .await;
-        let expected = if error.is_none() {
-            StatusCode::NO_CONTENT
-        } else {
-            StatusCode::BAD_REQUEST
-        };
         assert_eq!(status, expected, "production: {}", case["name"]);
         assert_eq!(
             denied() - before - refused,
-            usize::from(error.is_some()),
+            refused,
             "production audit: {}",
             case["name"]
         );

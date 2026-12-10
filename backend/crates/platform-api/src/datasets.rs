@@ -106,9 +106,8 @@ fn audit_refusal(steward: TenantId, dataset: &str, outcome: &str, reason: &str) 
 /// enrolled. [`enrolled_key`] reads the record through
 /// [`crate::verify_enrollment_record`], like every other reader, so a record
 /// enrollment would refuse (one written before create-once enrollment, say)
-/// is refused here too: an internal fault (500). The development policy
-/// accepts every suite; the upload's own suite is checked against the
-/// deployment's policy separately.
+/// is refused here too: an internal fault (500). The upload's own suite is
+/// checked against the suite policy separately.
 async fn enrolled_suite(
     state: &AppState,
     steward: TenantId,
@@ -156,12 +155,9 @@ pub(crate) async fn put_dataset(
                 other => ApiError::MalformedUpload(other.message()),
             }
         })?;
-    // A frame of a suite this deployment refuses (HPK1 in production) could
-    // never be opened, so it is refused here rather than stored.
-    if SuitePolicy::for_env(state.config.env.is_production())
-        .check(upload.suite)
-        .is_err()
-    {
+    // A frame of a suite no deployment accepts (HPK1) could never be
+    // opened, so it is refused here rather than stored.
+    if SuitePolicy::PRODUCTION.check(upload.suite).is_err() {
         security_audit_event(
             AuditKind::SuiteRefused,
             Some(steward),
@@ -178,10 +174,7 @@ pub(crate) async fn put_dataset(
     // Neither does an upload in another suite than the enrolled key's open:
     // every query would fail, and the commit would prune the snapshot that
     // does. `commit_upload` refuses it, and without an enrollment compares
-    // with the current snapshot's suite instead. In
-    // development an HPK1 upload also needs a test key provider
-    // (`DevKeyProvider`, `MultiTenantDevKeyProvider`) to open: development
-    // key release (`key_release.rs`, `stand_in.rs`) is HPK2-only.
+    // with the current snapshot's suite instead.
     let enrolled = enrolled_suite(&state, steward).await.inspect_err(|_| {
         audit_refusal(steward, dataset.as_str(), "failed", "enrollment_unreadable");
     })?;

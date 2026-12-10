@@ -241,7 +241,7 @@ mod tests {
             suite: "HPK1".to_owned(),
             ..wire
         };
-        assert!(mislabelled.to_public_key(SuitePolicy::DEVELOPMENT).is_err());
+        assert!(mislabelled.to_public_key(SuitePolicy::PRODUCTION).is_err());
     }
 
     #[test]
