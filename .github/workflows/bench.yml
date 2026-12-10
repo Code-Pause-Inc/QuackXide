@@ -180,7 +180,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       - run: rustup target add wasm32-unknown-unknown
       - name: Install wasm-bindgen CLI (the version backend/Cargo.lock pins)
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: wasm-bindgen@0.2.126
       - name: Build the module and synth-data for the cache
@@ -188,7 +188,7 @@ jobs:
         run: |
           scripts/build-wasm.sh
           cargo build --manifest-path backend/Cargo.toml --locked --release -p synth-data
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: github.event_name != 'push'
         with:
           node-version-file: .nvmrc
@@ -262,7 +262,7 @@ jobs:
             echo "base=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
             echo "base-wasm-bindgen=$base_pin" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: github.event_name == 'pull_request'
         with:
           node-version-file: .nvmrc
@@ -275,7 +275,7 @@ jobs:
         run: git checkout --detach "$BASE"
       - name: Install wasm-bindgen CLI (the base commit's pin)
         if: github.event_name == 'pull_request'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: wasm-bindgen@${{ steps.commits.outputs.base-wasm-bindgen }}
       - name: Browser timings at the base commit
@@ -304,7 +304,7 @@ jobs:
           HEAD_COMMIT: ${{ steps.commits.outputs.head }}
         run: git checkout --detach "$HEAD_COMMIT"
       - name: Install wasm-bindgen CLI (the head's pin)
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: wasm-bindgen@${{ steps.commits.outputs.head-wasm-bindgen }}
       - name: Build the module for the cache
