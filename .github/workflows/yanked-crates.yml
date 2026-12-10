@@ -1,0 +1,110 @@
+name: yanked-crates
+
+# A crate yanked after it was locked fails cargo-deny's yanked check, and with
+# it every merge group, until a lockfile moves off it (ecdsa 0.17.0 in
+# December 2026, fixed by #374). This runs the same check every day against
+# main's two lockfiles. When it finds a yanked crate it moves just that crate
+# with `cargo update -p` and opens a lockfile-only pull request, so the fix is
+# waiting before the queue blocks. The dependency audit in ci.yml is unchanged.
+#
+# Pull requests opened with the built-in token start no other workflows, so CI
+# on that pull request starts when a maintainer closes and reopens it.
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yanked-crates
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: move yanked crates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      BRANCH: deps/yanked-crates
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-deny
+      - name: Move each yanked crate to a published version
+        id: bump
+        run: |
+          set -euo pipefail
+          : > moved.txt
+          for dir in backend backend/fuzz; do
+            # cargo-deny names each yanked crate in its hint:
+            #   error[yanked]: detected yanked crate (try `cargo update -p NAME`)
+            out="$(cargo deny --color never --manifest-path "$dir/Cargo.toml" \
+              check --config backend/deny.toml advisories 2>&1 || true)"
+            specs="$(printf '%s\n' "$out" | grep 'error\[yanked\]' \
+              | sed -n 's/.*cargo update -p \([^`]*\)`.*/\1/p' | sort -u)"
+            for spec in $specs; do
+              cargo update --manifest-path "$dir/Cargo.toml" -p "$spec"
+              echo "- \`$spec\` in \`$dir/Cargo.lock\`" >> moved.txt
+            done
+          done
+          if git diff --quiet; then
+            echo "No yanked crates in main's lockfiles."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          other="$(git diff --name-only | grep -v -E '^backend/(fuzz/)?Cargo\.lock$' || true)"
+          if [ -n "$other" ]; then
+            echo "::error::cargo update changed more than the lockfiles: $other"
+            exit 1
+          fi
+          # The same audit must now pass, or the pull request would not help.
+          for dir in backend backend/fuzz; do
+            if cargo deny --color never --manifest-path "$dir/Cargo.toml" \
+              check --config backend/deny.toml advisories 2>&1 | grep -q 'error\[yanked\]'; then
+              echo "::error::$dir/Cargo.lock still has a yanked crate after cargo update"
+              exit 1
+            fi
+          done
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Open or refresh the lockfile pull request
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          git add backend/Cargo.lock backend/fuzz/Cargo.lock
+          git commit -m "build(deps): move yanked crates to published versions"
+          git push --force origin "$BRANCH"
+          {
+            echo "## What and why"
+            echo
+            echo "Before: main's lockfiles pin a crate version that has since been yanked, so cargo-deny's yanked check fails every merge group."
+            echo
+            echo "After: each yanked crate moves to a published version with \`cargo update -p\`. Only the lockfiles change:"
+            echo
+            cat moved.txt
+            echo
+            echo "## How it was tested"
+            echo
+            echo "The yanked-crates workflow ran the same cargo-deny advisories check before and after the update. CI starts once a maintainer closes and reopens this pull request."
+          } > body.md
+          if [ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --base main --head "$BRANCH" \
+              --title "build(deps): move yanked crates to published versions" \
+              --body-file body.md --label dependencies
+          else
+            gh pr edit "$BRANCH" --body-file body.md
+          fi
