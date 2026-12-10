@@ -817,6 +817,9 @@ impl ObjectStoreVault {
 /// ring is the backend's one crypto provider (ADR 0005, ADR 0017).
 fn install_tls_provider() {
     // An error only means a provider is already installed, which then serves.
+    // rustls 0.23.48 deprecates ring's provider for lacking post-quantum key
+    // exchange; ring stays the backend's provider (ADR 0005, ADR 0017).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
